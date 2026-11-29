@@ -99,6 +99,23 @@ for entry in code_harnesses:
             if not (root / cov).exists():
                 errors.append(f"code harness {rel}: covered_file does not exist: {cov!r}")
 
+# Anti-cheat scan on Kani proof files (if declared in manifest)
+kani_files = manifest.get("kani_proofs", [])
+for entry in kani_files:
+    rel = entry if isinstance(entry, str) else entry.get("path") or entry.get("file")
+    if not rel or not (root / rel).is_file():
+        errors.append(f"kani proof file missing on disk: {rel!r}")
+        continue
+    src = (root / rel).read_text(encoding="utf-8")
+    if "#[kani::proof]" not in src:
+        errors.append(f"kani proof file {rel} contains no #[kani::proof] harnesses")
+    if re.search(r"kani::assume\s*\(\s*false\s*\)", src):
+        errors.append(f"{rel}: vacuous kani::assume(false) is forbidden")
+    for pattern, reason in forbidden_rust:
+        for match in pattern.finditer(src):
+            line = src.count("\n", 0, match.start()) + 1
+            errors.append(f"{rel}:{line}: {reason}")
+
 # Verify project-local formal verification skill exists with frontmatter
 skill_path = root / ".cursor/skills/formal-verify-taildrive/SKILL.md"
 if not skill_path.is_file():

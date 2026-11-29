@@ -189,6 +189,27 @@ if [[ "$RUN_RUST" -eq 1 ]]; then
   fi
 fi
 
+# 5b. Rust dependency vulnerability audit (cargo-audit)
+RUN_AUDIT=0
+if [[ "$STAGED_ONLY" -eq 0 ]] || has_staged_match '(Cargo\.toml$|Cargo\.lock$)'; then
+  RUN_AUDIT=1
+fi
+if [[ "$RUN_AUDIT" -eq 1 && -f "Cargo.lock" ]]; then
+  if command -v cargo-audit >/dev/null 2>&1; then
+    AUDIT_DB="${CARGO_AUDIT_DB:-${CI_SSD_ROOT:-${RUNNER_TEMP:-/tmp}}/advisory-db}"
+    mkdir -p "$(dirname "$AUDIT_DB")"
+    if cargo audit --db "$AUDIT_DB"; then
+      step_ok "cargo audit (RustSec advisory scan)"
+    else
+      step_fail "cargo audit reported security vulnerabilities in Cargo.lock"
+    fi
+  elif [[ "${CI:-}" == "true" ]]; then
+    step_fail "cargo-audit is required in CI but not found on PATH"
+  else
+    step_warn "cargo-audit not installed locally; skipping RustSec scan (install: brew install cargo-audit)"
+  fi
+fi
+
 # 6. Web TypeScript static check (if node_modules installed or in CI)
 RUN_WEB=0
 if [[ "$STAGED_ONLY" -eq 0 ]] || has_staged_match '^web/'; then

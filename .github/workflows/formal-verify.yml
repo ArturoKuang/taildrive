@@ -34,13 +34,31 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Configure toolchain PATH
+      - name: Configure toolchain PATH and SSD caches
         run: |
           {
+            echo "/Volumes/T9/ci/tools/bin"
             echo "/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home/bin"
             echo "/opt/homebrew/bin"
             echo "$HOME/.cargo/bin"
           } >> "$GITHUB_PATH"
+          if [ -d "/Volumes/T9/ci" ] && [ -w "/Volumes/T9/ci" ]; then
+            mkdir -p /Volumes/T9/ci/tlc /Volumes/T9/ci/cargo-target/taildrive /Volumes/T9/ci/cargo-target/taildrive-kani /Volumes/T9/ci/kani-home /Volumes/T9/ci/npm-cache /Volumes/T9/ci/tmp
+            {
+              echo "CI_SSD_ROOT=/Volumes/T9/ci"
+              echo "TLC_META_ROOT=/Volumes/T9/ci/tlc"
+              echo "CARGO_TARGET_DIR=/Volumes/T9/ci/cargo-target/taildrive"
+              echo "KANI_TARGET_DIR=/Volumes/T9/ci/cargo-target/taildrive-kani"
+              echo "KANI_HOME=/Volumes/T9/ci/kani-home"
+              echo "CARGO_AUDIT_DB=/Volumes/T9/ci/tmp/advisory-db"
+              echo "npm_config_cache=/Volumes/T9/ci/npm-cache"
+            } >> "$GITHUB_ENV"
+          else
+            {
+              echo "TLC_META_ROOT=${{ runner.temp }}"
+              echo "CARGO_AUDIT_DB=${{ runner.temp }}/advisory-db"
+            } >> "$GITHUB_ENV"
+          fi
 
       - name: Install web dependencies for TypeScript static check
         run: |
@@ -48,13 +66,11 @@ jobs:
             (cd web && npm ci --no-audit --no-fund)
           fi
 
-      - name: Run formal verification harness (G0 -> G1 -> G2 -> G3)
+      - name: Run formal verification harness (G0 -> G1 -> G1b -> G2 -> G3)
         env:
           CI: "true"
           JAVA_HOME: /opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home
           TLA2TOOLS_JAR: /Users/arturokuang/ci/tools/tla2tools.jar
-          TLC_WORKERS: "2"
-          TLC_META_ROOT: ${{ runner.temp }}
           FORMAL_REPORT_DIR: ${{ runner.temp }}/formal-reports
         run: |
           chmod +x scripts/formal-verify.sh scripts/static-analysis.sh scripts/code-quality.sh scripts/verify-harness-guard.sh scripts/check-formal-drift.sh
@@ -63,6 +79,11 @@ jobs:
             MODE="deep"
           elif [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.mode }}" ]; then
             MODE="${{ inputs.mode }}"
+          fi
+          if [ "$MODE" = "deep" ]; then
+            export TLC_WORKERS="6"
+          else
+            export TLC_WORKERS="4"
           fi
           ./scripts/formal-verify.sh --mode "$MODE"
 
@@ -78,4 +99,4 @@ jobs:
       - name: Clean up TLC temp state
         if: always()
         run: |
-          rm -rf "${{ runner.temp }}"/tlc-taildrive-*
+          rm -rf "${{ runner.temp }}"/tlc-taildrive-* /Volumes/T9/ci/tlc/tlc-taildrive-* 2>/dev/null || true

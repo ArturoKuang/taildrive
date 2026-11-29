@@ -279,6 +279,16 @@
       ]
     }
   ],
+  "kani_proofs": [
+    {
+      "path": "crates/taildrive-core/src/kani_proofs.rs",
+      "package": "taildrive-core",
+      "covered_files": [
+        "crates/taildrive-core/src/path.rs",
+        "crates/taildrive-core/src/update.rs"
+      ]
+    }
+  ],
   "code_harnesses": [
     {
       "path": "crates/taildrive-core/tests/formal_properties.rs",

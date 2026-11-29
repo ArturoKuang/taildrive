@@ -76,8 +76,23 @@ resolve_java() {
 
 JAVA_BIN="$(resolve_java)"
 TLA_JAR="${TLA2TOOLS_JAR:-$HOME/ci/tools/tla2tools.jar}"
-TLC_WORKERS="${TLC_WORKERS:-2}"
-META_BASE="${TLC_META_ROOT:-${RUNNER_TEMP:-/tmp}}"
+if [[ "$MODE" == "deep" ]]; then
+  TLC_WORKERS="${TLC_WORKERS:-6}"
+  TLC_XMX="${TLC_XMX:-8g}"
+else
+  TLC_WORKERS="${TLC_WORKERS:-4}"
+  TLC_XMX="${TLC_XMX:-4g}"
+fi
+
+SSD_ROOT="${CI_SSD_ROOT:-/Volumes/T9/ci}"
+if [[ -n "${TLC_META_ROOT:-}" ]]; then
+  META_BASE="$TLC_META_ROOT"
+elif [[ -d "$SSD_ROOT/tlc" && -w "$SSD_ROOT/tlc" ]]; then
+  META_BASE="$SSD_ROOT/tlc"
+else
+  META_BASE="${RUNNER_TEMP:-/tmp}"
+fi
+mkdir -p "$META_BASE"
 
 if [[ -z "$JAVA_BIN" ]]; then
   echo "FAIL: Java runtime not found. Set JAVA_HOME or install openjdk@17." >&2
@@ -116,10 +131,10 @@ if [[ "$SKIP_STATIC" -eq 0 ]]; then
 fi
 
 # G1: TLA+ / TLC Model Checking + Mandatory Canary Kill Proofs
-echo "==> G1: TLA+/TLC model checking (mode=$MODE, workers=$TLC_WORKERS)"
+echo "==> G1: TLA+/TLC model checking (mode=$MODE, workers=$TLC_WORKERS, heap=$TLC_XMX, meta=$META_BASE)"
 G1_RESULTS_JSON="$REPORT_DIR/.g1-results.json"
 G1_STATUS="pass"
-if ! python3 - "$ROOT" "$JAVA_BIN" "$TLA_JAR" "$TLC_WORKERS" "$SCRATCH_META" "$MODE" "$SINGLE_MODEL" "$G1_RESULTS_JSON" <<'PY'
+if ! python3 - "$ROOT" "$JAVA_BIN" "$TLA_JAR" "$TLC_WORKERS" "$TLC_XMX" "$SCRATCH_META" "$MODE" "$SINGLE_MODEL" "$G1_RESULTS_JSON" <<'PY'
 import json
 import pathlib
 import re
@@ -131,10 +146,11 @@ root = pathlib.Path(sys.argv[1])
 java_bin = sys.argv[2]
 tla_jar = sys.argv[3]
 workers = sys.argv[4]
-meta_root = pathlib.Path(sys.argv[5])
-mode = sys.argv[6]
-single_model = sys.argv[7]
-out_path = pathlib.Path(sys.argv[8])
+tlc_xmx = sys.argv[5]
+meta_root = pathlib.Path(sys.argv[6])
+mode = sys.argv[7]
+single_model = sys.argv[8]
+out_path = pathlib.Path(sys.argv[9])
 
 manifest = json.loads((root / "formal/manifest.json").read_text(encoding="utf-8"))
 models = manifest["models"]
@@ -155,7 +171,7 @@ def run_tlc(spec_rel, cfg_rel, tag):
     cmd = [
         java_bin,
         "-XX:+UseParallelGC",
-        "-Xmx2g",
+        f"-Xmx{tlc_xmx}",
         "-cp",
         tla_jar,
         "tlc2.TLC",
@@ -248,14 +264,52 @@ then
   OVERALL_FAIL=1
 fi
 
+# G1b: Kani Rust Bounded Model Checking (CBMC proofs on taildrive-core)
+G1B_STATUS="skipped"
+G1B_DETAIL="skipped via --skip-code"
+if [[ "$SKIP_CODE" -eq 0 ]]; then
+  echo "==> G1b: Kani Rust bounded model checking (taildrive-core)"
+  if [[ -x "$SSD_ROOT/tools/bin/cargo-kani" ]]; then
+    export PATH="$SSD_ROOT/tools/bin:$PATH"
+  fi
+  if [[ -z "${KANI_HOME:-}" && -d "$SSD_ROOT/kani-home" ]]; then
+    export KANI_HOME="$SSD_ROOT/kani-home"
+  fi
+  if command -v cargo-kani >/dev/null 2>&1; then
+    KANI_TARGET_DIR="${KANI_TARGET_DIR:-${SSD_ROOT}/cargo-target/taildrive-kani}"
+    if [[ ! -d "$SSD_ROOT" || ! -w "$SSD_ROOT" ]]; then
+      KANI_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}/kani"
+    fi
+    mkdir -p "$KANI_TARGET_DIR"
+    if CARGO_TARGET_DIR="$KANI_TARGET_DIR" cargo kani -p taildrive-core -j "$TLC_WORKERS" --output-format terse; then
+      G1B_STATUS="pass"
+      G1B_DETAIL="cargo kani -p taildrive-core PASS"
+      echo "  [PASS] cargo kani -p taildrive-core"
+    else
+      G1B_STATUS="fail"
+      G1B_DETAIL="cargo kani -p taildrive-core FAIL"
+      OVERALL_FAIL=1
+    fi
+  elif [[ "${CI:-}" == "true" ]]; then
+    echo "FAIL: cargo-kani is required in CI but not found on PATH" >&2
+    G1B_STATUS="fail"
+    G1B_DETAIL="cargo-kani MISSING in CI"
+    OVERALL_FAIL=1
+  else
+    G1B_STATUS="skipped"
+    G1B_DETAIL="cargo-kani not installed locally"
+    echo "  [WARN] cargo-kani not installed locally; skipping Kani proofs (runs on macmini-ci)"
+  fi
+fi
+
 # G2: Code-Level Formal Conformance Harnesses & Spec Schema Validator
 G2_STATUS="skipped"
 G2_DETAIL="skipped via --skip-code"
 if [[ "$SKIP_CODE" -eq 0 ]]; then
   echo "==> G2: Rust property, refinement & concurrent quota harnesses + Reader sync spec validation"
   if [[ "$MODE" == "deep" ]]; then
-    export PROPTEST_CASES="${PROPTEST_CASES:-1000}"
-    export FORMAL_CASES="${FORMAL_CASES:-1000}"
+    export PROPTEST_CASES="${PROPTEST_CASES:-2500}"
+    export FORMAL_CASES="${FORMAL_CASES:-2500}"
   else
     export PROPTEST_CASES="${PROPTEST_CASES:-256}"
     export FORMAL_CASES="${FORMAL_CASES:-200}"
@@ -312,7 +366,7 @@ fi
 DRIFT_JSON="$("$ROOT/scripts/check-formal-drift.sh" --json)"
 
 # Generate formal-report.json and formal-report.md
-python3 - "$ROOT" "$REPORT_DIR" "$MODE" "$G0_STATUS" "$G1_STATUS" "$G2_STATUS" "$G2_DETAIL" "$G3_STATUS" "$G1_RESULTS_JSON" "$DRIFT_JSON" "$ACTUAL_SHA" <<'PY'
+python3 - "$ROOT" "$REPORT_DIR" "$MODE" "$G0_STATUS" "$G1_STATUS" "$G1B_STATUS" "$G1B_DETAIL" "$G2_STATUS" "$G2_DETAIL" "$G3_STATUS" "$G1_RESULTS_JSON" "$DRIFT_JSON" "$ACTUAL_SHA" <<'PY'
 import datetime
 import json
 import os
@@ -325,12 +379,14 @@ report_dir = pathlib.Path(sys.argv[2])
 mode = sys.argv[3]
 g0_status = sys.argv[4]
 g1_status = sys.argv[5]
-g2_status = sys.argv[6]
-g2_detail = sys.argv[7]
-g3_status = sys.argv[8]
-g1_results = json.loads(pathlib.Path(sys.argv[9]).read_text(encoding="utf-8"))
-drift = json.loads(sys.argv[10])
-tla_sha = sys.argv[11]
+g1b_status = sys.argv[6]
+g1b_detail = sys.argv[7]
+g2_status = sys.argv[8]
+g2_detail = sys.argv[9]
+g3_status = sys.argv[10]
+g1_results = json.loads(pathlib.Path(sys.argv[11]).read_text(encoding="utf-8"))
+drift = json.loads(sys.argv[12])
+tla_sha = sys.argv[13]
 
 head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
 short_sha = head_sha[:7]
@@ -345,6 +401,8 @@ report = {
     "gates": {
         "G0_static_analysis": g0_status,
         "G1_tla_models": g1_status,
+        "G1b_kani_proofs": g1b_status,
+        "G1b_detail": g1b_detail,
         "G2_code_harnesses": g2_status,
         "G2_detail": g2_detail,
         "G3_anti_cheat_guard": g3_status,
@@ -363,6 +421,7 @@ lines = [
     f"- **Mode:** `{mode}` | **Timestamp:** `{now}` | **TLC `tla2tools.jar`:** `{tla_sha[:12]}...`",
     f"- **G0 Static Analysis & Code Quality Ratchet:** `{g0_status}`",
     f"- **G1 TLA+ Model Checking & Canaries:** `{g1_status}`",
+    f"- **G1b Kani Rust Bounded Model Checking:** `{g1b_status}` ({g1b_detail})",
     f"- **G2 Code Conformance Harnesses:** `{g2_status}` ({g2_detail})",
     f"- **G3 Anti-Cheat Guard:** `{g3_status}` | **Spec Drift vs `sync_commit` (`{drift['sync_commit'][:7]}`):** `{drift['status']}`",
     "",

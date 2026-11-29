@@ -57,7 +57,7 @@ for rs_file in sorted(reader_dir.glob("*.rs")):
 # Boundary 3: zero unsafe code in workspace Rust source files.
 prod_files = sorted(
     p for p in (root / "crates").glob("*/src/**/*.rs")
-    if p.name != "tests.rs"
+    if p.name not in ("tests.rs", "kani_proofs.rs")
 )
 
 metrics = {
