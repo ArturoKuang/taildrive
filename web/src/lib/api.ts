@@ -180,6 +180,7 @@ export async function deleteFile(path: string, recursive = false): Promise<Delet
   if (recursive) params.set('recursive', 'true');
   return requestJson<DeleteResponse>(`/v1/files?${params.toString()}`, {
     method: 'DELETE',
+    headers: { 'X-TailDrive-Client-Capabilities': 'sync-mode-v1' },
   });
 }
 

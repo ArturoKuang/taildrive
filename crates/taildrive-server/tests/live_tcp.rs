@@ -1302,6 +1302,50 @@ async fn sync_mode_defaults_inherits_overrides_and_migrates_legacy_db() {
             .all(|item| { item.sync_mode == SyncMode::OnlineOnly && item.sync_mode_inherited })
     );
 
+    // Outdated client (missing X-TailDrive-Client-Capabilities: sync-mode-v1) is BLOCKED
+    // from deleting online-only files or folders, preventing accidental data loss.
+    let blocked_file = server
+        .http
+        .delete(server.url("/v1/files?path=s23/DCIM/photo.jpg"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_error(blocked_file, StatusCode::CONFLICT, "ERR_CLIENT_OUTDATED").await;
+    let blocked_folder = server
+        .http
+        .delete(server.url("/v1/files?path=s23&recursive=true"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_error(blocked_folder, StatusCode::CONFLICT, "ERR_CLIENT_OUTDATED").await;
+    assert_eq!(
+        client
+            .list_files("s23/DCIM", None, None)
+            .await
+            .unwrap()
+            .items
+            .len(),
+        2
+    );
+
+    // Sync-mode-aware client can still delete online-only items intentionally.
+    let temp = client
+        .put_file(
+            "s23/DCIM/ephemeral.jpg",
+            UploadBody::from_bytes(Bytes::from_static(b"temp")),
+            Some("image/jpeg"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(temp.item.sync_mode, SyncMode::OnlineOnly);
+    client
+        .delete_file("s23/DCIM/ephemeral.jpg", false)
+        .await
+        .unwrap();
+
     // Switching s23 back to Offline restores default offline mode.
     let back_offline = client
         .set_sync_mode("s23", SyncMode::Offline)

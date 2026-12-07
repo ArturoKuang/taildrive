@@ -49,6 +49,11 @@ impl ClientError {
 /// storage, stages/hashes the combined file, and commits the final object before replying.
 pub const COMPLETE_UPLOAD_MIN_READ_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// Header declaring client protocol capabilities so the server can block outdated clients
+/// from accidentally deleting online-only files they do not understand.
+pub const CLIENT_CAPABILITIES_HEADER: &str = "x-taildrive-client-capabilities";
+pub const SYNC_MODE_CAPABILITY: &str = "sync-mode-v1";
+
 #[derive(Clone)]
 pub struct TailDriveClient {
     http: reqwest::Client,
@@ -241,6 +246,7 @@ impl TailDriveClient {
     ) -> Result<DeleteResponse, ClientError> {
         json(
             self.request(Method::DELETE, &["v1", "files"])
+                .header(CLIENT_CAPABILITIES_HEADER, SYNC_MODE_CAPABILITY)
                 .query(&[("path", path)])
                 .query(&[("recursive", recursive)]),
         )
