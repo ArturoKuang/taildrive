@@ -137,9 +137,9 @@ export function MediaViewer({
           if (controller.signal.aborted) return;
           contentUrl = ticket.content_url;
           previewUrl = ticket.preview_url;
-          posterUrl = `${getThumbnailUrl(item.path, 512)}&ticket=${encodeURIComponent(ticket.ticket)}`;
+          posterUrl = getThumbnailUrl(item.path, 512, ticket.ticket);
         } else {
-          contentUrl = getContentUrl(item.path, true);
+          contentUrl = getContentUrl(item.path, { version: item.sha256, disposition: 'inline' });
           previewUrl = getThumbnailUrl(item.path, 1600);
           posterUrl = getThumbnailUrl(item.path, 512);
         }
@@ -169,6 +169,29 @@ export function MediaViewer({
 
     return () => controller.abort();
   }, [item, online, onApiError]);
+
+  // Preload immediate adjacent image siblings (+/- 1) into browser cache for instant arrow navigation.
+  useEffect(() => {
+    if (!online || hasStoredToken() || currentIndex < 0) return;
+    const neighbors = [fileSiblings[currentIndex + 1], fileSiblings[currentIndex - 1]];
+    const preloads: HTMLImageElement[] = [];
+    for (const neighbor of neighbors) {
+      if (!neighbor || neighbor.size_bytes === 0 || neighbor.size_bytes > 24 * 1024 * 1024) continue;
+      if (getPreviewKind(neighbor.name, neighbor.mime) !== 'image') continue;
+      const img = new Image();
+      img.decoding = 'async';
+      const preferPreview =
+        needsServerImagePreview(neighbor.name, neighbor.mime)
+        || neighbor.size_bytes > DIRECT_ORIGINAL_IMAGE_LIMIT;
+      img.src = preferPreview
+        ? getThumbnailUrl(neighbor.path, 1600)
+        : getContentUrl(neighbor.path, { version: neighbor.sha256, disposition: 'inline' });
+      preloads.push(img);
+    }
+    return () => {
+      for (const img of preloads) img.src = '';
+    };
+  }, [currentIndex, fileSiblings, online]);
 
   useEffect(() => {
     filmstripActiveRef.current?.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });

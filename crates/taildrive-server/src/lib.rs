@@ -8,6 +8,8 @@ pub mod error;
 mod media_ticket;
 pub mod reader;
 pub mod storage;
+mod stream_cache;
+mod stream_engine;
 mod sync_mode;
 mod thumbnails;
 
@@ -18,6 +20,7 @@ use axum::{
     http::{HeaderValue, header},
     middleware::{self, Next},
     response::Response,
+    serve::ListenerExt,
 };
 use config::Config;
 use db::StartupResult;
@@ -40,7 +43,7 @@ struct AppState {
     releases_dir: Option<std::path::PathBuf>,
     reader: Arc<reader::Reader>,
     thumbnails: Arc<thumbnails::ThumbnailService>,
-    media_tickets: Arc<media_ticket::MediaTicketSigner>,
+    stream_signer: auth::StreamSigner,
 }
 
 impl App {
@@ -56,7 +59,6 @@ impl App {
         let reader = reader::Reader::open(&config, storage.clone()).await?;
         let drive = Drive::new(&config, storage).await?;
         let thumbnails = Arc::new(thumbnails::ThumbnailService::new(&config.data_dir));
-        let media_tickets = Arc::new(media_ticket::MediaTicketSigner::new_random());
         Ok(Self {
             state: Arc::new(AppState {
                 drive,
@@ -71,7 +73,7 @@ impl App {
                 releases_dir: config.releases_dir,
                 reader,
                 thumbnails,
-                media_tickets,
+                stream_signer: auth::StreamSigner::new_ephemeral(),
             }),
         })
     }
@@ -94,6 +96,9 @@ impl App {
         listener: TcpListener,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
+        let listener = listener.tap_io(|tcp| {
+            let _ = tcp.set_nodelay(true);
+        });
         let result = axum::serve(
             listener,
             self.router()

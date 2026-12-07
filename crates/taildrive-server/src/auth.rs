@@ -1,22 +1,102 @@
 use std::net::SocketAddr;
 
 use axum::{
-    extract::{ConnectInfo, Request, State},
-    http::{HeaderMap, StatusCode, header},
+    extract::{ConnectInfo, Query, Request, State},
+    http::{HeaderMap, Method, StatusCode, header},
     middleware::Next,
     response::Response,
 };
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use ring::hmac;
+use serde::Deserialize;
 use subtle::{Choice, ConstantTimeEq};
-use taildrive_core::hash::sha256_hex;
+use taildrive_core::{hash::sha256_hex, path::parse_path};
+use time::OffsetDateTime;
 
 use crate::{
     App,
     error::{ApiError, ApiResult},
 };
 
+const MIN_TICKET_TTL_SECS: u64 = 60;
+const MAX_TICKET_TTL_SECS: u64 = 3600;
+const DEFAULT_TICKET_TTL_SECS: u64 = 1800;
+
 #[derive(Clone)]
 pub(crate) struct Principal {
     pub tailnet_user: Option<String>,
+}
+
+/// Stateless, short-lived, path-scoped HMAC-SHA256 signer for browser `<video>` / `<audio>`
+/// Range streaming when authenticating via Bearer token (avoids leaking long-lived API tokens
+/// into URLs while allowing native zero-copy Range streaming of arbitrarily large media).
+#[derive(Clone)]
+pub(crate) struct StreamSigner {
+    key: hmac::Key,
+}
+
+impl StreamSigner {
+    pub(crate) fn new_ephemeral() -> Self {
+        let mut secret = [0_u8; 32];
+        rand::fill(&mut secret);
+        Self {
+            key: hmac::Key::new(hmac::HMAC_SHA256, &secret),
+        }
+    }
+
+    pub(crate) fn issue(&self, canonical_path: &str, ttl_seconds: Option<u64>) -> (String, i64) {
+        let ttl = ttl_seconds
+            .unwrap_or(DEFAULT_TICKET_TTL_SECS)
+            .clamp(MIN_TICKET_TTL_SECS, MAX_TICKET_TTL_SECS);
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let exp = now.saturating_add(ttl as i64);
+        let msg = ticket_message(exp, canonical_path);
+        let tag = hmac::sign(&self.key, &msg);
+        let mut raw = Vec::with_capacity(8 + tag.as_ref().len());
+        raw.extend_from_slice(&exp.to_be_bytes());
+        raw.extend_from_slice(tag.as_ref());
+        (URL_SAFE_NO_PAD.encode(raw), exp)
+    }
+
+    pub(crate) fn verify(&self, ticket: &str, canonical_path: &str) -> bool {
+        let Ok(raw) = URL_SAFE_NO_PAD.decode(ticket) else {
+            return false;
+        };
+        if raw.len() != 40 {
+            return false;
+        }
+        let Ok(exp_bytes) = <[u8; 8]>::try_from(&raw[..8]) else {
+            return false;
+        };
+        let exp = i64::from_be_bytes(exp_bytes);
+        if OffsetDateTime::now_utc().unix_timestamp() > exp {
+            return false;
+        }
+        let msg = ticket_message(exp, canonical_path);
+        hmac::verify(&self.key, &msg, &raw[8..]).is_ok()
+    }
+}
+
+fn ticket_message(exp: i64, canonical_path: &str) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(9 + canonical_path.len());
+    msg.extend_from_slice(&exp.to_be_bytes());
+    msg.push(0);
+    msg.extend_from_slice(canonical_path.as_bytes());
+    msg
+}
+
+#[derive(Deserialize)]
+struct TicketQuery {
+    path: Option<String>,
+    ticket: Option<String>,
+}
+
+fn is_ticket_eligible(method: &Method, uri_path: &str) -> bool {
+    matches!(*method, Method::GET | Method::HEAD)
+        && matches!(
+            uri_path,
+            "/files/content" | "/v1/files/content" | "/files/thumbnail" | "/v1/files/thumbnail"
+        )
 }
 
 pub(crate) async fn require_auth(
@@ -31,10 +111,11 @@ pub(crate) async fn require_auth(
     let principal = match authenticate(peer, request.headers(), &app.state.token_hashes) {
         Ok(principal) => principal,
         Err(err) => {
-            if app
-                .state
-                .media_tickets
-                .verify_request(request.method(), request.uri())
+            if is_ticket_eligible(request.method(), request.uri().path())
+                && let Ok(Query(q)) = Query::<TicketQuery>::try_from_uri(request.uri())
+                && let (Some(raw_path), Some(ticket)) = (q.path.as_deref(), q.ticket.as_deref())
+                && let Ok(canonical) = parse_path(raw_path)
+                && app.state.stream_signer.verify(ticket, canonical.as_str())
             {
                 Principal { tailnet_user: None }
             } else {
@@ -110,5 +191,18 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn stream_ticket_binds_strictly_to_path_and_detects_tampering() {
+        let signer = StreamSigner::new_ephemeral();
+        let (ticket, _) = signer.issue("videos/clip.mp4", Some(300));
+        assert!(signer.verify(&ticket, "videos/clip.mp4"));
+        assert!(!signer.verify(&ticket, "videos/other.mp4"));
+        let mut tampered = ticket.clone();
+        tampered.pop();
+        tampered.push(if ticket.ends_with('A') { 'B' } else { 'A' });
+        assert!(!signer.verify(&tampered, "videos/clip.mp4"));
+        assert!(!StreamSigner::new_ephemeral().verify(&ticket, "videos/clip.mp4"));
     }
 }

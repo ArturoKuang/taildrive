@@ -135,14 +135,24 @@ export function hasStoredToken(): boolean {
   return getStoredToken() !== null;
 }
 
-export function getThumbnailUrl(path: string, size: 128 | 256 | 512 | 1600 = 256): string {
+export function getThumbnailUrl(
+  path: string,
+  size: 128 | 256 | 512 | 1600 = 256,
+  ticket?: string | null,
+): string {
   const params = new URLSearchParams({ path, size: String(size) });
+  if (ticket) params.set('ticket', ticket);
   return `/v1/files/thumbnail?${params.toString()}`;
 }
 
-export function getContentUrl(path: string, inline = false): string {
+export function getContentUrl(
+  path: string,
+  opts?: { version?: string | null; disposition?: 'inline' | 'attachment'; ticket?: string | null },
+): string {
   const params = new URLSearchParams({ path });
-  if (inline) params.set('inline', 'true');
+  if (opts?.version) params.set('v', opts.version);
+  if (opts?.disposition) params.set('disposition', opts.disposition);
+  if (opts?.ticket) params.set('ticket', opts.ticket);
   return `/v1/files/content?${params.toString()}`;
 }
 
@@ -155,6 +165,23 @@ export async function createMediaTicket(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ path, ttl_seconds: ttlSeconds }),
+    signal,
+  });
+}
+
+export interface StreamTicketResponse {
+  ticket: string;
+  expires_at_unix: number;
+}
+
+export async function createStreamTicket(
+  path: string,
+  signal?: AbortSignal,
+): Promise<StreamTicketResponse> {
+  return requestJson<StreamTicketResponse>('/v1/files/stream-ticket', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path }),
     signal,
   });
 }

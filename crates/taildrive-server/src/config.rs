@@ -1,6 +1,9 @@
 use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
 
-use crate::storage::{LocalFsStorage, S3Config, S3Storage, StorageBackend, StorageError};
+use crate::{
+    storage::{LocalFsStorage, S3Config, S3Storage, StorageBackend, StorageError},
+    stream_cache::DEFAULT_STREAM_CACHE_BYTES,
+};
 
 pub const FIVE_GIB: u64 = 5 * 1024 * 1024 * 1024;
 
@@ -18,6 +21,8 @@ pub struct Config {
     pub reader_public_url: String,
     /// Reader book-store quota in bytes, separate from `quota_bytes`. `None` = no cap.
     pub reader_book_quota_bytes: Option<u64>,
+    /// Bounded RAM budget for the streaming block cache (`0` disables block caching).
+    pub stream_cache_bytes: usize,
 }
 
 pub const DEFAULT_READER_PUBLIC_URL: &str = "https://arturos-mac-mini.tail8dc761.ts.net";
@@ -49,6 +54,7 @@ impl Config {
             storage: StorageConfig::LocalFs,
             reader_public_url: DEFAULT_READER_PUBLIC_URL.to_owned(),
             reader_book_quota_bytes: None,
+            stream_cache_bytes: DEFAULT_STREAM_CACHE_BYTES,
         }
     }
 
@@ -75,6 +81,11 @@ impl Config {
         config.reader_public_url = env_or("TAILDRIVE_READER_PUBLIC_URL", DEFAULT_READER_PUBLIC_URL);
         config.reader_book_quota_bytes =
             Some(number("TAILDRIVE_READER_BOOK_QUOTA_BYTES", 0)?).filter(|bytes| *bytes > 0);
+        config.stream_cache_bytes = usize::try_from(number(
+            "TAILDRIVE_STREAM_CACHE_BYTES",
+            config.stream_cache_bytes as u64,
+        )?)
+        .map_err(|_| ConfigError::Invalid("TAILDRIVE_STREAM_CACHE_BYTES"))?;
         config.storage = match env_or("TAILDRIVE_STORAGE_DRIVER", "local-fs").as_str() {
             "local-fs" => StorageConfig::LocalFs,
             "s3" => StorageConfig::S3(S3Config {

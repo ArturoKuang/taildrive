@@ -4,7 +4,7 @@ use bytes::Bytes;
 use futures_util::Stream;
 use reqwest::{
     Body, Method, Response, StatusCode, Url,
-    header::{CONTENT_LENGTH, CONTENT_TYPE, IF_MATCH, RANGE},
+    header::{CONTENT_LENGTH, CONTENT_TYPE, IF_MATCH, IF_RANGE, RANGE},
 };
 use serde::de::DeserializeOwned;
 
@@ -155,9 +155,17 @@ impl TailDriveClient {
             return Err(ClientError::InvalidBaseUrl);
         }
         let http = builder
+            .tcp_nodelay(true)
+            .http2_adaptive_window(true)
+            .pool_max_idle_per_host(16)
+            .pool_idle_timeout(Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let complete_http = complete_builder
+            .tcp_nodelay(true)
+            .http2_adaptive_window(true)
+            .pool_max_idle_per_host(8)
+            .pool_idle_timeout(Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self {
@@ -236,6 +244,31 @@ impl TailDriveClient {
         if let Some(range) = range {
             request = request.header(RANGE, range);
         }
+        checked(request).await
+    }
+
+    /// Lightweight HEAD probe returning Content-Length, ETag, X-Content-SHA256, and Accept-Ranges
+    /// without transferring any file body bytes.
+    pub async fn head_file(&self, path: &str) -> Result<Response, ClientError> {
+        let request = self
+            .request(Method::HEAD, &["v1", "files", "content"])
+            .query(&[("path", path)]);
+        checked(request).await
+    }
+
+    /// Conditional range fetch guarded by `If-Range: <etag>` so striped downloads detect
+    /// concurrent overwrites atomically.
+    pub async fn download_if_range(
+        &self,
+        path: &str,
+        range: &str,
+        if_range: &str,
+    ) -> Result<Response, ClientError> {
+        let request = self
+            .request(Method::GET, &["v1", "files", "content"])
+            .query(&[("path", path)])
+            .header(RANGE, range)
+            .header(IF_RANGE, if_range);
         checked(request).await
     }
 

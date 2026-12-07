@@ -1490,6 +1490,274 @@ async fn thumbnail_endpoint_generates_caches_and_rejects_non_media() {
     server.stop().await;
 }
 
+struct CountingStorage {
+    inner: LocalFsStorage,
+    opens: AtomicUsize,
+}
+
+impl CountingStorage {
+    async fn new(dir: &TempDir) -> Arc<Self> {
+        Arc::new(Self {
+            inner: LocalFsStorage::new(dir.path()).await.unwrap(),
+            opens: AtomicUsize::new(0),
+        })
+    }
+}
+
+#[async_trait]
+impl StorageBackend for CountingStorage {
+    fn driver_name(&self) -> &'static str {
+        self.inner.driver_name()
+    }
+    async fn publish(&self, key: &str, staged: &Path) -> Result<(), StorageError> {
+        self.inner.publish(key, staged).await
+    }
+    async fn open(&self, key: &str, range: Range<u64>) -> Result<ByteStream, StorageError> {
+        self.opens.fetch_add(1, Ordering::SeqCst);
+        self.inner.open(key, range).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), StorageError> {
+        self.inner.delete(key).await
+    }
+    async fn disk_free_bytes(&self) -> Result<Option<u64>, StorageError> {
+        self.inner.disk_free_bytes().await
+    }
+}
+
+#[tokio::test]
+async fn streaming_head_conditional_cache_if_range_and_invalidation() {
+    let dir = TempDir::new().unwrap();
+    let storage = CountingStorage::new(&dir).await;
+    let server = Server::start(config(&dir, 4 * 1024 * 1024), Some(storage.clone())).await;
+    let client = server.typed();
+
+    let v1 = Bytes::from_static(b"0123456789abcdef");
+    let up1 = client
+        .put_file(
+            "media/clip.mp4",
+            UploadBody::from_bytes(v1.clone()),
+            Some("video/mp4"),
+            None,
+        )
+        .await
+        .unwrap();
+    let sha1 = up1.item.sha256.clone().unwrap();
+    let etag1 = up1.item.etag.clone().unwrap();
+    storage.opens.store(0, Ordering::SeqCst);
+
+    // 1. HEAD never opens storage.
+    let head = server
+        .http
+        .head(server.url(&format!(
+            "/v1/files/content?path=media/clip.mp4&v={sha1}&disposition=inline"
+        )))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(head.headers()["content-length"], "16");
+    assert_eq!(head.headers()["accept-ranges"], "bytes");
+    assert_eq!(
+        head.headers()["cache-control"],
+        "private, max-age=31536000, immutable"
+    );
+    assert_eq!(
+        head.headers()["content-disposition"],
+        "inline; filename*=UTF-8''clip.mp4"
+    );
+    assert_eq!(storage.opens.load(Ordering::SeqCst), 0);
+
+    // 2. If-None-Match returns 304 without opening storage.
+    let not_mod = server
+        .http
+        .get(server.url("/v1/files/content?path=media/clip.mp4"))
+        .bearer_auth(TOKEN)
+        .header("if-none-match", &etag1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(not_mod.headers()["cache-control"], "private, no-cache");
+    assert_eq!(storage.opens.load(Ordering::SeqCst), 0);
+
+    // 3. Matching If-Range returns 206; stale If-Range returns full 200.
+    let ranged = client
+        .download_if_range("media/clip.mp4", "bytes=4-7", &etag1)
+        .await
+        .unwrap();
+    assert_eq!(ranged.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(ranged.bytes().await.unwrap(), b"4567"[..]);
+    assert_eq!(storage.opens.load(Ordering::SeqCst), 1);
+
+    let full = client
+        .download_if_range("media/clip.mp4", "bytes=4-7", "\"stale-etag\"")
+        .await
+        .unwrap();
+    assert_eq!(full.status(), StatusCode::OK);
+    assert_eq!(full.bytes().await.unwrap(), v1);
+    // Block 0 was cached by the first range read -> 0 additional storage opens!
+    assert_eq!(storage.opens.load(Ordering::SeqCst), 1);
+
+    // 4. Unsafe SVG never served with inline disposition.
+    client
+        .put_file(
+            "media/vector.svg",
+            UploadBody::from_bytes(Bytes::from_static(b"<svg/>")),
+            Some("image/svg+xml"),
+            None,
+        )
+        .await
+        .unwrap();
+    let svg = server
+        .http
+        .get(server.url("/v1/files/content?path=media/vector.svg&disposition=inline"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        svg.headers()["content-disposition"],
+        "attachment; filename*=UTF-8''vector.svg"
+    );
+
+    // 5. Overwriting immediately invalidates both metadata cache and stream cache.
+    let v2 = Bytes::from_static(b"UPDATED-PAYLOAD-V2!");
+    client
+        .put_file(
+            "media/clip.mp4",
+            UploadBody::from_bytes(v2.clone()),
+            Some("video/mp4"),
+            None,
+        )
+        .await
+        .unwrap();
+    // Stale ?v= falls back to private, no-cache instead of immutable.
+    let refreshed = server
+        .http
+        .get(server.url(&format!("/v1/files/content?path=media/clip.mp4&v={sha1}")))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refreshed.status(), StatusCode::OK);
+    assert_eq!(refreshed.headers()["cache-control"], "private, no-cache");
+    assert_eq!(refreshed.bytes().await.unwrap(), v2);
+
+    // 6. Share HEAD preserves private, no-store without opening storage.
+    let share = client
+        .create_share(&CreateShareRequest {
+            path: "media/clip.mp4".to_owned(),
+            expires_in_seconds: 60,
+        })
+        .await
+        .unwrap();
+    let opens_before_share_head = storage.opens.load(Ordering::SeqCst);
+    let share_head = server
+        .http
+        .head(server.url(&share.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(share_head.status(), StatusCode::OK);
+    assert_eq!(share_head.headers()["cache-control"], "private, no-store");
+    assert_eq!(
+        storage.opens.load(Ordering::SeqCst),
+        opens_before_share_head
+    );
+
+    // 7. Deleting immediately invalidates metadata cache.
+    client.delete_file("media/clip.mp4", false).await.unwrap();
+    let gone = server
+        .http
+        .head(server.url("/v1/files/content?path=media/clip.mp4"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn stream_ticket_enables_scoped_range_streaming_and_blocks_misuse() {
+    let dir = TempDir::new().unwrap();
+    let server = Server::start(config(&dir, 4 * 1024 * 1024), None).await;
+    let client = server.typed();
+
+    put(&client, "videos/a.mp4", b"0123456789abcdefghij").await;
+    put(&client, "videos/b.mp4", b"secret-other-video!!").await;
+
+    // Minting a ticket requires normal authentication.
+    let unauth = server
+        .http
+        .post(server.url("/v1/files/stream-ticket"))
+        .json(&serde_json::json!({ "path": "videos/a.mp4" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let minted: serde_json::Value = server
+        .http
+        .post(server.url("/v1/files/stream-ticket"))
+        .bearer_auth(TOKEN)
+        .json(&serde_json::json!({ "path": "videos/a.mp4", "ttl_seconds": 300 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ticket = minted["ticket"].as_str().unwrap().to_owned();
+
+    // Ticket grants unauthenticated Range GET & HEAD for exact bound path.
+    let ok_range = server
+        .http
+        .get(server.url(&format!(
+            "/v1/files/content?path=videos/a.mp4&ticket={ticket}"
+        )))
+        .header("range", "bytes=5-14")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_range.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(ok_range.bytes().await.unwrap(), b"56789abcde"[..]);
+
+    let ok_head = server
+        .http
+        .head(server.url(&format!(
+            "/v1/files/content?path=videos/a.mp4&ticket={ticket}"
+        )))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_head.status(), StatusCode::OK);
+
+    // Ticket CANNOT access a different path.
+    let wrong_path = server
+        .http
+        .get(server.url(&format!(
+            "/v1/files/content?path=videos/b.mp4&ticket={ticket}"
+        )))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_path.status(), StatusCode::UNAUTHORIZED);
+
+    // Ticket CANNOT perform mutations or non-content endpoints.
+    let wrong_endpoint = server
+        .http
+        .delete(server.url(&format!("/v1/files?path=videos/a.mp4&ticket={ticket}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_endpoint.status(), StatusCode::UNAUTHORIZED);
+
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn media_ticket_enables_inline_range_streaming_and_highres_preview_only() {
     let dir = TempDir::new().unwrap();
@@ -1584,7 +1852,7 @@ async fn media_ticket_enables_inline_range_streaming_and_highres_preview_only() 
         .unwrap();
     assert_eq!(delete_attempt.status(), StatusCode::UNAUTHORIZED);
 
-    // XSS safeguard: HTML is forced to attachment even with inline=1.
+    // XSS safeguard: HTML is forced to attachment even with disposition=inline.
     let html_ticket = client
         .create_media_ticket("Camera Uploads/page.html", Some(300))
         .await

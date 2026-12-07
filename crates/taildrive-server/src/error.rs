@@ -108,3 +108,30 @@ impl From<rusqlite::Error> for ApiError {
         Self::internal(error)
     }
 }
+
+impl From<crate::storage::StorageError> for ApiError {
+    fn from(error: crate::storage::StorageError) -> Self {
+        use crate::storage::StorageError;
+        match error {
+            StorageError::NotFound => Self::not_found("file content is unavailable"),
+            StorageError::BodyInterrupted => Self::bad("upload body interrupted"),
+            StorageError::Mismatch {
+                expected_size,
+                actual_size,
+                expected_sha256,
+                actual_sha256,
+            } => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "ERR_CHECKSUM_MISMATCH",
+                "upload discarded: content does not match X-Content-SHA256 / expected size",
+            )
+            .details(json!({
+                "expected_size": expected_size,
+                "actual_size": actual_size,
+                "expected_sha256": expected_sha256,
+                "actual_sha256": actual_sha256,
+            })),
+            other => Self::internal(other),
+        }
+    }
+}

@@ -63,6 +63,16 @@ public final class SyncModel: ObservableObject {
 
     private let store = SettingsStore()
     private let queue = DispatchQueue(label: "com.taildrive.macos.sync", qos: .utility)
+    private let previewQueue = DispatchQueue(
+        label: "com.taildrive.macos.preview",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+    private let prefetchQueue = DispatchQueue(
+        label: "com.taildrive.macos.prefetch",
+        qos: .utility,
+        attributes: .concurrent
+    )
     private let network = NWPathMonitor()
     private var networkAvailable = true
     private var worker: SyncWorker?
@@ -359,7 +369,8 @@ public final class SyncModel: ObservableObject {
             completion(.failure(PreviewError("Configure your TailDrive server in Preferences first.")))
             return
         }
-        queue.async { [weak self] in
+        // Fast concurrent preview queue: never stalls behind background sync or thumbnail batching.
+        previewQueue.async { [weak self] in
             let deliver: (SyncUpdate) -> Void = { [weak self] update in
                 DispatchQueue.main.async { [weak self] in self?.receive(update, from: worker) }
             }
@@ -462,6 +473,52 @@ public final class SyncModel: ObservableObject {
         configuration?.server
     }
 
+    /// Opportunistically pre-warms an adjacent sibling file into PreviewCache without blocking UI.
+    public func prefetchOnlineOnlyForPreview(stub: PlaceholderStub) {
+        guard let worker, stub.sizeBytes > 0, stub.sizeBytes <= 32 * 1024 * 1024 else { return }
+        prefetchQueue.async {
+            _ = try? worker.fetchPreviewFile(stub: stub, deliver: { _ in })
+        }
+    }
+
+    /// Streams only the first `maxBytes` via HTTP Range for instant text/code previews on huge files.
+    public func fetchOnlineOnlyTextRange(
+        stub: PlaceholderStub,
+        maxBytes: Int = 256 * 1024,
+        completion: @escaping @MainActor (Result<(text: String, truncated: Bool), PreviewError>) -> Void
+    ) {
+        guard let url = contentStreamURL(forPath: stub.path, version: stub.sha256, inline: false) else {
+            completion(.failure(PreviewError("Configure your TailDrive server in Preferences first.")))
+            return
+        }
+        var request = URLRequest(url: url)
+        request.cachePolicy = .returnCacheDataElseLoad
+        if stub.sizeBytes > UInt64(maxBytes) {
+            request.setValue("bytes=0-\(maxBytes - 1)", forHTTPHeaderField: "Range")
+        }
+        if let token = bearerTokenForViewer(), !token.isEmpty {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            DispatchQueue.main.async {
+                if let error {
+                    completion(.failure(PreviewError("Could not stream \(stub.name): \(error.localizedDescription)")))
+                    return
+                }
+                guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                      let data else {
+                    let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                    completion(.failure(PreviewError("Could not load \(stub.name) (HTTP \(code)).")))
+                    return
+                }
+                let sliced = data.prefix(maxBytes)
+                let text = String(decoding: sliced, as: UTF8.self)
+                let truncated = Int64(stub.sizeBytes) > Int64(maxBytes)
+                completion(.success((text, truncated)))
+            }
+        }.resume()
+    }
+
     public func hydratePlaceholderForOffline(
         stub: PlaceholderStub,
         completion: @escaping @MainActor (Result<URL, PreviewError>) -> Void
@@ -488,11 +545,22 @@ public final class SyncModel: ObservableObject {
         }
     }
 
-    public func contentStreamURL(forPath path: String) -> URL? {
+    public func contentStreamURL(
+        forPath path: String,
+        version: String? = nil,
+        inline: Bool = false
+    ) -> URL? {
         guard let base = configuration?.server else { return nil }
         var components = URLComponents(url: base, resolvingAgainstBaseURL: false)
         components?.path = "/v1/files/content"
-        components?.queryItems = [URLQueryItem(name: "path", value: path)]
+        var items = [URLQueryItem(name: "path", value: path)]
+        if let version, !version.isEmpty {
+            items.append(URLQueryItem(name: "v", value: version))
+        }
+        if inline {
+            items.append(URLQueryItem(name: "disposition", value: "inline"))
+        }
+        components?.queryItems = items
         return components?.url
     }
 

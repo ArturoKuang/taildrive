@@ -2936,6 +2936,7 @@ dependencies = [
  "mime_guess",
  "nix",
  "opendal",
+ "opendal-http-transport-reqwest",
  "proptest",
  "rand",
  "reqwest",

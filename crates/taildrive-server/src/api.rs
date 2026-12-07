@@ -37,9 +37,16 @@ pub(crate) fn router(app: App) -> Router {
     let authenticated = Router::new()
         .route("/health", get(health))
         .route("/files", get(list_files).put(put_file).delete(delete_file))
-        .route("/files/content", get(get_content))
+        .route(
+            "/files/content",
+            get(content::get_content).head(content::head_content),
+        )
+        .route("/files/stream-ticket", post(content::create_stream_ticket))
         .route("/files/thumbnail", get(get_thumbnail))
-        .route("/files/media-ticket", post(crate::media_ticket::create_media_ticket))
+        .route(
+            "/files/media-ticket",
+            post(crate::media_ticket::create_media_ticket),
+        )
         .route("/files/sync-mode", put(set_sync_mode))
         .route("/folders", post(create_folder))
         .route("/uploads", post(init_upload))
@@ -61,7 +68,10 @@ pub(crate) fn router(app: App) -> Router {
     Router::new()
         .nest("/v1/reader", crate::reader::router())
         .nest("/v1", authenticated)
-        .route("/s/{token}", get(get_share))
+        .route(
+            "/s/{token}",
+            get(content::get_share).head(content::head_share),
+        )
         .method_not_allowed_fallback(method_not_allowed)
         .fallback(not_found)
         .with_state(app)
@@ -261,22 +271,13 @@ struct FileQuery {
     path: Option<String>,
     #[serde(default)]
     recursive: bool,
-    #[serde(default)]
-    inline: Option<String>,
 }
 
-fn file_query(
-    query: Result<Query<FileQuery>, QueryRejection>,
-) -> ApiResult<(DrivePath, bool, bool)> {
+fn file_query(query: Result<Query<FileQuery>, QueryRejection>) -> ApiResult<(DrivePath, bool)> {
     let Query(query) = query.map_err(|error| ApiError::bad(error.body_text()))?;
-    let inline = query
-        .inline
-        .as_deref()
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     Ok((
         parse_path(query.path.as_deref().unwrap_or_default())?,
         query.recursive,
-        inline,
     ))
 }
 
@@ -286,7 +287,7 @@ async fn put_file(
     headers: HeaderMap,
     body: Body,
 ) -> ApiResult<Response> {
-    let (path, _, _) = file_query(query)?;
+    let (path, _) = file_query(query)?;
     let size = content_length(&headers)?.ok_or_else(|| {
         ApiError::new(
             StatusCode::LENGTH_REQUIRED,
@@ -314,22 +315,12 @@ async fn put_file(
     Ok((write_status(created), Json(upload)).into_response())
 }
 
-async fn get_content(
-    State(app): State<App>,
-    query: Result<Query<FileQuery>, QueryRejection>,
-    headers: HeaderMap,
-) -> ApiResult<Response> {
-    let (path, _, inline) = file_query(query)?;
-    let (entry, range, stream) = app.state.drive.open_file(path, &headers).await?;
-    content::download(entry, range, stream, inline)
-}
-
 async fn delete_file(
     State(app): State<App>,
     query: Result<Query<FileQuery>, QueryRejection>,
     headers: HeaderMap,
 ) -> ApiResult<Json<taildrive_core::models::DeleteResponse>> {
-    let (path, recursive, _) = file_query(query)?;
+    let (path, recursive) = file_query(query)?;
     let sync_mode_aware = header_text(&headers, CLIENT_CAPABILITIES_HEADER)?.is_some_and(|raw| {
         raw.split(',')
             .any(|cap| cap.trim().eq_ignore_ascii_case(SYNC_MODE_CAPABILITY))
@@ -486,16 +477,6 @@ async fn revoke_share(
         .run(move |conn| db::revoke_share(conn, &id))
         .await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-async fn get_share(
-    State(app): State<App>,
-    path: Result<Path<String>, PathRejection>,
-    headers: HeaderMap,
-) -> ApiResult<Response> {
-    let Path(token) = path.map_err(|error| ApiError::bad(error.body_text()))?;
-    let (entry, range, stream) = app.state.drive.open_share(token, &headers).await?;
-    content::download(entry, range, stream, false)
 }
 
 fn read_json<T>(payload: Result<Json<T>, JsonRejection>) -> ApiResult<T> {
