@@ -21,11 +21,12 @@ use crate::{
     error::{ApiError, ApiResult},
 };
 
-const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_IMAGE_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_IMAGE_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_VIDEO_SOURCE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_CONCURRENT_JOBS: usize = 4;
-const JPEG_QUALITY: u8 = 78;
+const THUMB_JPEG_QUALITY: u8 = 78;
+const PREVIEW_JPEG_QUALITY: u8 = 84;
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,7 +59,8 @@ impl ThumbnailService {
         match requested.unwrap_or(256) {
             0..=160 => 128,
             161..=384 => 256,
-            _ => 512,
+            385..=800 => 512,
+            _ => 1600,
         }
     }
 
@@ -331,7 +333,12 @@ fn render_rust_image(
         )
     })?;
     let resized = resize_preserving_aspect(img, max_px);
-    encode_jpeg(&resized)
+    let quality = if max_px >= 1000 {
+        PREVIEW_JPEG_QUALITY
+    } else {
+        THUMB_JPEG_QUALITY
+    };
+    encode_jpeg(&resized, quality)
 }
 
 fn guess_image_format(raw: &[u8], name: &str, mime: Option<&str>) -> Option<ImageFormat> {
@@ -355,10 +362,10 @@ fn resize_preserving_aspect(img: DynamicImage, max_px: u32) -> DynamicImage {
     }
 }
 
-fn encode_jpeg(img: &DynamicImage) -> ApiResult<Vec<u8>> {
+fn encode_jpeg(img: &DynamicImage, quality: u8) -> ApiResult<Vec<u8>> {
     let rgb = img.to_rgb8();
     let mut out = Cursor::new(Vec::with_capacity(16 * 1024));
-    let mut encoder = JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY);
+    let mut encoder = JpegEncoder::new_with_quality(&mut out, quality);
     encoder
         .encode_image(&rgb)
         .map_err(|err| ApiError::internal(err.to_string()))?;
@@ -503,7 +510,8 @@ mod tests {
         assert_eq!(ThumbnailService::clamp_size(None), 256);
         assert_eq!(ThumbnailService::clamp_size(Some(64)), 128);
         assert_eq!(ThumbnailService::clamp_size(Some(200)), 256);
-        assert_eq!(ThumbnailService::clamp_size(Some(4096)), 512);
+        assert_eq!(ThumbnailService::clamp_size(Some(512)), 512);
+        assert_eq!(ThumbnailService::clamp_size(Some(4096)), 1600);
     }
 
     #[test]

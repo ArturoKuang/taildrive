@@ -93,6 +93,13 @@ export interface ListSharesResponse {
   items: ShareItem[];
 }
 
+export interface MediaTicketResponse {
+  ticket: string;
+  content_url: string;
+  preview_url: string;
+  expires_at: string;
+}
+
 export interface ErrorBody {
   code: string;
   message: string;

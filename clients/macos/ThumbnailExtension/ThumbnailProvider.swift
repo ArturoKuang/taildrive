@@ -78,24 +78,15 @@ final class TailDriveThumbnailProvider: QLThumbnailProvider {
         image: CGImage,
         isVideo: Bool
     ) {
-        let rect = CGRect(origin: .zero, size: size)
-        let radius = max(4, min(size.width, size.height) * 0.06)
-
         ctx.saveGState()
-        let clipPath = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
-        ctx.addPath(clipPath)
-        ctx.clip()
+        defer { ctx.restoreGState() }
+        normalizeScale(in: ctx, logicalSize: size)
+
+        // Fill 100% edge-to-edge with no corner clipping so Finder's thumbnail framing never
+        // exposes a white backing card behind transparent corners.
+        let rect = CGRect(origin: .zero, size: size)
         ctx.interpolationQuality = .high
         ctx.draw(image, in: rect)
-        ctx.restoreGState()
-
-        // Subtle crisp border so bright/white photos stand out in light or dark Finder themes.
-        ctx.saveGState()
-        ctx.addPath(clipPath)
-        ctx.setStrokeColor(CGColor(red: 0, green: 0, blue: 0, alpha: 0.16))
-        ctx.setLineWidth(max(1.0, min(size.width, size.height) * 0.008))
-        ctx.strokePath()
-        ctx.restoreGState()
 
         if isVideo {
             drawVideoPlayBadge(in: ctx, size: size)
@@ -104,6 +95,10 @@ final class TailDriveThumbnailProvider: QLThumbnailProvider {
     }
 
     private static func drawFallbackIcon(in ctx: CGContext, size: CGSize, icon: NSImage) {
+        ctx.saveGState()
+        defer { ctx.restoreGState() }
+        normalizeScale(in: ctx, logicalSize: size)
+
         let rect = CGRect(origin: .zero, size: size)
         let graphics = NSGraphicsContext(cgContext: ctx, flipped: false)
         NSGraphicsContext.saveGraphicsState()
@@ -112,6 +107,29 @@ final class TailDriveThumbnailProvider: QLThumbnailProvider {
         NSGraphicsContext.restoreGraphicsState()
 
         drawCloudBadge(in: ctx, size: size)
+    }
+
+    /// Normalizes the drawing transform so logical coordinates `(0, 0, logicalSize.width, logicalSize.height)`
+    /// always fill 100% of the backing `CGBitmapContext`.
+    ///
+    /// On macOS Retina displays (`request.scale == 2.0`), `QLThumbnailReply(contextSize:drawing:)`
+    /// creates a `(scale * w, scale * h)` bitmap context with an identity CTM (`1x`), which causes
+    /// unscaled point drawing to occupy only the bottom-left quarter of the thumbnail canvas.
+    private static func normalizeScale(in ctx: CGContext, logicalSize: CGSize) {
+        guard logicalSize.width > 0, logicalSize.height > 0, ctx.width > 0, ctx.height > 0 else {
+            return
+        }
+        let userSize = ctx.convertToUserSpace(
+            CGSize(width: CGFloat(ctx.width), height: CGFloat(ctx.height))
+        )
+        let scaleX = abs(userSize.width) / logicalSize.width
+        let scaleY = abs(userSize.height) / logicalSize.height
+        guard scaleX.isFinite, scaleY.isFinite, scaleX > 0.01, scaleY > 0.01 else {
+            return
+        }
+        if abs(scaleX - 1.0) > 0.01 || abs(scaleY - 1.0) > 0.01 {
+            ctx.scaleBy(x: scaleX, y: scaleY)
+        }
     }
 
     private static func drawVideoPlayBadge(in ctx: CGContext, size: CGSize) {
@@ -165,7 +183,7 @@ final class TailDriveThumbnailProvider: QLThumbnailProvider {
         ctx.setFillColor(CGColor(red: 0.01, green: 0.41, blue: 0.63, alpha: 1.0))
         ctx.fillEllipse(in: inner)
 
-        // Draw white SF Symbol cloud-download glyph inside the circle.
+        // Draw white SF Symbol cloud-download glyph inside the circle at full Retina crispness.
         let graphics = NSGraphicsContext(cgContext: ctx, flipped: false)
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = graphics
@@ -175,22 +193,15 @@ final class TailDriveThumbnailProvider: QLThumbnailProvider {
         ) {
             let pointSize = max(8, inner.width * 0.48)
             let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .semibold)
+                .applying(NSImage.SymbolConfiguration(paletteColors: [.white]))
             let styled = symbol.withSymbolConfiguration(config) ?? symbol
-            let tinted = NSImage(size: styled.size)
-            tinted.lockFocus()
-            NSColor.white.set()
-            let bounds = NSRect(origin: .zero, size: styled.size)
-            styled.draw(in: bounds)
-            bounds.fill(using: .sourceAtop)
-            tinted.unlockFocus()
-
             let drawRect = NSRect(
                 x: inner.midX - styled.size.width / 2,
                 y: inner.midY - styled.size.height / 2,
                 width: styled.size.width,
                 height: styled.size.height
             )
-            tinted.draw(in: drawRect)
+            styled.draw(in: drawRect)
         }
         NSGraphicsContext.restoreGraphicsState()
         ctx.restoreGState()

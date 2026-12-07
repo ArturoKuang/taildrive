@@ -57,6 +57,7 @@ public final class SyncModel: ObservableObject {
     @Published public private(set) var saving = false
     @Published public private(set) var serverVersion: String?
     @Published public private(set) var serverLatestBuild: UInt64?
+    @Published public private(set) var onlineOnlyCacheLimit: OnlineOnlyCacheLimit = .gb1
 
     public var onOpenHydratedFile: ((URL) -> Void)?
 
@@ -86,6 +87,7 @@ public final class SyncModel: ObservableObject {
     public init() {
         configuration = store.configuration
         paused = store.paused
+        onlineOnlyCacheLimit = store.onlineOnlyCacheLimit
         if let configuration {
             do {
                 try start(configuration, token: store.token(for: configuration.server))
@@ -135,7 +137,11 @@ public final class SyncModel: ObservableObject {
                 let result = Result {
                     let client = try Self.makeClient(configuration, token: token)
                     let health = try client.health()
-                    let worker = try SyncWorker(configuration: configuration, client: client)
+                    let worker = try SyncWorker(
+                        configuration: configuration,
+                        client: client,
+                        autoEvictMaxBytes: SettingsStore().onlineOnlyCacheLimit.rawValue
+                    )
                     try SettingsStore().save(configuration, token: token)
                     return (worker, health)
                 }
@@ -248,9 +254,22 @@ public final class SyncModel: ObservableObject {
         }
     }
 
+    public func setOnlineOnlyCacheLimit(_ limit: OnlineOnlyCacheLimit) {
+        onlineOnlyCacheLimit = limit
+        store.onlineOnlyCacheLimit = limit
+        worker?.setAutoEvictMaxBytes(limit.rawValue)
+        if limit != .manual {
+            syncNow()
+        }
+    }
+
+    public func freeAllTemporaryCopies() {
+        freeLocalCopies(under: "")
+    }
+
     public func freeLocalCopies(under path: String) {
         guard let worker, busyFolderPath == nil else { return }
-        busyFolderPath = path
+        busyFolderPath = path.isEmpty ? "__all__" : path
         statusNotice = nil
         syncError = nil
         queue.async { [weak self] in
@@ -260,7 +279,9 @@ public final class SyncModel: ObservableObject {
                 self.busyFolderPath = nil
                 switch result {
                 case .success:
-                    self.statusNotice = "Replacing local copies in \(path) with online-only placeholders."
+                    self.statusNotice = path.isEmpty
+                        ? "Freeing temporary local copies in online-only folders."
+                        : "Replacing local copies in \(path) with online-only placeholders."
                     self.syncNow()
                 case .failure(let error):
                     self.record(error)
@@ -370,6 +391,86 @@ public final class SyncModel: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Dropbox-style double-click open: downloads the online-only file in place inside
+    /// `~/TailDrive`, verifies SHA-256, replaces the `.taildrive` stub atomically, and
+    /// delivers the real local file URL to open in its native macOS app.
+    public func hydrateAndOpenPlaceholder(
+        stub: PlaceholderStub,
+        onProgress: @escaping @MainActor (Double?, Double) -> Void,
+        completion: @escaping @MainActor (Result<URL, PreviewError>) -> Void
+    ) {
+        guard let worker else {
+            completion(.failure(PreviewError("Configure your TailDrive server in Preferences first.")))
+            return
+        }
+        worker.control.unblock(stub.path)
+        queue.async { [weak self] in
+            let deliver: (SyncUpdate) -> Void = { [weak self] update in
+                DispatchQueue.main.async { [weak self] in
+                    self?.receive(update, from: worker)
+                    if case .transfer(let transfer) = update, transfer.path == stub.path {
+                        onProgress(transfer.progress, transfer.bytesPerSecond)
+                    }
+                }
+            }
+            let result = Result { try worker.hydrate(path: stub.path, deliver: deliver) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.worker === worker else { return }
+                switch result {
+                case .success(let localURL):
+                    self.syncNow()
+                    completion(.success(localURL))
+                case .failure(let error):
+                    if let ffi = error as? FfiError, case .Cancelled = ffi {
+                        completion(.failure(PreviewError("Download cancelled.")))
+                    } else if let ffi = error as? FfiError, case .Transport = ffi {
+                        let size = ByteCountFormatter.string(fromByteCount: Int64(stub.sizeBytes), countStyle: .file)
+                        self.connection = self.networkAvailable ? .unreachable : .offline
+                        completion(.failure(PreviewError("\(stub.name) is online-only (\(size)). Connect to Tailscale to open it.")))
+                    } else {
+                        completion(.failure(PreviewError("Could not download \(stub.name): \(Self.message(for: error))")))
+                    }
+                }
+            }
+        }
+    }
+
+    public func cancelHydration(forPath path: String) {
+        worker?.control.block(path)
+    }
+
+    public func createShareLinkForLocalURL(
+        _ url: URL,
+        completion: @escaping @MainActor (Result<URL, PreviewError>) -> Void
+    ) {
+        guard let worker else {
+            completion(.failure(PreviewError("Configure your TailDrive server in Preferences first.")))
+            return
+        }
+        guard let drivePath = worker.drivePath(forLocalURL: url) else {
+            completion(.failure(PreviewError("Item is outside your TailDrive folder.")))
+            return
+        }
+        queue.async { [weak self] in
+            let result = Result { try worker.createShareLink(forDrivePath: drivePath) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.worker === worker else { return }
+                switch result {
+                case .success(let shareURL):
+                    self.statusNotice = "Copied share link for \(url.lastPathComponent.replacingOccurrences(of: PlaceholderStub.suffix, with: ""))."
+                    completion(.success(shareURL))
+                case .failure(let error):
+                    self.record(error)
+                    completion(.failure(PreviewError(Self.message(for: error))))
+                }
+            }
+        }
+    }
+
+    public func webURLForLocalURL(_ url: URL) -> URL? {
+        configuration?.server
     }
 
     /// Opportunistically pre-warms an adjacent sibling file into PreviewCache without blocking UI.
@@ -482,7 +583,14 @@ public final class SyncModel: ObservableObject {
 
     private func start(_ configuration: DriveConfiguration, token: String) throws {
         let client = try Self.makeClient(configuration, token: token)
-        install(try SyncWorker(configuration: configuration, client: client), configuration: configuration)
+        install(
+            try SyncWorker(
+                configuration: configuration,
+                client: client,
+                autoEvictMaxBytes: onlineOnlyCacheLimit.rawValue
+            ),
+            configuration: configuration
+        )
     }
 
     nonisolated private static func makeClient(

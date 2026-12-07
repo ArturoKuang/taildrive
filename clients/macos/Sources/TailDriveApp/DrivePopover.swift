@@ -6,7 +6,6 @@ import TailDriveSyncKit
 struct DrivePopover: View {
     @ObservedObject var model: SyncModel
     @ObservedObject var updater: AppUpdater
-    @Environment(\.openWindow) private var openWindow
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
 
@@ -114,8 +113,8 @@ struct DrivePopover: View {
                 let isOnlineOnly = folder.syncMode == .onlineOnly
                 let isBusy = model.busyFolderPath == folder.path
                 HStack(spacing: 8) {
-                    Image(systemName: isOnlineOnly ? "folder.badge.cloud" : "folder")
-                        .foregroundStyle(isOnlineOnly ? cloudForeground : .secondary)
+                    Image(systemName: isOnlineOnly ? "icloud" : "checkmark.circle.fill")
+                        .foregroundStyle(isOnlineOnly ? cloudForeground : .green)
                         .frame(width: 16)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(folder.name)
@@ -141,7 +140,7 @@ struct DrivePopover: View {
                             } label: {
                                 Label(
                                     isOnlineOnly ? "Make available offline" : "Available offline (Active)",
-                                    systemImage: "internaldrive"
+                                    systemImage: "checkmark.circle.fill"
                                 )
                             }
                             .disabled(!isOnlineOnly || model.connection != .online)
@@ -178,16 +177,16 @@ struct DrivePopover: View {
                             }
                         } label: {
                             HStack(spacing: 4) {
-                                Image(systemName: isOnlineOnly ? "icloud" : "internaldrive")
+                                Image(systemName: isOnlineOnly ? "icloud" : "checkmark.circle.fill")
                                     .font(.system(size: 10))
                                 Text(isOnlineOnly ? "Online-only" : "Offline")
                                     .font(.system(size: 11, weight: .medium))
                             }
                             .padding(.horizontal, 7)
                             .padding(.vertical, 3)
-                            .foregroundStyle(isOnlineOnly ? cloudForeground : .secondary)
+                            .foregroundStyle(isOnlineOnly ? cloudForeground : .green)
                             .background(
-                                isOnlineOnly ? cloudBackground : Color.secondary.opacity(0.08),
+                                isOnlineOnly ? cloudBackground : Color.green.opacity(0.1),
                                 in: Capsule()
                             )
                         }
@@ -430,8 +429,7 @@ struct DrivePopover: View {
     }
 
     private func showPreferences() {
-        openWindow(id: "preferences")
-        NSApp.activate()
+        PreferencesWindowController.shared.show(model: model, updater: updater)
     }
 
     private func name(_ path: String) -> String {

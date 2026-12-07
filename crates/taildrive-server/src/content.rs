@@ -54,8 +54,14 @@ pub(crate) enum Disposition {
 }
 
 impl Disposition {
-    pub(crate) fn from_query(raw: Option<&str>, mime: Option<&str>) -> Self {
-        if raw.is_some_and(|v| v.eq_ignore_ascii_case("inline")) && is_safe_inline_mime(mime) {
+    pub(crate) fn from_query(
+        disposition: Option<&str>,
+        inline: Option<&str>,
+        mime: Option<&str>,
+    ) -> Self {
+        let wants_inline = disposition.is_some_and(|v| v.eq_ignore_ascii_case("inline"))
+            || inline.is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        if wants_inline && is_safe_inline_mime(mime) {
             Self::Inline
         } else {
             Self::Attachment
@@ -64,7 +70,13 @@ impl Disposition {
 }
 
 fn is_safe_inline_mime(mime: Option<&str>) -> bool {
-    let lower = mime.unwrap_or("").to_ascii_lowercase();
+    let lower = mime
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     if lower == "image/svg+xml" {
         return false;
     }
@@ -72,6 +84,7 @@ fn is_safe_inline_mime(mime: Option<&str>) -> bool {
         || lower.starts_with("audio/")
         || lower.starts_with("image/")
         || lower == "application/pdf"
+        || lower == "text/plain"
 }
 
 pub(crate) fn matches_if_none_match(headers: &HeaderMap, etag: Option<&str>) -> bool {
@@ -248,6 +261,7 @@ pub(crate) fn serve_outcome(
     outcome: OpenOutcome,
     version_param: Option<&str>,
     disposition_param: Option<&str>,
+    inline_param: Option<&str>,
     is_share: bool,
 ) -> ApiResult<Response> {
     match outcome {
@@ -268,7 +282,7 @@ pub(crate) fn serve_outcome(
             let disposition = if is_share {
                 Disposition::Attachment
             } else {
-                Disposition::from_query(disposition_param, entry.item.mime.as_deref())
+                Disposition::from_query(disposition_param, inline_param, entry.item.mime.as_deref())
             };
             download(entry, range, stream, cache, disposition)
         }
@@ -280,6 +294,7 @@ pub(crate) fn serve_head(
     headers: &HeaderMap,
     version_param: Option<&str>,
     disposition_param: Option<&str>,
+    inline_param: Option<&str>,
     is_share: bool,
 ) -> ApiResult<Response> {
     let cache = if is_share {
@@ -293,7 +308,7 @@ pub(crate) fn serve_head(
     let disposition = if is_share {
         Disposition::Attachment
     } else {
-        Disposition::from_query(disposition_param, entry.item.mime.as_deref())
+        Disposition::from_query(disposition_param, inline_param, entry.item.mime.as_deref())
     };
     head(entry, cache, disposition)
 }
@@ -303,6 +318,7 @@ pub(crate) struct ContentQuery {
     path: Option<String>,
     v: Option<String>,
     disposition: Option<String>,
+    inline: Option<String>,
 }
 
 pub(crate) async fn get_content(
@@ -313,7 +329,13 @@ pub(crate) async fn get_content(
     let Query(q) = query.map_err(|error| ApiError::bad(error.body_text()))?;
     let path = parse_path(q.path.as_deref().unwrap_or_default())?;
     let outcome = app.state.drive.open_file(path, &headers).await?;
-    serve_outcome(outcome, q.v.as_deref(), q.disposition.as_deref(), false)
+    serve_outcome(
+        outcome,
+        q.v.as_deref(),
+        q.disposition.as_deref(),
+        q.inline.as_deref(),
+        false,
+    )
 }
 
 pub(crate) async fn head_content(
@@ -329,6 +351,7 @@ pub(crate) async fn head_content(
         &headers,
         q.v.as_deref(),
         q.disposition.as_deref(),
+        q.inline.as_deref(),
         false,
     )
 }
@@ -363,7 +386,7 @@ pub(crate) async fn get_share(
 ) -> ApiResult<Response> {
     let Path(token) = path.map_err(|error| ApiError::bad(error.body_text()))?;
     let outcome = app.state.drive.open_share(token, &headers).await?;
-    serve_outcome(outcome, None, None, true)
+    serve_outcome(outcome, None, None, None, true)
 }
 
 pub(crate) async fn head_share(
@@ -373,7 +396,7 @@ pub(crate) async fn head_share(
 ) -> ApiResult<Response> {
     let Path(token) = path.map_err(|error| ApiError::bad(error.body_text()))?;
     let entry = app.state.drive.head_share(token).await?;
-    serve_head(entry, &headers, None, None, true)
+    serve_head(entry, &headers, None, None, None, true)
 }
 
 #[cfg(test)]
@@ -421,15 +444,19 @@ mod tests {
         assert!(!honor_range(&h2, Some("\"other\"")));
 
         assert_eq!(
-            Disposition::from_query(Some("inline"), Some("video/mp4")),
+            Disposition::from_query(Some("inline"), None, Some("video/mp4")),
             Disposition::Inline
         );
         assert_eq!(
-            Disposition::from_query(Some("inline"), Some("image/svg+xml")),
+            Disposition::from_query(None, Some("true"), Some("image/png")),
+            Disposition::Inline
+        );
+        assert_eq!(
+            Disposition::from_query(Some("inline"), None, Some("image/svg+xml")),
             Disposition::Attachment
         );
         assert_eq!(
-            Disposition::from_query(Some("inline"), Some("text/html")),
+            Disposition::from_query(Some("inline"), None, Some("text/html")),
             Disposition::Attachment
         );
     }

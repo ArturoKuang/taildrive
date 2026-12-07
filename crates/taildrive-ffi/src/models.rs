@@ -1,6 +1,6 @@
 pub use taildrive_core::models::{
-    DeleteResponse, FileItem, FileType, HealthResponse, ListFilesResponse, QuotaInfo, QuotaStatus,
-    SetSyncModeResponse, ShareItem, SyncMode,
+    DeleteResponse, FileItem, FileType, HealthResponse, ListFilesResponse, MediaTicketResponse,
+    QuotaInfo, QuotaStatus, SetSyncModeResponse, ShareItem, SyncMode,
 };
 
 #[uniffi::remote(Enum)]
@@ -95,4 +95,12 @@ struct ShareItem {
     url: String,
     expires_at: String,
     created_at: String,
+}
+
+#[uniffi::remote(Record)]
+struct MediaTicketResponse {
+    ticket: String,
+    content_url: String,
+    preview_url: String,
+    expires_at: String,
 }

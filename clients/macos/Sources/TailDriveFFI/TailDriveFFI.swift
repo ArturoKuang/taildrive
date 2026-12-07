@@ -611,6 +611,8 @@ public protocol TailDriveFfiClientProtocol: AnyObject, Sendable {
 
     func createFolder(path: String) throws  -> FileItem
 
+    func createMediaTicket(path: String, ttlSeconds: UInt64?) throws  -> MediaTicketResponse
+
     func createShare(path: String, expiresInSeconds: UInt64) throws  -> ShareItem
 
     func deletePath(path: String, recursive: Bool) throws  -> DeleteResponse
@@ -705,6 +707,17 @@ open func createFolder(path: String)throws  -> FileItem  {
     uniffi_taildrive_ffi_fn_method_taildrivefficlient_create_folder(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(path),uniffiCallStatus
+    )
+})
+}
+
+open func createMediaTicket(path: String, ttlSeconds: UInt64?)throws  -> MediaTicketResponse  {
+    return try  FfiConverterTypeMediaTicketResponse_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_taildrive_ffi_fn_method_taildrivefficlient_create_media_ticket(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(path),
+        FfiConverterOptionUInt64.lower(ttlSeconds),uniffiCallStatus
     )
 })
 }
@@ -1249,6 +1262,68 @@ public func FfiConverterTypeListFilesResponse_lift(_ buf: RustBuffer) throws -> 
 #endif
 public func FfiConverterTypeListFilesResponse_lower(_ value: ListFilesResponse) -> RustBuffer {
     return FfiConverterTypeListFilesResponse.lower(value)
+}
+
+
+public struct MediaTicketResponse: Equatable, Hashable {
+    public var ticket: String
+    public var contentUrl: String
+    public var previewUrl: String
+    public var expiresAt: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(ticket: String, contentUrl: String, previewUrl: String, expiresAt: String) {
+        self.ticket = ticket
+        self.contentUrl = contentUrl
+        self.previewUrl = previewUrl
+        self.expiresAt = expiresAt
+    }
+
+
+
+
+}
+
+#if compiler(>=6)
+extension MediaTicketResponse: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMediaTicketResponse: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MediaTicketResponse {
+        return
+            try MediaTicketResponse(
+                ticket: FfiConverterString.read(from: &buf),
+                contentUrl: FfiConverterString.read(from: &buf),
+                previewUrl: FfiConverterString.read(from: &buf),
+                expiresAt: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MediaTicketResponse, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.ticket, into: &buf)
+        FfiConverterString.write(value.contentUrl, into: &buf)
+        FfiConverterString.write(value.previewUrl, into: &buf)
+        FfiConverterString.write(value.expiresAt, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMediaTicketResponse_lift(_ buf: RustBuffer) throws -> MediaTicketResponse {
+    return try FfiConverterTypeMediaTicketResponse.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMediaTicketResponse_lower(_ value: MediaTicketResponse) -> RustBuffer {
+    return FfiConverterTypeMediaTicketResponse.lower(value)
 }
 
 
@@ -2668,6 +2743,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_taildrive_ffi_checksum_method_taildrivefficlient_create_folder() != 40067) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_taildrive_ffi_checksum_method_taildrivefficlient_create_media_ticket() != 37503) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_taildrive_ffi_checksum_method_taildrivefficlient_create_share() != 17519) {

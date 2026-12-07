@@ -37,9 +37,16 @@ pub(crate) fn router(app: App) -> Router {
     let authenticated = Router::new()
         .route("/health", get(health))
         .route("/files", get(list_files).put(put_file).delete(delete_file))
-        .route("/files/content", get(content::get_content).head(content::head_content))
+        .route(
+            "/files/content",
+            get(content::get_content).head(content::head_content),
+        )
         .route("/files/stream-ticket", post(content::create_stream_ticket))
         .route("/files/thumbnail", get(get_thumbnail))
+        .route(
+            "/files/media-ticket",
+            post(crate::media_ticket::create_media_ticket),
+        )
         .route("/files/sync-mode", put(set_sync_mode))
         .route("/folders", post(create_folder))
         .route("/uploads", post(init_upload))
@@ -61,7 +68,10 @@ pub(crate) fn router(app: App) -> Router {
     Router::new()
         .nest("/v1/reader", crate::reader::router())
         .nest("/v1", authenticated)
-        .route("/s/{token}", get(content::get_share).head(content::head_share))
+        .route(
+            "/s/{token}",
+            get(content::get_share).head(content::head_share),
+        )
         .method_not_allowed_fallback(method_not_allowed)
         .fallback(not_found)
         .with_state(app)

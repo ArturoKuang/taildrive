@@ -8,6 +8,7 @@ import type {
   InitUploadResponse,
   ListFilesResponse,
   ListSharesResponse,
+  MediaTicketResponse,
   SetSyncModeResponse,
   ShareItem,
   SyncMode,
@@ -136,7 +137,7 @@ export function hasStoredToken(): boolean {
 
 export function getThumbnailUrl(
   path: string,
-  size: 128 | 256 | 512 = 256,
+  size: 128 | 256 | 512 | 1600 = 256,
   ticket?: string | null,
 ): string {
   const params = new URLSearchParams({ path, size: String(size) });
@@ -153,6 +154,19 @@ export function getContentUrl(
   if (opts?.disposition) params.set('disposition', opts.disposition);
   if (opts?.ticket) params.set('ticket', opts.ticket);
   return `/v1/files/content?${params.toString()}`;
+}
+
+export async function createMediaTicket(
+  path: string,
+  ttlSeconds = 900,
+  signal?: AbortSignal,
+): Promise<MediaTicketResponse> {
+  return requestJson<MediaTicketResponse>('/v1/files/media-ticket', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path, ttl_seconds: ttlSeconds }),
+    signal,
+  });
 }
 
 export interface StreamTicketResponse {
@@ -174,7 +188,7 @@ export async function createStreamTicket(
 
 export async function fetchThumbnailBlob(
   path: string,
-  size: 128 | 256 | 512 = 256,
+  size: 128 | 256 | 512 | 1600 = 256,
   signal?: AbortSignal,
 ): Promise<Blob> {
   const res = await fetch(getThumbnailUrl(path, size), {

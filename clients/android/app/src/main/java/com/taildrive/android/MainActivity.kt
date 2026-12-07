@@ -38,6 +38,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Refresh
@@ -76,6 +77,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -94,11 +96,13 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
     val network by model.network.collectAsStateWithLifecycle()
     val transfers by model.transfers.collectAsStateWithLifecycle()
     val backups by model.backups.collectAsStateWithLifecycle()
+    val offlineIndices by model.offlineIndices.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
     val account = state.connection?.accountKey
     val accountTransfers = transfers.filter { it.account == account }
     val backup = backups[account] ?: BackupStatus()
+    val offlineIndex = offlineIndices[account] ?: OfflineIndex()
     val online = network == NetworkState.Connected && state.folderError == null
     var search by rememberSaveable { mutableStateOf(false) }
     var fabOpen by remember { mutableStateOf(false) }
@@ -114,7 +118,8 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
         if (uri != null) model.queueUpload(uri, uploadParent)
     }
     val saveFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-        val selected = state.preview?.item?.takeIf { it.id == downloadId }
+        val selected = state.actionSheetItem?.takeIf { it.id == downloadId }
+            ?: state.viewer?.items?.firstOrNull { it.id == downloadId }
             ?: state.files.firstOrNull { it.id == downloadId }
         if (uri != null && selected != null) model.queueDownload(uri, selected)
         downloadId = null
@@ -170,162 +175,243 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
     LaunchedEffect(model) {
         model.messages.collect { snackbar.showSnackbar(it) }
     }
+    LaunchedEffect(model) {
+        model.openExternally.collect { (file, item) ->
+            try {
+                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                val mime = item.mime?.takeIf { it.isNotBlank() } ?: "*/*"
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, mime)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(Intent.createChooser(intent, "Open ${item.name} with"))
+            } catch (_: ActivityNotFoundException) {
+                model.notify("No installed app can open ${item.name}.")
+            } catch (failure: Exception) {
+                model.notify(failure.message ?: "Could not open ${item.name}.")
+            }
+        }
+    }
     LifecycleResumeEffect(model) {
         model.onResume()
         onPauseOrDispose {}
     }
     BackHandler(state.showSetup && state.connection != null) { model.cancelSetup() }
-    BackHandler(!state.showSetup && state.tab == DriveTab.Files && (search || state.path.isNotEmpty())) {
-        if (search) {
-            model.query("")
-            search = false
-        } else model.folder(state.path.substringBeforeLast('/', ""))
+    BackHandler(!state.showSetup && state.viewer == null && state.tab == DriveTab.Files && (search || state.filter == FilesFilter.Offline || state.path.isNotEmpty())) {
+        when {
+            search -> {
+                model.query("")
+                search = false
+            }
+            state.filter == FilesFilter.Offline -> model.filter(FilesFilter.All)
+            else -> model.folder(state.path.substringBeforeLast('/', ""))
+        }
     }
-    BackHandler(!state.showSetup && state.tab != DriveTab.Files) { model.tab(DriveTab.Files) }
+    BackHandler(!state.showSetup && state.viewer == null && state.tab != DriveTab.Files) { model.tab(DriveTab.Files) }
 
-    Scaffold(
-        contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal),
-        snackbarHost = { SnackbarHost(snackbar) },
-        topBar = {
-            val title = if (state.showSetup || state.initializing) "TailDrive" else state.tab.title
-            Surface(color = MaterialTheme.colorScheme.surface) {
-                Column(Modifier.statusBarsPadding()) {
-                    Row(
-                        Modifier.fillMaxWidth().height(56.dp).padding(start = 16.dp, end = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (state.showSetup && state.connection != null) {
-                            IconButton(onClick = model::cancelSetup) {
-                                Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back")
-                            }
-                        }
-                        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-                        StatusDot(network)
-                        if (!state.showSetup && !state.initializing) {
-                            if (state.tab == DriveTab.Files) {
-                                IconButton(onClick = {
-                                    search = !search
-                                    if (!search) model.query("")
-                                }) {
-                                    Icon(if (search) Icons.Default.Close else Icons.Default.Search,
-                                        if (search) "Close search" else "Search")
-                                }
-                            }
-                            IconButton(onClick = { model.editConnection() }) {
-                                Icon(Icons.Default.Settings, "Connection settings")
-                            }
-                        } else Spacer(Modifier.width(8.dp))
-                    }
-                    HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
-                }
-            }
-        },
-        bottomBar = {
-            if (!state.showSetup && !state.initializing) {
+    Box(Modifier.fillMaxSize()) {
+        Scaffold(
+            contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal),
+            snackbarHost = { SnackbarHost(snackbar) },
+            topBar = {
+                val title = if (state.showSetup || state.initializing) "TailDrive" else state.tab.title
                 Surface(color = MaterialTheme.colorScheme.surface) {
-                    Column(Modifier.navigationBarsPadding()) {
-                        HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
-                        NavigationBar(
-                            modifier = Modifier.height(64.dp),
-                            containerColor = MaterialTheme.colorScheme.surface,
-                            tonalElevation = 0.dp,
-                            windowInsets = WindowInsets(0, 0, 0, 0),
+                    Column(Modifier.statusBarsPadding()) {
+                        Row(
+                            Modifier.fillMaxWidth().height(56.dp).padding(start = 16.dp, end = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            DriveTab.entries.forEach { tab ->
-                                NavigationBarItem(
-                                    selected = state.tab == tab,
-                                    onClick = { model.tab(tab) },
-                                    icon = {
-                                        val icon = when (tab) {
-                                            DriveTab.Files -> R.drawable.ic_folder
-                                            DriveTab.Backup -> R.drawable.ic_backup
-                                            DriveTab.Transfers -> R.drawable.ic_transfers
+                            if (state.showSetup && state.connection != null) {
+                                IconButton(onClick = model::cancelSetup) {
+                                    Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back")
+                                }
+                            }
+                            Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                            StatusDot(network)
+                            if (!state.showSetup && !state.initializing) {
+                                if (state.tab == DriveTab.Files) {
+                                    IconButton(onClick = model::toggleGridView) {
+                                        if (state.gridView) {
+                                            Icon(Icons.AutoMirrored.Filled.List, "Switch to list view")
+                                        } else {
+                                            Icon(painterResource(R.drawable.ic_grid), "Switch to grid view", Modifier.size(20.dp))
                                         }
-                                        Icon(painterResource(icon), null, Modifier.size(22.dp))
-                                    },
-                                    label = { Text(tab.title, style = MaterialTheme.typography.labelMedium) },
-                                )
+                                    }
+                                    IconButton(onClick = {
+                                        search = !search
+                                        if (!search) model.query("")
+                                    }) {
+                                        Icon(
+                                            if (search) Icons.Default.Close else Icons.Default.Search,
+                                            if (search) "Close search" else "Search",
+                                        )
+                                    }
+                                }
+                                IconButton(onClick = { model.editConnection() }) {
+                                    Icon(Icons.Default.Settings, "Connection settings")
+                                }
+                            } else Spacer(Modifier.width(8.dp))
+                        }
+                        HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
+                    }
+                }
+            },
+            bottomBar = {
+                if (!state.showSetup && !state.initializing) {
+                    Surface(color = MaterialTheme.colorScheme.surface) {
+                        Column(Modifier.navigationBarsPadding()) {
+                            HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
+                            NavigationBar(
+                                modifier = Modifier.height(64.dp),
+                                containerColor = MaterialTheme.colorScheme.surface,
+                                tonalElevation = 0.dp,
+                                windowInsets = WindowInsets(0, 0, 0, 0),
+                            ) {
+                                DriveTab.entries.forEach { tab ->
+                                    NavigationBarItem(
+                                        selected = state.tab == tab,
+                                        onClick = { model.tab(tab) },
+                                        icon = {
+                                            val icon = when (tab) {
+                                                DriveTab.Files -> R.drawable.ic_folder
+                                                DriveTab.Backup -> R.drawable.ic_backup
+                                                DriveTab.Transfers -> R.drawable.ic_transfers
+                                            }
+                                            Icon(painterResource(icon), null, Modifier.size(22.dp))
+                                        },
+                                        label = { Text(tab.title, style = MaterialTheme.typography.labelMedium) },
+                                    )
+                                }
                             }
                         }
                     }
                 }
-            }
-        },
-        floatingActionButton = {
-            if (online && !state.showSetup && !state.initializing && state.tab == DriveTab.Files) {
-                Box {
-                    FloatingActionButton(
-                        onClick = { fabOpen = true },
-                        modifier = Modifier.size(56.dp),
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = MaterialTheme.colorScheme.onPrimary,
-                    ) { Icon(Icons.Default.Add, "Add to drive") }
-                    DropdownMenu(expanded = fabOpen, onDismissRequest = { fabOpen = false }) {
-                        DropdownMenuItem(text = { Text("Upload file") }, onClick = {
-                            fabOpen = false
-                            upload()
-                        })
-                        DropdownMenuItem(text = { Text("New folder") }, onClick = {
-                            fabOpen = false
-                            folderName = ""
-                            folderDialog = true
-                        })
+            },
+            floatingActionButton = {
+                if (online && !state.showSetup && !state.initializing && state.tab == DriveTab.Files && state.filter == FilesFilter.All) {
+                    Box {
+                        FloatingActionButton(
+                            onClick = { fabOpen = true },
+                            modifier = Modifier.size(56.dp),
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary,
+                        ) { Icon(Icons.Default.Add, "Add to drive") }
+                        DropdownMenu(expanded = fabOpen, onDismissRequest = { fabOpen = false }) {
+                            DropdownMenuItem(text = { Text("Upload file") }, onClick = {
+                                fabOpen = false
+                                upload()
+                            })
+                            DropdownMenuItem(text = { Text("New folder") }, onClick = {
+                                fabOpen = false
+                                folderName = ""
+                                folderDialog = true
+                            })
+                        }
+                    }
+                }
+            },
+        ) { padding ->
+            Box(Modifier.fillMaxSize().padding(padding)) {
+                when {
+                    state.initializing -> CircularProgressIndicator(Modifier.size(28.dp).align(Alignment.Center))
+                    state.showSetup -> SetupPane(state, network, model::connect, ::openTailscale, model::checkForUpdates, ::openUrl)
+                    else -> Column(Modifier.fillMaxSize()) {
+                        if (network != NetworkState.Connected) {
+                            NetworkBanner(network, model::refresh, ::openTailscale)
+                        }
+                        when (state.tab) {
+                            DriveTab.Files -> FilesPane(
+                                state = state,
+                                offlineIndex = offlineIndex,
+                                online = online,
+                                showSearch = search,
+                                query = model::query,
+                                sort = model::sort,
+                                filter = model::filter,
+                                openFolder = model::folder,
+                                openFile = model::openViewer,
+                                openActions = model::openActionSheet,
+                                clearOffline = model::clearOfflineFiles,
+                                refresh = model::refresh,
+                                upload = ::upload,
+                                loadThumbnail = model::loadThumbnailBitmap,
+                            )
+                            DriveTab.Backup -> BackupPane(
+                                backup = backup,
+                                freeUp = state.freeUp,
+                                network = network,
+                                permitted = context.hasCameraPermissions(),
+                                toggle = { enabled ->
+                                    if (enabled && !context.hasCameraPermissions()) {
+                                        pendingCameraAction = "backup"
+                                        permissions.launch(cameraPermissionRequest())
+                                    } else model.backup(enabled)
+                                },
+                                run = {
+                                    if (context.hasCameraPermissions()) model.backup(true)
+                                    else {
+                                        pendingCameraAction = "backup"
+                                        permissions.launch(cameraPermissionRequest())
+                                    }
+                                },
+                                freeUpSpace = {
+                                    if (context.hasCameraPermissions()) model.scanFreeUpSpace()
+                                    else {
+                                        pendingCameraAction = "freeUp"
+                                        permissions.launch(cameraPermissionRequest())
+                                    }
+                                },
+                            )
+                            DriveTab.Transfers -> TransfersPane(accountTransfers, model::retry, model::dismiss)
+                        }
                     }
                 }
             }
-        },
-    ) { padding ->
-        Box(Modifier.fillMaxSize().padding(padding)) {
-            when {
-                state.initializing -> CircularProgressIndicator(Modifier.size(28.dp).align(Alignment.Center))
-                state.showSetup -> SetupPane(state, network, model::connect, ::openTailscale, model::checkForUpdates, ::openUrl)
-                else -> Column(Modifier.fillMaxSize()) {
-                    if (network != NetworkState.Connected) {
-                        NetworkBanner(network, model::refresh, ::openTailscale)
-                    }
-                    when (state.tab) {
-                        DriveTab.Files -> FilesPane(
-                            state, online, search, model::query, model::sort, model::folder, model::preview,
-                            model::refresh, ::upload,
-                        )
-                        DriveTab.Backup -> BackupPane(
-                            backup = backup,
-                            freeUp = state.freeUp,
-                            network = network,
-                            permitted = context.hasCameraPermissions(),
-                            toggle = { enabled ->
-                                if (enabled && !context.hasCameraPermissions()) {
-                                    pendingCameraAction = "backup"
-                                    permissions.launch(cameraPermissionRequest())
-                                } else model.backup(enabled)
-                            },
-                            run = {
-                                if (context.hasCameraPermissions()) model.backup(true)
-                                else {
-                                    pendingCameraAction = "backup"
-                                    permissions.launch(cameraPermissionRequest())
-                                }
-                            },
-                            freeUpSpace = {
-                                if (context.hasCameraPermissions()) model.scanFreeUpSpace()
-                                else {
-                                    pendingCameraAction = "freeUp"
-                                    permissions.launch(cameraPermissionRequest())
-                                }
-                            },
-                        )
-                        DriveTab.Transfers -> TransfersPane(accountTransfers, model::retry, model::dismiss)
-                    }
-                }
+        }
+
+        // Full-screen Dropbox-style swipeable media & document viewer.
+        if (!state.showSetup) {
+            state.viewer?.let { launch ->
+                MediaViewerScreen(
+                    items = launch.items,
+                    initialPath = launch.initialPath,
+                    offlineIndex = offlineIndex,
+                    pinningPaths = state.pinningPaths,
+                    online = online,
+                    onClose = model::closeViewer,
+                    onLoadThumbnail = model::loadThumbnailBitmap,
+                    onResolveStreamUri = model::resolveStreamUri,
+                    onResolveLocalFile = model::resolveLocalFile,
+                    onToggleOffline = model::toggleOfflinePin,
+                    onOpenWith = model::openWithExternalApp,
+                    onDownload = ::download,
+                    onShare = model::share,
+                    onShowDetails = model::showDetails,
+                    onDelete = { item -> deleting = item },
+                )
             }
         }
     }
 
     if (!state.showSetup) {
-        state.preview?.let {
-            FileInspector(it, online, model::dismissPreview, model::folder, ::download, model::share) { item ->
-                deleting = item
-            }
+        state.actionSheetItem?.let { item ->
+            FileActionSheet(
+                item = item,
+                isPinned = offlineIndex.isPinned(item),
+                isPinning = item.path in state.pinningPaths,
+                online = online,
+                dismiss = model::dismissActionSheet,
+                onToggleOffline = model::toggleOfflinePin,
+                onOpenWith = model::openWithExternalApp,
+                onDownload = ::download,
+                onShare = model::share,
+                onToggleMacSync = model::setMacSyncMode,
+                onDetails = model::showDetails,
+                onDelete = { target -> deleting = target },
+            )
+        }
+        state.detailItem?.let { item ->
+            FileDetailsDialog(item = item, isPinned = offlineIndex.isPinned(item), dismiss = model::dismissDetails)
         }
         if (folderDialog) {
             AlertDialog(
@@ -349,8 +435,12 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
             AlertDialog(
                 onDismissRequest = { deleting = null },
                 title = { Text("Delete ${item.name}?") },
-                text = { Text(if (item.isFolder) "This permanently deletes the folder and its contents."
-                    else "This permanently deletes the file.") },
+                text = {
+                    Text(
+                        if (item.isFolder) "This permanently deletes the folder and its contents."
+                        else "This permanently deletes the file.",
+                    )
+                },
                 confirmButton = {
                     TextButton(enabled = online, onClick = { deleting = null; model.delete(item) }) {
                         Text("Delete", color = MaterialTheme.colorScheme.error)
@@ -478,10 +568,12 @@ internal fun StatusDot(network: NetworkState) {
 private fun NetworkBanner(network: NetworkState, retry: () -> Unit, tailscale: () -> Unit) {
     Surface(color = MaterialTheme.colorScheme.surfaceVariant) {
         Column(Modifier.fillMaxWidth()) {
-            Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp).heightIn(min = 48.dp),
-                verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp).heightIn(min = 48.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Text(
-                    if (network == NetworkState.Offline) "Offline · read-only cache" else "Tailscale disconnected",
+                    if (network == NetworkState.Offline) "Offline · pinned files available" else "Tailscale disconnected",
                     Modifier.weight(1f),
                     color = LocalDriveColors.current.warning,
                     style = MaterialTheme.typography.labelMedium,

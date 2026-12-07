@@ -1653,10 +1653,18 @@ async fn streaming_head_conditional_cache_if_range_and_invalidation() {
         .await
         .unwrap();
     let opens_before_share_head = storage.opens.load(Ordering::SeqCst);
-    let share_head = server.http.head(server.url(&share.url)).send().await.unwrap();
+    let share_head = server
+        .http
+        .head(server.url(&share.url))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(share_head.status(), StatusCode::OK);
     assert_eq!(share_head.headers()["cache-control"], "private, no-store");
-    assert_eq!(storage.opens.load(Ordering::SeqCst), opens_before_share_head);
+    assert_eq!(
+        storage.opens.load(Ordering::SeqCst),
+        opens_before_share_head
+    );
 
     // 7. Deleting immediately invalidates metadata cache.
     client.delete_file("media/clip.mp4", false).await.unwrap();
@@ -1746,6 +1754,122 @@ async fn stream_ticket_enables_scoped_range_streaming_and_blocks_misuse() {
         .await
         .unwrap();
     assert_eq!(wrong_endpoint.status(), StatusCode::UNAUTHORIZED);
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn media_ticket_enables_inline_range_streaming_and_highres_preview_only() {
+    let dir = TempDir::new().unwrap();
+    let server = Server::start(config(&dir, 4 * 1024 * 1024), None).await;
+    let client = server.typed();
+
+    let mut png_bytes = std::io::Cursor::new(Vec::new());
+    let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+        1800,
+        900,
+        image::Rgb([24, 100, 220]),
+    ));
+    img.write_to(&mut png_bytes, image::ImageFormat::Png)
+        .unwrap();
+    let raw_png = png_bytes.into_inner();
+    client
+        .put_file(
+            "Camera Uploads/trip photo.png",
+            UploadBody::from_bytes(Bytes::from(raw_png.clone())),
+            Some("image/png"),
+            None,
+        )
+        .await
+        .unwrap();
+    client
+        .put_file(
+            "Camera Uploads/page.html",
+            UploadBody::from_bytes(Bytes::from_static(b"<script>alert(1)</script>")),
+            Some("text/html"),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let ticket = client
+        .create_media_ticket("Camera Uploads/trip photo.png", Some(300))
+        .await
+        .unwrap();
+
+    // Unauthenticated Range stream with signed ticket returns 206 + inline disposition.
+    let partial = server
+        .http
+        .get(server.url(&ticket.content_url))
+        .header(reqwest::header::RANGE, "bytes=0-15")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+    assert!(
+        partial.headers()[reqwest::header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .starts_with("inline;")
+    );
+    assert_eq!(partial.bytes().await.unwrap().as_ref(), &raw_png[..16]);
+
+    // Unauthenticated 1600px preview rendition with signed ticket succeeds.
+    let preview = server
+        .http
+        .get(server.url(&ticket.preview_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preview.status(), StatusCode::OK);
+    let preview_bytes = preview.bytes().await.unwrap();
+    let decoded = image::load_from_memory(&preview_bytes).unwrap();
+    assert_eq!(decoded.width(), 1600);
+    assert_eq!(decoded.height(), 800);
+
+    // Ticket is rejected for other paths and for non-read methods.
+    let wrong_path = server
+        .http
+        .get(server.url("/v1/files/content"))
+        .query(&[
+            ("path", "Camera Uploads/page.html"),
+            ("ticket", ticket.ticket.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_path.status(), StatusCode::UNAUTHORIZED);
+
+    let delete_attempt = server
+        .http
+        .delete(server.url("/v1/files"))
+        .query(&[
+            ("path", "Camera Uploads/trip photo.png"),
+            ("ticket", ticket.ticket.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(delete_attempt.status(), StatusCode::UNAUTHORIZED);
+
+    // XSS safeguard: HTML is forced to attachment even with disposition=inline.
+    let html_ticket = client
+        .create_media_ticket("Camera Uploads/page.html", Some(300))
+        .await
+        .unwrap();
+    let html_resp = server
+        .http
+        .get(server.url(&html_ticket.content_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(html_resp.status(), StatusCode::OK);
+    assert!(
+        html_resp.headers()[reqwest::header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .starts_with("attachment;")
+    );
 
     server.stop().await;
 }

@@ -184,6 +184,29 @@ internal class HttpTailDriveRepository(
         }
     }
 
+    override suspend fun fetchThumbnail(path: String, size: Int): ByteArray {
+        val req = request(
+            "files", "thumbnail",
+            path = DrivePaths.normalize(path),
+            parameters = mapOf("size" to size.toString()),
+        ).get().build()
+        return execute(req) { response -> response.body?.bytes() ?: missingBody() }
+    }
+
+    override suspend fun createMediaTicket(path: String, ttlSeconds: Long): MediaTicket {
+        val req = request("files", "media-ticket")
+            .post(body(MediaTicketRequest(DrivePaths.normalize(path), ttlSeconds)))
+            .build()
+        return json<MediaTicket>(req).absolute(base)
+    }
+
+    override suspend fun setSyncMode(path: String, onlineOnly: Boolean): DriveItem {
+        val req = request("files", "sync-mode")
+            .put(body(SyncModeRequest(DrivePaths.normalize(path), if (onlineOnly) "online_only" else "offline")))
+            .build()
+        return json<SyncModeResult>(req).item
+    }
+
     private fun request(
         vararg segments: String,
         path: String? = null,
@@ -245,6 +268,15 @@ internal class HttpTailDriveRepository(
         val path: String,
         @SerialName("expires_in_seconds") val expiresIn: Long,
     )
+    @Serializable private data class MediaTicketRequest(
+        val path: String,
+        @SerialName("ttl_seconds") val ttlSeconds: Long,
+    )
+    @Serializable private data class SyncModeRequest(
+        val path: String,
+        @SerialName("sync_mode") val syncMode: String,
+    )
+    @Serializable private data class SyncModeResult(val item: DriveItem)
 
     private companion object {
         val JSON = "application/json".toMediaType()

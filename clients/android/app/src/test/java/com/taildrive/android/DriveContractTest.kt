@@ -125,4 +125,46 @@ class DriveContractTest {
         assertEquals(listOf("match.jpg"), selected.map { it.item })
         assertTrue(selectBackedUpMedia(local, emptyList()).isEmpty())
     }
+
+    @Test fun offlineStorePinsVerifiesAndEvictsFilesAndFolders() {
+        val root = java.nio.file.Files.createTempDirectory("td-offline-test").toFile()
+        try {
+            val store = OfflineStore(root)
+            val account = "acct01"
+            val photo = DriveItem(
+                id = "f_1",
+                name = "sunset.heic",
+                path = "Camera Uploads/sunset.heic",
+                type = "file",
+                sizeBytes = 12,
+                mime = "image/heic",
+                sha256 = "a".repeat(64),
+                updatedAt = "2026-12-07T00:00:00Z",
+                syncMode = "online_only",
+            )
+            assertEquals(MediaKind.Image, photo.mediaKind())
+            assertTrue(photo.isThumbnailable())
+            assertTrue(photo.isOnlineOnlyOnMac)
+
+            val staged = java.io.File(root, "stage.bin").apply { writeBytes("hello-photos".toByteArray()) }
+            val installed = store.installPinnedFile(account, photo, staged)
+            assertTrue(installed.isFile)
+            assertEquals(installed.absolutePath, store.localFile(account, photo)?.absolutePath)
+            assertEquals(12L, store.load(account).totalBytes)
+
+            // Version bump invalidates exact-sha match until re-synced, while still available offline if needed.
+            val updated = photo.copy(sha256 = "b".repeat(64))
+            assertEquals(null, store.localFile(account, updated))
+            assertEquals(installed.absolutePath, store.localFileAnyVersion(account, photo.path)?.absolutePath)
+
+            // Unpinning the parent folder deletes the local file cleanly.
+            store.markFolderPinned(account, "Camera Uploads")
+            assertTrue(store.load(account).pinnedFolders.contains("Camera Uploads"))
+            store.unpinFolder(account, "Camera Uploads")
+            assertFalse(installed.exists())
+            assertEquals(0L, store.load(account).totalBytes)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
 }

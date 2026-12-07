@@ -50,6 +50,8 @@ internal class DriveServices(val context: Context) {
     val transfers = TransferStore(context)
     val backup = BackupStore(context)
     val cache = DirectoryCache(context)
+    val offline = OfflineStore(context)
+    val mediaCache = MediaCache(context)
     val work by lazy { WorkManager.getInstance(context) }
     val uploadLock = Mutex()
 
