@@ -634,7 +634,15 @@ final class TailDriveSyncKitTests: XCTestCase {
             let repository = URL(fileURLWithPath: #filePath)
                 .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
                 .deletingLastPathComponent().deletingLastPathComponent()
-            let candidate = repository.appendingPathComponent("target/debug/taildrive-server")
+            let targetDir: URL
+            if let configured = ProcessInfo.processInfo.environment["CARGO_TARGET_DIR"], !configured.isEmpty {
+                targetDir = configured.hasPrefix("/")
+                    ? URL(fileURLWithPath: configured, isDirectory: true)
+                    : repository.appendingPathComponent(configured, isDirectory: true)
+            } else {
+                targetDir = repository.appendingPathComponent("target", isDirectory: true)
+            }
+            let candidate = targetDir.appendingPathComponent("debug/taildrive-server")
             let executable = try XCTUnwrap(
                 FileManager.default.isExecutableFile(atPath: candidate.path) ? candidate : nil,
                 "Build the loopback test server with cargo test --workspace or cargo build -p taildrive-server."

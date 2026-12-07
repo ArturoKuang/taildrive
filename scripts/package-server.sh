@@ -28,6 +28,7 @@ case "$(uname -m)" in
     *) echo "Unsupported arch: $(uname -m)" >&2; exit 1 ;;
 esac
 
+target_dir=${CARGO_TARGET_DIR:-"$repo_root/target"}
 cargo build --locked --release -p taildrive-server
 
 if [ -d "$repo_root/web" ] && command -v npm >/dev/null 2>&1; then
@@ -36,7 +37,7 @@ fi
 
 stage_dir=$(mktemp -d)
 trap 'rm -rf "$stage_dir"' EXIT
-install -m 755 "$repo_root/target/release/taildrive-server" "$stage_dir/taildrive-server"
+install -m 755 "$target_dir/release/taildrive-server" "$stage_dir/taildrive-server"
 if [ -d "$repo_root/web/dist" ]; then
     cp -R "$repo_root/web/dist" "$stage_dir/web-dist"
 fi
