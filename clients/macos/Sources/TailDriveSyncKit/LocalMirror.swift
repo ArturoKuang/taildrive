@@ -1,10 +1,23 @@
 import Foundation
 import TailDriveFFI
 
-struct LocalEntry {
+enum LocalMaterialization: Equatable, Sendable {
+    case full
+    case placeholder
+}
+
+struct LocalEntry: Equatable {
     let kind: FileType
     let size: UInt64
     let sha256: String?
+    let materialization: LocalMaterialization
+
+    init(kind: FileType, size: UInt64, sha256: String?, materialization: LocalMaterialization = .full) {
+        self.kind = kind
+        self.size = size
+        self.sha256 = sha256
+        self.materialization = materialization
+    }
 }
 
 struct LocalMirror {
@@ -31,12 +44,14 @@ struct LocalMirror {
     let root: URL
     private let files = FileManager.default
     private var hashes: [String: (FileStamp, String)] = [:]
+    private var placeholders: [String: (FileStamp, PlaceholderStub)] = [:]
 
     init(root: URL) { self.root = root }
 
     mutating func scan() throws -> [String: LocalEntry] {
         var entries: [String: LocalEntry] = [:]
         var nextHashes: [String: (FileStamp, String)] = [:]
+        var nextPlaceholders: [String: (FileStamp, PlaceholderStub)] = [:]
         var pending: [(String, URL)] = [("", root)]
         while let (parent, directory) = pending.popLast() {
             try requireDirectory(directory)
@@ -52,27 +67,59 @@ struct LocalMirror {
                 let type = status.st_mode & S_IFMT
                 guard type == S_IFDIR || type == S_IFREG else { continue }
 
+                if type == S_IFDIR {
+                    let path = try TailDriveFFI.normalizeDrivePath(raw: parent.isEmpty ? name : "\(parent)/\(name)")
+                    if let existing = entries[path], existing.materialization != .placeholder {
+                        throw SyncError.message("Multiple local items map to \(path).")
+                    }
+                    entries[path] = LocalEntry(kind: .folder, size: 0, sha256: nil, materialization: .full)
+                    pending.append((path, child))
+                    continue
+                }
+
+                let stamp = FileStamp(status)
+                if let logicalName = PlaceholderStub.logicalName(fromPlaceholderName: name),
+                   stamp.size > 0, stamp.size <= PlaceholderStub.maxStubBytes,
+                   let logicalPath = try? TailDriveFFI.normalizeDrivePath(
+                       raw: parent.isEmpty ? logicalName : "\(parent)/\(logicalName)"
+                   ) {
+                    let stub: PlaceholderStub?
+                    if let cached = placeholders[logicalPath], cached.0 == stamp {
+                        stub = cached.1
+                    } else {
+                        stub = PlaceholderStub.read(from: child, expectedPath: logicalPath)
+                    }
+                    if let stub {
+                        nextPlaceholders[logicalPath] = (stamp, stub)
+                        // A real local file or folder always takes precedence over a stale placeholder.
+                        if entries[logicalPath] == nil {
+                            entries[logicalPath] = LocalEntry(
+                                kind: .file,
+                                size: stub.sizeBytes,
+                                sha256: stub.sha256,
+                                materialization: .placeholder
+                            )
+                        }
+                        continue
+                    }
+                }
+
                 let path = try TailDriveFFI.normalizeDrivePath(raw: parent.isEmpty ? name : "\(parent)/\(name)")
-                if entries[path] != nil {
+                if let existing = entries[path], existing.materialization == .full {
                     throw SyncError.message("Multiple local items map to \(path).")
                 }
-                if type == S_IFDIR {
-                    entries[path] = LocalEntry(kind: .folder, size: 0, sha256: nil)
-                    pending.append((path, child))
+                let hash: String
+                if let cached = hashes[path], cached.0 == stamp {
+                    hash = cached.1
                 } else {
-                    let stamp = FileStamp(status)
-                    let hash: String
-                    if let cached = hashes[path], cached.0 == stamp {
-                        hash = cached.1
-                    } else {
-                        hash = try TailDriveFFI.hashFileSha256(localPath: child.path)
-                    }
-                    nextHashes[path] = (stamp, hash)
-                    entries[path] = LocalEntry(kind: .file, size: UInt64(stamp.size), sha256: hash)
+                    hash = try TailDriveFFI.hashFileSha256(localPath: child.path)
                 }
+                nextHashes[path] = (stamp, hash)
+                entries[path] = LocalEntry(kind: .file, size: UInt64(stamp.size), sha256: hash, materialization: .full)
             }
         }
         hashes = nextHashes
+        placeholders = nextPlaceholders
         return entries
     }
 
@@ -88,6 +135,15 @@ struct LocalMirror {
         return url
     }
 
+    func placeholderDestination(for path: String) throws -> URL {
+        let target = try destination(for: path)
+        let stubURL = PlaceholderStub.placeholderURL(for: target)
+        if (try? files.attributesOfItem(atPath: stubURL.path)[.type] as? FileAttributeType) == .typeSymbolicLink {
+            throw SyncError.message("Sync cannot follow the symbolic link at \(stubURL.path).")
+        }
+        return stubURL
+    }
+
     private func requireDirectory(_ url: URL) throws {
         let type = try files.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType
         guard type == .typeDirectory else {
@@ -96,18 +152,34 @@ struct LocalMirror {
     }
 
     func validate(_ url: URL, expected: LocalEntry?, path: String) throws {
-        let type = try? files.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType
+        let realType = try? files.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType
+        let stubURL = PlaceholderStub.placeholderURL(for: url)
+        let stubType = try? files.attributesOfItem(atPath: stubURL.path)[.type] as? FileAttributeType
+
         guard let expected else {
-            if type != nil { throw SyncError.changed(path) }
+            if realType != nil { throw SyncError.changed(path) }
+            if stubType == .typeRegular, PlaceholderStub.read(from: stubURL, expectedPath: path) != nil {
+                throw SyncError.changed(path)
+            }
             return
         }
         switch expected.kind {
         case .folder:
-            guard type == .typeDirectory else { throw SyncError.changed(path) }
+            guard realType == .typeDirectory else { throw SyncError.changed(path) }
         case .file:
-            guard type == .typeRegular,
-                  try TailDriveFFI.hashFileSha256(localPath: url.path) == expected.sha256 else {
-                throw SyncError.changed(path)
+            switch expected.materialization {
+            case .full:
+                guard realType == .typeRegular,
+                      try TailDriveFFI.hashFileSha256(localPath: url.path) == expected.sha256 else {
+                    throw SyncError.changed(path)
+                }
+            case .placeholder:
+                guard realType == nil,
+                      stubType == .typeRegular,
+                      let stub = PlaceholderStub.read(from: stubURL, expectedPath: path),
+                      stub.sha256 == expected.sha256 else {
+                    throw SyncError.changed(path)
+                }
             }
         }
     }
@@ -117,6 +189,9 @@ struct LocalMirror {
     ) throws -> String {
         let original = try destination(for: path)
         try validate(original, expected: expected, path: path)
+        let source = expected.materialization == .placeholder
+            ? PlaceholderStub.placeholderURL(for: original)
+            : original
         let host = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -125,9 +200,12 @@ struct LocalMirror {
             let tag = attempt == 0 ? timestamp : "\(timestamp)-\(attempt)"
             let sibling = try TailDriveFFI.formatConflictPath(path: path, host: host, ts: tag)
             let url = try destination(for: sibling)
+            let target = expected.materialization == .placeholder
+                ? PlaceholderStub.placeholderURL(for: url)
+                : url
             if occupiedRemotePaths.contains(sibling) { continue }
-            if (try? files.attributesOfItem(atPath: url.path)) != nil { continue }
-            try files.moveItem(at: original, to: url)
+            if (try? files.attributesOfItem(atPath: target.path)) != nil { continue }
+            try files.moveItem(at: source, to: target)
             return sibling
         }
         throw SyncError.message("Could not find an available conflict name for \(path).")
@@ -136,14 +214,74 @@ struct LocalMirror {
     func install(_ staged: URL, expected: LocalEntry?, path: String) throws {
         let destination = try destination(for: path)
         try validate(destination, expected: expected, path: path)
-        if expected == nil {
+        let hadRealFile = expected?.materialization == .full
+        if !hadRealFile {
             try files.moveItem(at: staged, to: destination)
         } else if rename(staged.path, destination.path) != 0 {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
+        removeStalePlaceholderIfPresent(at: destination, path: path)
+    }
+
+    /// Writes or updates an online-only `.taildrive` placeholder for `item`.
+    ///
+    /// When `expected` is a `.full` local file, this re-verifies the live file's
+    /// SHA-256 against `item.sha256` right before removing the offline copy so
+    /// unbacked-up local edits are NEVER lost.
+    func writePlaceholder(for item: FileItem, server: URL, expected: LocalEntry?) throws {
+        guard let stub = PlaceholderStub(item: item, server: server) else {
+            throw SyncError.changed(item.path)
+        }
+        let target = try destination(for: item.path)
+        try validate(target, expected: expected, path: item.path)
+        let stubURL = try placeholderDestination(for: item.path)
+
+        if let expected, expected.kind == .file, expected.materialization == .full {
+            // Double-verify live on-disk hash matches remote item right before eviction.
+            guard try TailDriveFFI.hashFileSha256(localPath: target.path).lowercased() == stub.sha256 else {
+                throw SyncError.changed(item.path)
+            }
+            try PlaceholderStub.write(stub, to: stubURL)
+            // Verify one final time before removing the offline file; rollback stub if edited concurrently.
+            guard try TailDriveFFI.hashFileSha256(localPath: target.path).lowercased() == stub.sha256 else {
+                try? files.removeItem(at: stubURL)
+                throw SyncError.changed(item.path)
+            }
+            do {
+                try files.removeItem(at: target)
+            } catch CocoaError.fileNoSuchFile {
+                return
+            }
+        } else {
+            try PlaceholderStub.write(stub, to: stubURL)
+        }
+    }
+
+    func removeStalePlaceholderIfPresent(for path: String) {
+        guard let target = try? destination(for: path) else { return }
+        removeStalePlaceholderIfPresent(at: target, path: path)
+    }
+
+    private func removeStalePlaceholderIfPresent(at target: URL, path: String) {
+        let stubURL = PlaceholderStub.placeholderURL(for: target)
+        guard PlaceholderStub.read(from: stubURL, expectedPath: path) != nil else { return }
+        try? files.removeItem(at: stubURL)
     }
 
     func delete(_ url: URL, expected: LocalEntry, path: String) throws {
+        if expected.kind == .file && expected.materialization == .placeholder {
+            let stubURL = PlaceholderStub.placeholderURL(for: url)
+            let type = try? files.attributesOfItem(atPath: stubURL.path)[.type] as? FileAttributeType
+            if type == nil { return }
+            try validate(url, expected: expected, path: path)
+            do {
+                try files.removeItem(at: stubURL)
+            } catch CocoaError.fileNoSuchFile {
+                return
+            }
+            return
+        }
+
         let type = try? files.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType
         if type == nil { return }
         try validate(url, expected: expected, path: path)

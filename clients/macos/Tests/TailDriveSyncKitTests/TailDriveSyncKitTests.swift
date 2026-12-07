@@ -403,6 +403,167 @@ final class TailDriveSyncKitTests: XCTestCase {
         }
     }
 
+    func testOnlineOnlyFolderCreatesPlaceholdersEvictsOfflineCopiesAndHydratesOnOpen() throws {
+        try withTestServer { server, root in
+            let files = FileManager.default
+            let folderA = root.appendingPathComponent("client-a", isDirectory: true)
+            let stateA = root.appendingPathComponent("state-a", isDirectory: true)
+            let folderB = root.appendingPathComponent("client-b", isDirectory: true)
+            let stateB = root.appendingPathComponent("state-b", isDirectory: true)
+
+            let clientA = try makeClient(server)
+            let workerA = try SyncWorker(
+                configuration: DriveConfiguration(server: server, folder: folderA),
+                client: clientA, stateDirectory: stateA
+            )
+            workerA.control.setRunning(true)
+
+            let clientB = try makeClient(server)
+            let workerB = try SyncWorker(
+                configuration: DriveConfiguration(server: server, folder: folderB),
+                client: clientB, stateDirectory: stateB
+            )
+            workerB.control.setRunning(true)
+
+            // Seed three folders: Camera Uploads, s23, and SecondBrain.
+            let photoData = Data(repeating: 0x41, count: 64 * 1024)
+            let videoData = Data(repeating: 0x42, count: 128 * 1024)
+            let noteData = Data("# SecondBrain note\n".utf8)
+
+            try files.createDirectory(at: folderA.appendingPathComponent("Camera Uploads"), withIntermediateDirectories: true)
+            try files.createDirectory(at: folderA.appendingPathComponent("s23/DCIM"), withIntermediateDirectories: true)
+            try files.createDirectory(at: folderA.appendingPathComponent("SecondBrain"), withIntermediateDirectories: true)
+            try photoData.write(to: folderA.appendingPathComponent("Camera Uploads/photo1.jpg"))
+            try videoData.write(to: folderA.appendingPathComponent("s23/DCIM/vid1.mp4"))
+            try noteData.write(to: folderA.appendingPathComponent("SecondBrain/note.md"))
+
+            // Initial default offline sync A -> server -> B.
+            try workerA.sync { _ in }
+            try workerB.sync { _ in }
+
+            let photoB = folderB.appendingPathComponent("Camera Uploads/photo1.jpg")
+            let vid1B = folderB.appendingPathComponent("s23/DCIM/vid1.mp4")
+            let noteB = folderB.appendingPathComponent("SecondBrain/note.md")
+            XCTAssertEqual(try Data(contentsOf: photoB), photoData)
+            XCTAssertEqual(try Data(contentsOf: vid1B), videoData)
+            XCTAssertEqual(try Data(contentsOf: noteB), noteData)
+
+            // Mark Camera Uploads and s23 as online-only on the server.
+            _ = try workerA.setSyncMode(path: "Camera Uploads", mode: .onlineOnly)
+            _ = try workerA.setSyncMode(path: "s23", mode: .onlineOnly)
+
+            // Sync both clients: verified offline files are safely evicted to tiny .taildrive placeholders!
+            try workerA.sync { _ in }
+            var lastSummaries: [FolderSyncSummary] = []
+            try workerB.sync { update in
+                if case .folders(let summaries, _, _) = update { lastSummaries = summaries }
+            }
+
+            let photoBStub = PlaceholderStub.placeholderURL(for: photoB)
+            let vid1BStub = PlaceholderStub.placeholderURL(for: vid1B)
+            XCTAssertFalse(files.fileExists(atPath: photoB.path))
+            XCTAssertFalse(files.fileExists(atPath: vid1B.path))
+            XCTAssertTrue(files.fileExists(atPath: photoBStub.path))
+            XCTAssertTrue(files.fileExists(atPath: vid1BStub.path))
+            XCTAssertTrue(files.fileExists(atPath: noteB.path)) // SecondBrain remains available offline!
+
+            let stubInfo = try XCTUnwrap(PlaceholderStub.read(from: vid1BStub, expectedPath: "s23/DCIM/vid1.mp4"))
+            XCTAssertEqual(stubInfo.sizeBytes, UInt64(videoData.count))
+            let stubDiskSize = try XCTUnwrap(
+                (files.attributesOfItem(atPath: vid1BStub.path)[.size] as? NSNumber)?.intValue
+            )
+            XCTAssertLessThan(stubDiskSize, 2048)
+
+            let s23Summary = try XCTUnwrap(lastSummaries.first { $0.path == "s23" })
+            XCTAssertEqual(s23Summary.syncMode, .onlineOnly)
+            XCTAssertEqual(s23Summary.localBytes, 0)
+            XCTAssertEqual(s23Summary.placeholderCount, 1)
+
+            // New file added on server under s23 arrives on Client B directly as a placeholder.
+            let vid2Data = Data(repeating: 0x43, count: 96 * 1024)
+            let tmpVid2 = root.appendingPathComponent("vid2.mp4")
+            try vid2Data.write(to: tmpVid2)
+            _ = try clientA.uploadFile(remotePath: "s23/DCIM/vid2.mp4", localFilePath: tmpVid2.path, ifMatch: nil)
+
+            try workerB.sync { _ in }
+            let vid2B = folderB.appendingPathComponent("s23/DCIM/vid2.mp4")
+            let vid2BStub = PlaceholderStub.placeholderURL(for: vid2B)
+            XCTAssertFalse(files.fileExists(atPath: vid2B.path))
+            XCTAssertNotNil(PlaceholderStub.read(from: vid2BStub, expectedPath: "s23/DCIM/vid2.mp4"))
+
+            // Double-clicking / opening vid1.mp4.taildrive hydrates it locally on Client B only.
+            let hydratedURL = try workerB.hydrate(path: "s23/DCIM/vid1.mp4") { _ in }
+            XCTAssertEqual(hydratedURL.standardizedFileURL, vid1B.standardizedFileURL)
+            XCTAssertEqual(try Data(contentsOf: vid1B), videoData)
+            XCTAssertFalse(files.fileExists(atPath: vid1BStub.path))
+
+            // Subsequent sync keeps vid1.mp4 hydrated on Client B while vid2.mp4 remains a placeholder.
+            try workerB.sync { update in
+                if case .folders(let summaries, _, _) = update { lastSummaries = summaries }
+            }
+            XCTAssertEqual(try Data(contentsOf: vid1B), videoData)
+            XCTAssertFalse(files.fileExists(atPath: vid2B.path))
+            let s23AfterHydrate = try XCTUnwrap(lastSummaries.first { $0.path == "s23" })
+            XCTAssertEqual(s23AfterHydrate.hydratedFileCount, 1)
+            XCTAssertEqual(s23AfterHydrate.localBytes, UInt64(videoData.count))
+
+            // Freeing local copies re-evicts vid1.mp4 back to a placeholder.
+            try workerB.freeLocalCopies(under: "s23")
+            try workerB.sync { _ in }
+            XCTAssertFalse(files.fileExists(atPath: vid1B.path))
+            XCTAssertTrue(files.fileExists(atPath: vid1BStub.path))
+
+            // Switching Camera Uploads back to Available offline re-downloads the real file on Client B.
+            _ = try workerB.setSyncMode(path: "Camera Uploads", mode: .offline)
+            try workerB.sync { _ in }
+            XCTAssertEqual(try Data(contentsOf: photoB), photoData)
+            XCTAssertFalse(files.fileExists(atPath: photoBStub.path))
+        }
+    }
+
+    func testOnlineOnlyUploadsLocalEditsFirstAndPropagatesPlaceholderDelete() throws {
+        try withTestServer { server, root in
+            let files = FileManager.default
+            let folderA = root.appendingPathComponent("client-a", isDirectory: true)
+            let stateA = root.appendingPathComponent("state-a", isDirectory: true)
+            let clientA = try makeClient(server)
+            let workerA = try SyncWorker(
+                configuration: DriveConfiguration(server: server, folder: folderA),
+                client: clientA, stateDirectory: stateA
+            )
+            workerA.control.setRunning(true)
+
+            let s23Dir = folderA.appendingPathComponent("s23", isDirectory: true)
+            try files.createDirectory(at: s23Dir, withIntermediateDirectories: true)
+            let doc = s23Dir.appendingPathComponent("journal.txt")
+            try Data("v1".utf8).write(to: doc)
+            try workerA.sync { _ in }
+
+            // Mark s23 online-only on the server, then edit local file BEFORE syncing.
+            _ = try clientA.setSyncMode(path: "s23", syncMode: .onlineOnly)
+            try Data("v2-unsaved-local-edit".utf8).write(to: doc)
+
+            // Sync MUST upload v2 first and only then evict to placeholder with v2's hash!
+            try workerA.sync { _ in }
+            let serverItems = try clientA.listFiles(path: "s23", cursor: nil, limit: nil).items
+            let serverDoc = try XCTUnwrap(serverItems.first { $0.path == "s23/journal.txt" })
+            let downloaded = root.appendingPathComponent("verify-v2.txt")
+            try clientA.downloadFile(remotePath: "s23/journal.txt", destLocalPath: downloaded.path)
+            XCTAssertEqual(try Data(contentsOf: downloaded), Data("v2-unsaved-local-edit".utf8))
+
+            let stubURL = PlaceholderStub.placeholderURL(for: doc)
+            XCTAssertFalse(files.fileExists(atPath: doc.path))
+            let stub = try XCTUnwrap(PlaceholderStub.read(from: stubURL, expectedPath: "s23/journal.txt"))
+            XCTAssertEqual(stub.sha256, serverDoc.sha256)
+
+            // Deleting the .taildrive placeholder locally deletes the remote file cleanly.
+            try files.removeItem(at: stubURL)
+            try workerA.sync { _ in }
+            try workerA.sync { _ in }
+            XCTAssertTrue(try clientA.listFiles(path: "s23", cursor: nil, limit: nil).items.isEmpty)
+        }
+    }
+
     private func makeClient(_ server: URL) throws -> TailDriveFfiClient {
         try TailDriveFfiClient(baseUrl: server.absoluteString, bearerToken: "phase4a-test-token")
     }

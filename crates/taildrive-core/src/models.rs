@@ -8,6 +8,14 @@ pub enum FileType {
     Folder,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncMode {
+    #[default]
+    Offline,
+    OnlineOnly,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileItem {
     pub id: String,
@@ -21,6 +29,22 @@ pub struct FileItem {
     pub version: u64,
     pub etag: Option<String>,
     pub updated_at: String,
+    #[serde(default)]
+    pub sync_mode: SyncMode,
+    #[serde(default)]
+    pub sync_mode_inherited: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetSyncModeRequest {
+    pub path: String,
+    pub sync_mode: SyncMode,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetSyncModeResponse {
+    pub item: FileItem,
+    pub affected_count: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

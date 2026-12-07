@@ -59,7 +59,7 @@ export function UploadTray({ tasks, writable, onRetry, onCancel, onDismiss, onCl
                   </span>
                 </div>
                 <div className="upload-progress-track" role="progressbar" aria-label={`Upload ${task.file.name}`} aria-valuenow={percent}>
-                  <div className={`upload-progress-bar ${failed ? 'danger' : retrying ? 'warn' : done ? 'done' : ''}`} style={{ width: `${percent}%` }} />
+                  <div className={`upload-progress-bar ${failed ? 'danger' : retrying ? 'warn' : done ? 'done' : ''}`} style={{ transform: `scaleX(${percent / 100})` }} />
                 </div>
                 <div className="upload-item-meta tabular">
                   <span>{formatBytes(task.uploadedBytes)} / {formatBytes(task.sizeBytes)}</span>

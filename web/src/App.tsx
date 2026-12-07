@@ -4,7 +4,14 @@ import { AuthGate } from './components/AuthGate';
 import { StatusBanner } from './components/StatusBanner';
 import { Workspace } from './components/Workspace';
 import { ApiClientError, getStoredToken, probeHealth, setStoredToken } from './lib/api';
+import { getFixtureSnapshot, isFixtureEnabled, type UiFixtureState } from './lib/uiFixture';
 import type { ConnectionState, HealthResponse } from './types/api';
+
+declare global {
+  interface Window {
+    __SET_UI_STATE__?: (state: string) => void;
+  }
+}
 
 type Session =
   | { kind: 'checking' }
@@ -16,6 +23,8 @@ function connectionFailure(): Exclude<ConnectionState, 'connected'> {
 }
 
 export function App() {
+  const fixtureEnabled = isFixtureEnabled();
+  const [fixtureState, setFixtureState] = useState<UiFixtureState>('populated');
   const [theme, setTheme] = useState<'light' | 'dark'>(() =>
     document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light',
   );
@@ -23,6 +32,26 @@ export function App() {
   const [connection, setConnection] = useState<ConnectionState>('connected');
   const [busy, setBusy] = useState(false);
   const activeProbe = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    if (!fixtureEnabled) return;
+    window.__SET_UI_STATE__ = (raw: string) => {
+      const normalized = raw === 'partial-error' ? 'error' : raw;
+      if (
+        normalized === 'populated'
+        || normalized === 'empty'
+        || normalized === 'loading'
+        || normalized === 'error'
+        || normalized === 'offline'
+        || normalized === 'extreme'
+      ) {
+        setFixtureState(normalized);
+      }
+    };
+    return () => {
+      delete window.__SET_UI_STATE__;
+    };
+  }, [fixtureEnabled]);
 
   const toggleTheme = () => {
     const next = theme === 'light' ? 'dark' : 'light';
@@ -75,6 +104,7 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    if (fixtureEnabled) return;
     void connect();
     const offline = () => {
       activeProbe.current?.abort();
@@ -88,15 +118,15 @@ export function App() {
       window.removeEventListener('offline', offline);
       window.removeEventListener('online', online);
     };
-  }, [connect]);
+  }, [connect, fixtureEnabled]);
 
   useEffect(() => {
-    if (connection === 'connected') return;
+    if (fixtureEnabled || connection === 'connected') return;
     const timer = window.setInterval(() => {
       if (navigator.onLine && !activeProbe.current) void connect();
     }, 10_000);
     return () => window.clearInterval(timer);
-  }, [connect, connection]);
+  }, [connect, connection, fixtureEnabled]);
 
   const reportApiError = useCallback((error: unknown) => {
     if (!(error instanceof ApiClientError)) return;
@@ -106,6 +136,25 @@ export function App() {
       void connect();
     }
   }, [connect]);
+
+  if (fixtureEnabled) {
+    const snapshot = getFixtureSnapshot(fixtureState);
+    return (
+      <Workspace
+        health={snapshot.health}
+        hasToken={false}
+        connection={snapshot.connection}
+        probing={false}
+        onReconnect={() => {}}
+        onApiError={() => {}}
+        onLogout={() => {}}
+        onQuota={() => {}}
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        fixture={snapshot}
+      />
+    );
+  }
 
   if (session.kind === 'ready') {
     return (

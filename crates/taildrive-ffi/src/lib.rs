@@ -133,6 +133,17 @@ impl TailDriveFfiClient {
             .block_on(self.client.create_folder(path.as_str()))?)
     }
 
+    pub fn set_sync_mode(
+        &self,
+        path: String,
+        sync_mode: SyncMode,
+    ) -> Result<SetSyncModeResponse, FfiError> {
+        let path = parse_path(&path)?;
+        Ok(self
+            .runtime
+            .block_on(self.client.set_sync_mode(path.as_str(), sync_mode))?)
+    }
+
     pub fn upload_file(
         &self,
         remote_path: String,

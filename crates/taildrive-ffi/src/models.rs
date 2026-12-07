@@ -1,12 +1,18 @@
 pub use taildrive_core::models::{
     DeleteResponse, FileItem, FileType, HealthResponse, ListFilesResponse, QuotaInfo, QuotaStatus,
-    ShareItem,
+    SetSyncModeResponse, ShareItem, SyncMode,
 };
 
 #[uniffi::remote(Enum)]
 enum FileType {
     File,
     Folder,
+}
+
+#[uniffi::remote(Enum)]
+enum SyncMode {
+    Offline,
+    OnlineOnly,
 }
 
 #[uniffi::remote(Enum)]
@@ -28,6 +34,14 @@ struct FileItem {
     version: u64,
     etag: Option<String>,
     updated_at: String,
+    sync_mode: SyncMode,
+    sync_mode_inherited: bool,
+}
+
+#[uniffi::remote(Record)]
+struct SetSyncModeResponse {
+    item: FileItem,
+    affected_count: u64,
 }
 
 #[uniffi::remote(Record)]

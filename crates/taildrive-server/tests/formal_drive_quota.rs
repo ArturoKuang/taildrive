@@ -1371,6 +1371,8 @@ fn canary_drive_invariant_oracle_catches_violations() {
                 version: 1,
                 etag: None,
                 updated_at: "2026-11-28T00:00:00Z".into(),
+                sync_mode: taildrive_core::models::SyncMode::Offline,
+                sync_mode_inherited: true,
             },
             FileItem {
                 id: "f_1".into(),
@@ -1383,6 +1385,8 @@ fn canary_drive_invariant_oracle_catches_violations() {
                 version: 1,
                 etag: Some(format!("\"{sha}\"")),
                 updated_at: "2026-11-28T00:00:00Z".into(),
+                sync_mode: taildrive_core::models::SyncMode::Offline,
+                sync_mode_inherited: true,
             },
         ],
         downloads,

@@ -17,7 +17,8 @@ use taildrive_core::{
     client::{ClientError, TailDriveClient, UploadBody},
     hash::{Sha256Hasher, sha256_hex},
     models::{
-        CreateShareRequest, ErrorEnvelope, FileType, InitUploadRequest, QuotaStatus, UploadResponse,
+        CreateShareRequest, ErrorEnvelope, FileType, InitUploadRequest, QuotaStatus, SyncMode,
+        UploadResponse,
     },
 };
 use taildrive_server::{
@@ -1150,9 +1151,13 @@ async fn updates_served_by_server_with_health_signal_and_fallback() {
 
     let dest = dir.path().join("downloaded.zip");
     updater
-        .download_verified_artifact_with_auth(&release, &dest, Some(&base_url), Some(TOKEN), |_, _| {
-            true
-        })
+        .download_verified_artifact_with_auth(
+            &release,
+            &dest,
+            Some(&base_url),
+            Some(TOKEN),
+            |_, _| true,
+        )
         .await
         .unwrap();
     assert_eq!(std::fs::read(&dest).unwrap(), payload);
@@ -1161,7 +1166,12 @@ async fn updates_served_by_server_with_health_signal_and_fallback() {
     let dir2 = tempfile::tempdir().unwrap();
     let empty_server = Server::start(config(&dir2, 1000), None).await;
     assert_eq!(
-        empty_server.typed().health().await.unwrap().latest_build_number,
+        empty_server
+            .typed()
+            .health()
+            .await
+            .unwrap()
+            .latest_build_number,
         None
     );
 
@@ -1179,5 +1189,133 @@ async fn updates_served_by_server_with_health_signal_and_fallback() {
     assert!(fallback_err.is_err());
 
     empty_server.stop().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn sync_mode_defaults_inherits_overrides_and_migrates_legacy_db() {
+    let dir = TempDir::new().unwrap();
+    // Seed a legacy SQLite DB (without sync_mode column) to verify additive migration.
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("taildrive.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE files (
+                id TEXT PRIMARY KEY,
+                path TEXT NOT NULL UNIQUE,
+                parent_path TEXT NOT NULL,
+                name TEXT NOT NULL,
+                type TEXT NOT NULL CHECK (type IN ('file', 'folder')),
+                object_key TEXT,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                mime TEXT,
+                sha256 TEXT,
+                version INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+    }
+
+    let server = Server::start(config(&dir, 1024 * 1024), None).await;
+    let client = server.typed();
+
+    let s23 = client.create_folder("s23").await.unwrap();
+    assert_eq!(s23.sync_mode, SyncMode::Offline);
+    assert!(s23.sync_mode_inherited);
+
+    let uploaded = client
+        .put_file(
+            "s23/DCIM/photo.jpg",
+            UploadBody::from_bytes(Bytes::from_static(b"jpeg-bytes")),
+            Some("image/jpeg"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(uploaded.item.sync_mode, SyncMode::Offline);
+    assert!(uploaded.item.sync_mode_inherited);
+
+    // Mark s23 online-only: folder + DCIM + photo.jpg (3 items) affected.
+    let updated = client
+        .set_sync_mode("s23", SyncMode::OnlineOnly)
+        .await
+        .unwrap();
+    assert_eq!(updated.item.sync_mode, SyncMode::OnlineOnly);
+    assert!(!updated.item.sync_mode_inherited);
+    assert_eq!(updated.affected_count, 3);
+
+    let dcim_items = client
+        .list_files("s23/DCIM", None, None)
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(dcim_items.len(), 1);
+    assert_eq!(dcim_items[0].sync_mode, SyncMode::OnlineOnly);
+    assert!(dcim_items[0].sync_mode_inherited);
+
+    // New uploads under s23 automatically inherit OnlineOnly.
+    let next_photo = client
+        .put_file(
+            "s23/DCIM/photo2.jpg",
+            UploadBody::from_bytes(Bytes::from_static(b"jpeg-bytes-2")),
+            Some("image/jpeg"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(next_photo.item.sync_mode, SyncMode::OnlineOnly);
+    assert!(next_photo.item.sync_mode_inherited);
+
+    // Pinning a single file inside an online-only folder to Offline overrides its parent.
+    let pinned = client
+        .set_sync_mode("s23/DCIM/photo.jpg", SyncMode::Offline)
+        .await
+        .unwrap();
+    assert_eq!(pinned.item.sync_mode, SyncMode::Offline);
+    assert!(!pinned.item.sync_mode_inherited);
+    assert_eq!(pinned.affected_count, 1);
+
+    let dcim_after_pin = client
+        .list_files("s23/DCIM", None, None)
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(dcim_after_pin[0].sync_mode, SyncMode::Offline);
+    assert!(!dcim_after_pin[0].sync_mode_inherited);
+    assert_eq!(dcim_after_pin[1].sync_mode, SyncMode::OnlineOnly);
+    assert!(dcim_after_pin[1].sync_mode_inherited);
+
+    // Re-applying OnlineOnly to s23 clears descendant overrides cleanly.
+    let reset = client
+        .set_sync_mode("s23", SyncMode::OnlineOnly)
+        .await
+        .unwrap();
+    assert_eq!(reset.affected_count, 4);
+    let dcim_after_reset = client
+        .list_files("s23/DCIM", None, None)
+        .await
+        .unwrap()
+        .items;
+    assert!(
+        dcim_after_reset
+            .iter()
+            .all(|item| { item.sync_mode == SyncMode::OnlineOnly && item.sync_mode_inherited })
+    );
+
+    // Switching s23 back to Offline restores default offline mode.
+    let back_offline = client
+        .set_sync_mode("s23", SyncMode::Offline)
+        .await
+        .unwrap();
+    assert_eq!(back_offline.item.sync_mode, SyncMode::Offline);
+    assert!(back_offline.item.sync_mode_inherited);
+
+    // Missing path returns 404 ERR_NOT_FOUND.
+    let missing = client
+        .set_sync_mode("does-not-exist", SyncMode::OnlineOnly)
+        .await
+        .unwrap_err();
+    client_error(missing, StatusCode::NOT_FOUND, "ERR_NOT_FOUND");
+
     server.stop().await;
 }

@@ -149,7 +149,9 @@ impl TailDriveClient {
         {
             return Err(ClientError::InvalidBaseUrl);
         }
-        let http = builder.redirect(reqwest::redirect::Policy::none()).build()?;
+        let http = builder
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
         let complete_http = complete_builder
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
@@ -249,6 +251,22 @@ impl TailDriveClient {
         json(
             self.request(Method::POST, &["v1", "folders"])
                 .json(&serde_json::json!({ "path": path })),
+        )
+        .await
+    }
+
+    pub async fn set_sync_mode(
+        &self,
+        path: &str,
+        sync_mode: SyncMode,
+    ) -> Result<SetSyncModeResponse, ClientError> {
+        let request = SetSyncModeRequest {
+            path: path.to_owned(),
+            sync_mode,
+        };
+        json(
+            self.request(Method::PUT, &["v1", "files", "sync-mode"])
+                .json(&request),
         )
         .await
     }
@@ -406,7 +424,9 @@ mod tests {
                     );
                     let _ = sock.write_all(resp.as_bytes()).await;
                 } else {
-                    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                        .await;
                 }
             }
         });

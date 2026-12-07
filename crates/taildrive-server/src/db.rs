@@ -87,6 +87,7 @@ impl Db {
             connection.pragma_update(None, "synchronous", "FULL")?;
             connection.pragma_update(None, "foreign_keys", true)?;
             connection.execute_batch(SCHEMA)?;
+            crate::sync_mode::ensure_schema(&connection)?;
             Ok(connection)
         })
         .await??;
@@ -130,12 +131,18 @@ impl Entry {
     }
 }
 
-fn entry(row: &Row<'_>) -> rusqlite::Result<Entry> {
+fn entry_with_inherited(
+    row: &Row<'_>,
+    inherited: taildrive_core::models::SyncMode,
+) -> rusqlite::Result<Entry> {
     let kind = match row.get_ref("type")?.as_str()? {
         "file" => FileType::File,
         _ => FileType::Folder,
     };
     let sha256: Option<String> = row.get("sha256")?;
+    let explicit_raw: Option<String> = row.get("sync_mode")?;
+    let explicit = crate::sync_mode::parse_column(explicit_raw.as_deref());
+    let (sync_mode, sync_mode_inherited) = crate::sync_mode::resolve(explicit, inherited);
     Ok(Entry {
         item: FileItem {
             id: row.get("id")?,
@@ -148,17 +155,20 @@ fn entry(row: &Row<'_>) -> rusqlite::Result<Entry> {
             sha256,
             version: row.get("version")?,
             updated_at: row.get("updated_at")?,
+            sync_mode,
+            sync_mode_inherited,
         },
         key: row.get("object_key")?,
     })
 }
 
 pub(crate) fn get(conn: &Connection, path: &DrivePath) -> ApiResult<Option<Entry>> {
+    let inherited = crate::sync_mode::inherited_mode_for_path(conn, path)?;
     Ok(conn
         .query_row(
             "SELECT * FROM files WHERE path = ?1",
             [path.as_str()],
-            entry,
+            |row| entry_with_inherited(row, inherited),
         )
         .optional()?)
 }
@@ -228,11 +238,12 @@ pub(crate) fn list(
         )
         .details(json!({ "path": path.as_str() })));
     }
+    let inherited = crate::sync_mode::inherited_mode_for_folder(conn, path)?;
     let mut stmt = conn.prepare(
         "SELECT * FROM files WHERE parent_path = ?1 AND path > ?2 ORDER BY path LIMIT ?3",
     )?;
     let entries = stmt.query_map(params![path.as_str(), after, limit], |row| {
-        Ok(entry(row)?.item)
+        Ok(entry_with_inherited(row, inherited)?.item)
     })?;
     Ok(entries.collect::<Result<_, _>>()?)
 }
@@ -584,7 +595,7 @@ pub(crate) fn shared_file(conn: &Connection, token: &str) -> ApiResult<Entry> {
         "SELECT files.* FROM files JOIN shares ON shares.file_id = files.id
          WHERE shares.token = ?1 AND shares.expires_at > ?2",
         params![token, share_time(OffsetDateTime::now_utc())],
-        entry,
+        |row| entry_with_inherited(row, taildrive_core::models::SyncMode::Offline),
     )
     .optional()?
     .ok_or_else(|| ApiError::not_found("share is unavailable"))

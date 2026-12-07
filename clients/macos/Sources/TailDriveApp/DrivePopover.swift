@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import TailDriveFFI
 import TailDriveSyncKit
 
 struct DrivePopover: View {
@@ -13,16 +14,29 @@ struct DrivePopover: View {
         colorScheme == .dark ? Color(red: 0.23, green: 0.51, blue: 0.96) : Color(red: 0.15, green: 0.39, blue: 0.92)
     }
 
+    private var cloudForeground: Color {
+        colorScheme == .dark ? Color(red: 0.49, green: 0.83, blue: 0.99) : Color(red: 0.01, green: 0.41, blue: 0.63)
+    }
+
+    private var cloudBackground: Color {
+        colorScheme == .dark ? Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.16) : Color(red: 0.94, green: 0.98, blue: 1.0)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             header
             Divider()
             quota
             if let banner = updateBanner { banner }
+            if let notice = model.statusNotice { noticeBanner(notice) }
             if let message = statusMessage ?? model.syncError { statusBanner(message) }
             Divider()
             ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 10) {
+                    if !model.folders.isEmpty {
+                        foldersSection
+                        Divider()
+                    }
                     transfers
                     Divider()
                     recent
@@ -33,7 +47,7 @@ struct DrivePopover: View {
             footer
         }
         .padding(12)
-        .frame(width: 320, height: 420)
+        .frame(width: 344, height: 470)
         .background {
             if contrast == .increased {
                 Color(nsColor: .windowBackgroundColor)
@@ -62,9 +76,10 @@ struct DrivePopover: View {
         let fraction = limit == 0 ? 1 : min(Double(used) / Double(limit), 1)
         let status = model.quota?.status
         let color: Color = status == .full ? .red : status == .warn ? .orange : accent
+        let saved = model.cloudTotalBytes > model.localTotalBytes ? model.cloudTotalBytes - model.localTotalBytes : 0
         return VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Text("Storage").fontWeight(.medium)
+                Text("Cloud storage").fontWeight(.medium)
                 Spacer()
                 Text(model.quota == nil ? "— / \(gb(limit))" : "\(gb(used, includeUnit: false)) / \(gb(limit))")
                     .monospacedDigit()
@@ -73,7 +88,129 @@ struct DrivePopover: View {
             .font(.system(size: 11))
             ProgressView(value: fraction).tint(color)
                 .accessibilityLabel("Storage usage")
+            if model.cloudTotalBytes > 0 || model.localTotalBytes > 0 {
+                HStack(spacing: 6) {
+                    Text("This Mac: \(bytes(model.localTotalBytes))")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                    if saved > 0 {
+                        Text("·")
+                            .foregroundStyle(.tertiary)
+                        Text("\(bytes(saved)) saved online-only")
+                            .monospacedDigit()
+                            .foregroundStyle(cloudForeground)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .font(.system(size: 10))
+            }
         }
+    }
+
+    private var foldersSection: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Folders").font(.system(size: 11, weight: .semibold))
+            ForEach(model.folders) { folder in
+                let isOnlineOnly = folder.syncMode == .onlineOnly
+                let isBusy = model.busyFolderPath == folder.path
+                HStack(spacing: 8) {
+                    Image(systemName: isOnlineOnly ? "folder.badge.cloud" : "folder")
+                        .foregroundStyle(isOnlineOnly ? cloudForeground : .secondary)
+                        .frame(width: 16)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(folder.name)
+                            .font(.system(size: 13, weight: .medium))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(folder.path)
+                        Text(folderSubtitle(folder))
+                            .font(.system(size: 10))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    if isBusy {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Menu {
+                            Button {
+                                if isOnlineOnly {
+                                    model.setFolderSyncMode(path: folder.path, mode: .offline)
+                                }
+                            } label: {
+                                Label(
+                                    isOnlineOnly ? "Make available offline" : "Available offline (Active)",
+                                    systemImage: "internaldrive"
+                                )
+                            }
+                            .disabled(!isOnlineOnly || model.connection != .online)
+
+                            Button {
+                                if !isOnlineOnly {
+                                    model.setFolderSyncMode(path: folder.path, mode: .onlineOnly)
+                                }
+                            } label: {
+                                Label(
+                                    isOnlineOnly ? "Online-only (Active)" : "Make online-only",
+                                    systemImage: "icloud"
+                                )
+                            }
+                            .disabled(isOnlineOnly || model.connection != .online)
+
+                            if isOnlineOnly && folder.hydratedFileCount > 0 {
+                                Divider()
+                                Button {
+                                    model.freeLocalCopies(under: folder.path)
+                                } label: {
+                                    Label(
+                                        "Free up local space (\(bytes(folder.localBytes)))",
+                                        systemImage: "arrow.up.to.line.compact"
+                                    )
+                                }
+                            }
+
+                            Divider()
+                            Button {
+                                NSWorkspace.shared.activateFileViewerSelecting([model.revealURL(for: folder.path)])
+                            } label: {
+                                Label("Reveal in Finder", systemImage: "folder")
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: isOnlineOnly ? "icloud" : "internaldrive")
+                                    .font(.system(size: 10))
+                                Text(isOnlineOnly ? "Online-only" : "Offline")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .foregroundStyle(isOnlineOnly ? cloudForeground : .secondary)
+                            .background(
+                                isOnlineOnly ? cloudBackground : Color.secondary.opacity(0.08),
+                                in: Capsule()
+                            )
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .help("Change sync mode for \(folder.name)")
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func folderSubtitle(_ folder: FolderSyncSummary) -> String {
+        if folder.syncMode == .onlineOnly {
+            if folder.hydratedFileCount > 0 {
+                let label = folder.hydratedFileCount == 1 ? "1 local copy" : "\(folder.hydratedFileCount) local copies"
+                return "\(bytes(folder.remoteBytes)) in cloud · \(label) (\(bytes(folder.localBytes)))"
+            }
+            return "\(bytes(folder.remoteBytes)) in cloud · 0 B local"
+        }
+        return "\(bytes(folder.localBytes)) on this Mac"
     }
 
     private var transfers: some View {
@@ -174,11 +311,31 @@ struct DrivePopover: View {
         case .setup: return "Set up your TailDrive server in Preferences."
         case .checking: return "Connecting to TailDrive…"
         case .online: return nil
-        case .offline: return "Offline. Your local files are still available."
+        case .offline: return "Offline. Your available-offline files are ready to edit."
         case .unreachable: return "Could not reach \(model.node). Check your Tailscale connection."
         case .unauthorized: return "Sign-in failed. Check your API token or Tailscale identity."
         case .error(let message): return message
         }
+    }
+
+    private func noticeBanner(_ message: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "icloud").foregroundStyle(cloudForeground)
+            Text(message)
+                .font(.system(size: 11))
+                .lineLimit(2)
+            Spacer(minLength: 0)
+            Button {
+                model.dismissNotice()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10))
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Dismiss notice")
+        }
+        .padding(7)
+        .background(cloudBackground, in: RoundedRectangle(cornerRadius: 6))
     }
 
     private var updateBanner: AnyView? {
@@ -284,6 +441,10 @@ struct DrivePopover: View {
     private func gb(_ bytes: UInt64, includeUnit: Bool = true) -> String {
         let value = (Double(bytes) / (1024 * 1024 * 1024)).formatted(.number.precision(.fractionLength(2)))
         return includeUnit ? value + " GB" : value
+    }
+
+    private func bytes(_ value: UInt64) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(value), countStyle: .file)
     }
 
     private func speed(_ bytes: Double) -> String {

@@ -172,7 +172,7 @@ export function Sidebar({
             <div className="quota-track" role="progressbar" aria-label="Storage quota used" aria-valuenow={Math.round(usedPct)} aria-valuemin={0} aria-valuemax={100}>
               <div
                 className={`quota-fill ${quotaStatus}`}
-                style={{ width: `${Math.max(usedPct, usedPct > 0 ? 2 : 0)}%` }}
+                style={{ transform: `scaleX(${Math.max(usedPct, usedPct > 0 ? 2 : 0) / 100})` }}
               />
             </div>
 

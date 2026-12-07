@@ -11,10 +11,14 @@ struct TailDriveApp: App {
 
     init() {
         let syncModel = SyncModel()
+        syncModel.onOpenHydratedFile = { url in
+            NSWorkspace.shared.open(url)
+        }
         let appUpdater = AppUpdater()
         appUpdater.bind(to: syncModel)
         _model = StateObject(wrappedValue: syncModel)
         _updater = StateObject(wrappedValue: appUpdater)
+        MenuBarDelegate.attach(syncModel)
     }
 
     private var menuBarSymbol: String {
@@ -41,8 +45,31 @@ struct TailDriveApp: App {
     }
 }
 
+@MainActor
 private final class MenuBarDelegate: NSObject, NSApplicationDelegate {
+    private static weak var model: SyncModel?
+    private static var pendingURLs: [URL] = []
+
+    static func attach(_ syncModel: SyncModel) {
+        model = syncModel
+        if !pendingURLs.isEmpty {
+            let queued = pendingURLs
+            pendingURLs = []
+            syncModel.openPlaceholderFiles(queued)
+        }
+    }
+
     func applicationWillFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        let placeholders = urls.filter { $0.pathExtension.lowercased() == PlaceholderStub.fileExtension }
+        guard !placeholders.isEmpty else { return }
+        if let model = Self.model {
+            model.openPlaceholderFiles(placeholders)
+        } else {
+            Self.pendingURLs.append(contentsOf: placeholders)
+        }
     }
 }

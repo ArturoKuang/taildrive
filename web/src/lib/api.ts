@@ -8,7 +8,9 @@ import type {
   InitUploadResponse,
   ListFilesResponse,
   ListSharesResponse,
+  SetSyncModeResponse,
   ShareItem,
+  SyncMode,
   UploadResponse,
 } from '../types/api';
 
@@ -162,6 +164,14 @@ export async function createFolder(path: string): Promise<FileItem> {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ path }),
+  });
+}
+
+export async function setSyncMode(path: string, syncMode: SyncMode): Promise<SetSyncModeResponse> {
+  return requestJson<SetSyncModeResponse>('/v1/files/sync-mode', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path, sync_mode: syncMode }),
   });
 }
 

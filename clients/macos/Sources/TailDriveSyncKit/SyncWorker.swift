@@ -2,6 +2,38 @@ import Foundation
 import CryptoKit
 import TailDriveFFI
 
+public struct FolderSyncSummary: Identifiable, Equatable, Sendable {
+    public var id: String { path }
+    public let path: String
+    public let name: String
+    public let syncMode: SyncMode
+    public let remoteFileCount: Int
+    public let remoteBytes: UInt64
+    public let localBytes: UInt64
+    public let hydratedFileCount: Int
+    public let placeholderCount: Int
+
+    public init(
+        path: String,
+        name: String,
+        syncMode: SyncMode,
+        remoteFileCount: Int,
+        remoteBytes: UInt64,
+        localBytes: UInt64,
+        hydratedFileCount: Int,
+        placeholderCount: Int
+    ) {
+        self.path = path
+        self.name = name
+        self.syncMode = syncMode
+        self.remoteFileCount = remoteFileCount
+        self.remoteBytes = remoteBytes
+        self.localBytes = localBytes
+        self.hydratedFileCount = hydratedFileCount
+        self.placeholderCount = placeholderCount
+    }
+}
+
 struct Checkpoint: Codable {
     struct Version: Codable {
         let sha256: String
@@ -10,23 +42,31 @@ struct Checkpoint: Codable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case files, folders, recent
+        case files, folders, recent, hydratedPaths
     }
 
     var files: [String: Version] = [:]
     var folders: Set<String> = []
     var recent: [String] = []
+    var hydratedPaths: Set<String> = []
 
-    init(files: [String: Version] = [:], folders: Set<String> = [], recent: [String] = []) {
+    init(
+        files: [String: Version] = [:],
+        folders: Set<String> = [],
+        recent: [String] = [],
+        hydratedPaths: Set<String> = []
+    ) {
         self.files = files
         self.folders = folders
         self.recent = recent
+        self.hydratedPaths = hydratedPaths
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         files = try container.decodeIfPresent([String: Version].self, forKey: .files) ?? [:]
         recent = try container.decodeIfPresent([String].self, forKey: .recent) ?? []
+        hydratedPaths = try container.decodeIfPresent(Set<String>.self, forKey: .hydratedPaths) ?? []
         if let decodedFolders = try container.decodeIfPresent(Set<String>.self, forKey: .folders) {
             folders = decodedFolders
         } else {
@@ -58,6 +98,12 @@ struct Checkpoint: Codable {
         files.removeValue(forKey: path)
         folders.remove(path)
         recent.removeAll { $0 == path }
+        hydratedPaths.remove(path)
+    }
+
+    mutating func clearHydrated(under prefix: String) {
+        let descendantPrefix = prefix + "/"
+        hydratedPaths = hydratedPaths.filter { $0 != prefix && !$0.hasPrefix(descendantPrefix) }
     }
 
     mutating func touch(_ path: String) {
@@ -71,6 +117,7 @@ enum SyncUpdate {
     case health(HealthResponse)
     case quota(QuotaInfo)
     case recent([String])
+    case folders([FolderSyncSummary], localTotalBytes: UInt64, cloudTotalBytes: UInt64)
     case transfer(Transfer)
     case finished(String)
     case blocked(String, Error)
@@ -123,6 +170,7 @@ private final class ProgressReporter: TransferObserver, @unchecked Sendable {
 // SyncModel runs health checks and reconciliation on the same serial queue.
 final class SyncWorker: @unchecked Sendable {
     private let client: TailDriveFfiClient
+    private let serverURL: URL
     private var mirror: LocalMirror
     private let stateFile: URL
     private var checkpoint: Checkpoint
@@ -133,6 +181,7 @@ final class SyncWorker: @unchecked Sendable {
         let folder = configuration.folder.standardizedFileURL
         try files.createDirectory(at: folder, withIntermediateDirectories: true)
         mirror = LocalMirror(root: folder.resolvingSymlinksInPath())
+        self.serverURL = configuration.server
         self.client = client
         let state = try stateDirectory ?? files.url(
             for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
@@ -159,8 +208,13 @@ final class SyncWorker: @unchecked Sendable {
         deliver(.recent(checkpoint.recent))
         guard control.permits() else { return }
         var quota = health.quota
-        let remote = try remoteSnapshot()
-        let local = try mirror.scan()
+        var remote = try remoteSnapshot()
+        var local = try mirror.scan()
+
+        // Clean up any stale `.taildrive` stubs when the real full file is already present.
+        for (path, entry) in local where entry.kind == .file && entry.materialization == .full {
+            mirror.removeStalePlaceholderIfPresent(for: path)
+        }
 
         let localEntries = local.map { path, entry in
             SyncEntry(path: path, kind: entry.kind, sha256: entry.sha256)
@@ -192,6 +246,7 @@ final class SyncWorker: @unchecked Sendable {
         }
         try save()
         deliver(.recent(checkpoint.recent))
+        emitSummaries(remote: remote, local: local, deliver: deliver)
 
         var unavailable: Set<String> = []
         for action in actions {
@@ -205,7 +260,7 @@ final class SyncWorker: @unchecked Sendable {
                 continue
             }
             do {
-                try apply(action, local: local[path], remote: remote, quota: &quota, deliver: deliver)
+                try apply(action, local: &local, remote: &remote, quota: &quota, deliver: deliver)
                 try save()
                 deliver(.finished(path))
                 deliver(.recent(checkpoint.recent))
@@ -220,7 +275,206 @@ final class SyncWorker: @unchecked Sendable {
                 if let ffi = error as? FfiError, case .Transport = ffi { throw ffi }
             }
         }
+
+        // Reconcile materialization state (evict verified offline copies in online-only folders;
+        // hydrate placeholders when switched back to available offline or locally hydrated).
+        let sortedRemotePaths = remote.keys.sorted()
+        for path in sortedRemotePaths {
+            guard control.permits() else { return }
+            guard !unavailable.contains(path),
+                  control.permits(path),
+                  let item = remote[path],
+                  item.kind == .file,
+                  let remoteHash = item.sha256,
+                  let localEntry = local[path],
+                  localEntry.kind == .file,
+                  localEntry.sha256 == remoteHash else {
+                continue
+            }
+
+            let wantFull = shouldMaterialize(item)
+            if !wantFull && localEntry.materialization == .full {
+                do {
+                    try mirror.writePlaceholder(for: item, server: serverURL, expected: localEntry)
+                    local[path] = LocalEntry(
+                        kind: .file, size: item.sizeBytes, sha256: remoteHash, materialization: .placeholder
+                    )
+                    checkpoint.record(item)
+                    deliver(.finished(path))
+                } catch SyncError.changed {
+                    unavailable.insert(path)
+                } catch {
+                    unavailable.insert(path)
+                    deliver(.blocked(path, error))
+                }
+            } else if wantFull && localEntry.materialization == .placeholder {
+                do {
+                    try downloadAndInstall(item: item, expected: localEntry, deliver: deliver)
+                    local[path] = LocalEntry(
+                        kind: .file, size: item.sizeBytes, sha256: remoteHash, materialization: .full
+                    )
+                    checkpoint.record(item)
+                    try save()
+                    deliver(.finished(path))
+                } catch SyncError.changed {
+                    unavailable.insert(path)
+                } catch FfiError.Cancelled {
+                    unavailable.insert(path)
+                } catch {
+                    unavailable.insert(path)
+                    deliver(.blocked(path, error))
+                    if let ffi = error as? FfiError, case .Transport = ffi { throw ffi }
+                }
+            }
+        }
+
+        // Prune hydrated pins for paths that are deleted or no longer online-only globally.
+        let prunedHydrated = checkpoint.hydratedPaths.filter { path in
+            guard let item = remote[path] else { return false }
+            return item.kind == .file && item.syncMode == .onlineOnly
+        }
+        if prunedHydrated != checkpoint.hydratedPaths {
+            checkpoint.hydratedPaths = prunedHydrated
+            try save()
+        }
+
         for path in current.subtracting(planned) { deliver(.finished(path)) }
+        emitSummaries(remote: remote, local: local, deliver: deliver)
+    }
+
+    /// Hydrates a single online-only `.taildrive` placeholder on demand and returns the
+    /// real local file URL ready to open in macOS.
+    func hydrate(path rawPath: String, deliver: @escaping (SyncUpdate) -> Void) throws -> URL {
+        let path = try TailDriveFFI.normalizeDrivePath(raw: rawPath)
+        let target = try mirror.destination(for: path)
+        let files = FileManager.default
+
+        // Already hydrated on disk: clean up any stale stub and open immediately.
+        if let type = try? files.attributesOfItem(atPath: target.path)[.type] as? FileAttributeType,
+           type == .typeRegular {
+            mirror.removeStalePlaceholderIfPresent(for: path)
+            return target
+        }
+
+        guard let item = try remoteItem(path), item.kind == .file, item.sha256 != nil else {
+            throw SyncError.message("\(path) is no longer available on the server.")
+        }
+
+        let stubURL = try mirror.placeholderDestination(for: path)
+        let expected: LocalEntry?
+        if let stub = PlaceholderStub.read(from: stubURL, expectedPath: path) {
+            expected = LocalEntry(
+                kind: .file, size: stub.sizeBytes, sha256: stub.sha256, materialization: .placeholder
+            )
+        } else {
+            expected = nil
+        }
+
+        let wasRunning = control.permits()
+        if !wasRunning { control.setRunning(true) }
+        defer { if !wasRunning { control.setRunning(false) } }
+
+        try downloadAndInstall(item: item, expected: expected, deliver: deliver)
+        if item.syncMode == .onlineOnly {
+            checkpoint.hydratedPaths.insert(path)
+        }
+        checkpoint.record(item)
+        checkpoint.touch(path)
+        try save()
+        deliver(.finished(path))
+        deliver(.recent(checkpoint.recent))
+        return target
+    }
+
+    func setSyncMode(path: String, mode: SyncMode) throws -> SetSyncModeResponse {
+        let response = try client.setSyncMode(path: path, syncMode: mode)
+        if mode == .onlineOnly {
+            checkpoint.clearHydrated(under: response.item.path)
+            try save()
+        }
+        return response
+    }
+
+    func freeLocalCopies(under path: String) throws {
+        checkpoint.clearHydrated(under: path)
+        try save()
+    }
+
+    func localRevealURL(for path: String) -> URL {
+        guard let target = try? mirror.destination(for: path) else {
+            return mirror.root.appendingPathComponent(path)
+        }
+        if FileManager.default.fileExists(atPath: target.path) {
+            return target
+        }
+        let stub = PlaceholderStub.placeholderURL(for: target)
+        if FileManager.default.fileExists(atPath: stub.path) {
+            return stub
+        }
+        return target
+    }
+
+    private func shouldMaterialize(_ item: FileItem) -> Bool {
+        item.syncMode == .offline || checkpoint.hydratedPaths.contains(item.path)
+    }
+
+    private func emitSummaries(
+        remote: [String: FileItem],
+        local: [String: LocalEntry],
+        deliver: (SyncUpdate) -> Void
+    ) {
+        var topFolders: [String: FileItem] = [:]
+        var cloudTotal: UInt64 = 0
+        var localTotal: UInt64 = 0
+
+        for item in remote.values {
+            if item.kind == .folder && !item.path.contains("/") {
+                topFolders[item.path] = item
+            } else if item.kind == .file {
+                cloudTotal += item.sizeBytes
+            }
+        }
+        for entry in local.values where entry.kind == .file && entry.materialization == .full {
+            localTotal += entry.size
+        }
+
+        let summaries: [FolderSyncSummary] = topFolders.values
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            .map { folder in
+                let prefix = folder.path + "/"
+                var remoteFiles = 0
+                var remoteBytes: UInt64 = 0
+                var localBytes: UInt64 = 0
+                var hydratedCount = 0
+                var placeholderCount = 0
+
+                for (path, item) in remote where item.kind == .file && path.hasPrefix(prefix) {
+                    remoteFiles += 1
+                    remoteBytes += item.sizeBytes
+                    if let localEntry = local[path], localEntry.kind == .file {
+                        switch localEntry.materialization {
+                        case .full:
+                            localBytes += localEntry.size
+                            if item.syncMode == .onlineOnly {
+                                hydratedCount += 1
+                            }
+                        case .placeholder:
+                            placeholderCount += 1
+                        }
+                    }
+                }
+                return FolderSyncSummary(
+                    path: folder.path,
+                    name: folder.name,
+                    syncMode: folder.syncMode,
+                    remoteFileCount: remoteFiles,
+                    remoteBytes: remoteBytes,
+                    localBytes: localBytes,
+                    hydratedFileCount: hydratedCount,
+                    placeholderCount: placeholderCount
+                )
+            }
+        deliver(.folders(summaries, localTotalBytes: localTotal, cloudTotalBytes: cloudTotal))
     }
 
     private func remoteSnapshot() throws -> [String: FileItem] {
@@ -242,20 +496,26 @@ final class SyncWorker: @unchecked Sendable {
     }
 
     private func apply(
-        _ action: SyncAction, local: LocalEntry?, remote: [String: FileItem],
-        quota: inout QuotaInfo, deliver: @escaping (SyncUpdate) -> Void
+        _ action: SyncAction,
+        local: inout [String: LocalEntry],
+        remote: inout [String: FileItem],
+        quota: inout QuotaInfo,
+        deliver: @escaping (SyncUpdate) -> Void
     ) throws {
         let path = action.path
+        let localEntry = local[path]
         let target = try mirror.destination(for: path)
         switch action {
         case .createRemoteFolder:
-            guard let local else { throw SyncError.changed(path) }
-            try mirror.validate(target, expected: local, path: path)
-            _ = try client.createFolder(path: path)
+            guard let localEntry else { throw SyncError.changed(path) }
+            try mirror.validate(target, expected: localEntry, path: path)
+            let created = try client.createFolder(path: path)
+            remote[path] = created
             checkpoint.folders.insert(path)
         case .createLocalFolder:
             try mirror.validate(target, expected: nil, path: path)
             try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+            local[path] = LocalEntry(kind: .folder, size: 0, sha256: nil, materialization: .full)
             checkpoint.folders.insert(path)
         case .deleteRemote:
             try mirror.validate(target, expected: nil, path: path)
@@ -273,20 +533,22 @@ final class SyncWorker: @unchecked Sendable {
                     throw error
                 }
             }
+            remote.removeValue(forKey: path)
             checkpoint.remove(path)
         case .deleteLocal:
-            guard let local else { throw SyncError.changed(path) }
-            try mirror.delete(target, expected: local, path: path)
+            guard let localEntry else { throw SyncError.changed(path) }
+            try mirror.delete(target, expected: localEntry, path: path)
+            local.removeValue(forKey: path)
             checkpoint.remove(path)
         case .upload:
-            guard let local else { throw SyncError.changed(path) }
-            try mirror.validate(target, expected: local, path: path)
+            guard let localEntry, localEntry.materialization == .full else { throw SyncError.changed(path) }
+            try mirror.validate(target, expected: localEntry, path: path)
             let current = remote[path]
             let etag = current?.etag
             if current != nil && etag == nil { throw SyncError.message("Missing server version for \(path).") }
             if current == nil, try remoteItem(path) != nil { throw SyncError.changed(path) }
             let size = current?.sizeBytes ?? 0
-            if local.size > size && local.size - size > quota.remainingBytes {
+            if localEntry.size > size && localEntry.size - size > quota.remainingBytes {
                 throw SyncError.message("Storage limit reached.")
             }
             let observer = ProgressReporter(path: path, control: control, deliver: deliver)
@@ -296,35 +558,56 @@ final class SyncWorker: @unchecked Sendable {
                 )
                 quota = result.quota
                 deliver(.quota(quota))
+                remote[path] = result.item
                 checkpoint.record(result.item)
                 checkpoint.touch(path)
             } catch let error as FfiError {
                 guard case .Http(409, "ERR_CONFLICT", _, _) = error, let etag,
                       try remoteItem(path)?.etag != etag else { throw error }
-                try saveConflict(path: path, local: local, remote: remote, deliver: deliver)
+                try saveConflict(path: path, local: localEntry, remote: remote, deliver: deliver)
             }
         case .download:
             guard let item = remote[path], let hash = item.sha256 else { throw SyncError.changed(path) }
-            let files = FileManager.default
-            let work = try files.url(
-                for: .itemReplacementDirectory, in: .userDomainMask,
-                appropriateFor: target.deletingLastPathComponent(), create: true
-            )
-            defer { try? files.removeItem(at: work) }
-            let staged = work.appendingPathComponent("download")
-            let observer = ProgressReporter(path: path, control: control, deliver: deliver)
-            try client.downloadWithProgress(remotePath: path, destLocalPath: staged.path, observer: observer)
-            guard control.permits(path) else { throw FfiError.Cancelled }
-            guard try TailDriveFFI.hashFileSha256(localPath: staged.path) == hash else {
-                throw SyncError.changed(path)
+            if shouldMaterialize(item) {
+                try downloadAndInstall(item: item, expected: localEntry, deliver: deliver)
+                local[path] = LocalEntry(
+                    kind: .file, size: item.sizeBytes, sha256: hash, materialization: .full
+                )
+            } else {
+                try mirror.writePlaceholder(for: item, server: serverURL, expected: localEntry)
+                local[path] = LocalEntry(
+                    kind: .file, size: item.sizeBytes, sha256: hash, materialization: .placeholder
+                )
             }
-            try mirror.install(staged, expected: local, path: path)
             checkpoint.record(item)
             checkpoint.touch(path)
         case .conflict:
-            guard let local else { throw SyncError.changed(path) }
-            try saveConflict(path: path, local: local, remote: remote, deliver: deliver)
+            guard let localEntry else { throw SyncError.changed(path) }
+            try saveConflict(path: path, local: localEntry, remote: remote, deliver: deliver)
         }
+    }
+
+    private func downloadAndInstall(
+        item: FileItem,
+        expected: LocalEntry?,
+        deliver: @escaping (SyncUpdate) -> Void
+    ) throws {
+        guard let hash = item.sha256 else { throw SyncError.changed(item.path) }
+        let target = try mirror.destination(for: item.path)
+        let files = FileManager.default
+        let work = try files.url(
+            for: .itemReplacementDirectory, in: .userDomainMask,
+            appropriateFor: target.deletingLastPathComponent(), create: true
+        )
+        defer { try? files.removeItem(at: work) }
+        let staged = work.appendingPathComponent("download")
+        let observer = ProgressReporter(path: item.path, control: control, deliver: deliver)
+        try client.downloadWithProgress(remotePath: item.path, destLocalPath: staged.path, observer: observer)
+        guard control.permits(item.path) else { throw FfiError.Cancelled }
+        guard try TailDriveFFI.hashFileSha256(localPath: staged.path) == hash else {
+            throw SyncError.changed(item.path)
+        }
+        try mirror.install(staged, expected: expected, path: item.path)
     }
 
     private func saveConflict(
