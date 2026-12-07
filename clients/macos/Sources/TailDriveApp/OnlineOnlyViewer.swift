@@ -1,5 +1,6 @@
 import AppKit
 import AVKit
+import Combine
 import PDFKit
 import SwiftUI
 import TailDriveSyncKit
@@ -71,11 +72,14 @@ final class OnlineOnlyViewerState: ObservableObject {
     @Published var textContent: String?
     @Published var textTruncated = false
     @Published var player: AVPlayer?
+    @Published var videoPoster: NSImage?
+    @Published var videoPlaying = false
     @Published var actionBusy = false
     @Published var actionNotice: String?
 
     weak var model: SyncModel?
     private var loadGeneration = 0
+    private var playerStatusCancellable: AnyCancellable?
 
     var current: ViewerEntry? {
         guard entries.indices.contains(currentIndex) else { return nil }
@@ -105,8 +109,12 @@ final class OnlineOnlyViewerState: ObservableObject {
     }
 
     func stopPlayback() {
+        playerStatusCancellable?.cancel()
+        playerStatusCancellable = nil
         player?.pause()
         player = nil
+        videoPoster = nil
+        videoPlaying = false
     }
 
     func openInDefaultApp() {
@@ -163,21 +171,63 @@ final class OnlineOnlyViewerState: ObservableObject {
 
         guard let current, let model else { return }
 
-        // For streaming video/audio, attach AVURLAsset directly over Tailscale HTTPS (0 bytes on disk!).
+        // Opportunistically pre-warm +/- 1 adjacent images/PDFs into PreviewCache for instant navigation.
+        prefetchAdjacentSiblings(model: model)
+
+        // For streaming video/audio, attach AVURLAsset directly over Tailscale HTTPS (0 bytes on disk!),
+        // with versioned immutable caching, tuned forward buffering, and instant embedded poster frame.
         if current.kind == .video || current.kind == .audio {
-            if let streamURL = model.contentStreamURL(forPath: current.stub.path) {
-                var options: [String: Any] = [:]
+            if let streamURL = model.contentStreamURL(
+                forPath: current.stub.path,
+                version: current.stub.sha256,
+                inline: true
+            ) {
+                if current.kind == .video,
+                   let thumbData = FinderDecoration.readThumbnail(at: current.stubURL),
+                   let thumbImage = NSImage(data: thumbData) {
+                    self.videoPoster = thumbImage
+                }
+                var options: [String: Any] = [
+                    AVURLAssetPreferPreciseDurationAndTimingKey: false,
+                ]
                 if let token = model.bearerTokenForViewer(), !token.isEmpty {
                     options["AVURLAssetHTTPHeaderFieldsKey"] = ["Authorization": "Bearer \(token)"]
                 }
                 let asset = AVURLAsset(url: streamURL, options: options)
                 let item = AVPlayerItem(asset: asset)
+                item.preferredForwardBufferDuration = 2.5
+                item.canUseNetworkResourcesForLiveStreamingWhilePaused = true
                 let avPlayer = AVPlayer(playerItem: item)
                 self.player = avPlayer
                 self.isLoading = false
+                self.playerStatusCancellable = avPlayer
+                    .publisher(for: \.timeControlStatus)
+                    .receive(on: RunLoop.main)
+                    .sink { [weak self] status in
+                        if status == .playing {
+                            self?.videoPlaying = true
+                        }
+                    }
                 avPlayer.play()
                 return
             }
+        }
+
+        // For text/code files, fetch ONLY the first 256 KB via HTTP Range instead of downloading huge files.
+        if current.kind == .text {
+            isLoading = true
+            model.fetchOnlineOnlyTextRange(stub: current.stub, maxBytes: 256 * 1024) { [weak self] result in
+                guard let self, self.loadGeneration == gen else { return }
+                self.isLoading = false
+                switch result {
+                case .success(let payload):
+                    self.textContent = payload.text
+                    self.textTruncated = payload.truncated
+                case .failure(let error):
+                    self.errorMessage = error.message
+                }
+            }
+            return
         }
 
         // For images, display embedded thumbnail immediately while full resolution loads.
@@ -191,26 +241,36 @@ final class OnlineOnlyViewerState: ObservableObject {
         isLoading = true
         model.fetchOnlineOnlyForPreview(stub: current.stub) { [weak self] result in
             guard let self, self.loadGeneration == gen else { return }
-            self.isLoading = false
             switch result {
             case .failure(let error):
+                self.isLoading = false
                 self.errorMessage = error.message
             case .success(let cachedURL):
                 switch current.kind {
                 case .image:
-                    if let full = NSImage(contentsOf: cachedURL) {
-                        self.image = full
-                        self.previewImageIsThumb = false
-                    } else {
-                        self.errorMessage = "Could not decode image \(current.stub.name)."
+                    // Decode large images off MainActor so viewer navigation never stutters.
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let decoded = NSImage(contentsOf: cachedURL)
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self, self.loadGeneration == gen else { return }
+                            self.isLoading = false
+                            if let full = decoded {
+                                self.image = full
+                                self.previewImageIsThumb = false
+                            } else {
+                                self.errorMessage = "Could not decode image \(current.stub.name)."
+                            }
+                        }
                     }
                 case .pdf:
+                    self.isLoading = false
                     if let doc = PDFDocument(url: cachedURL) {
                         self.pdfDocument = doc
                     } else {
                         self.errorMessage = "Could not open PDF \(current.stub.name)."
                     }
                 case .text:
+                    self.isLoading = false
                     let maxBytes = 256 * 1024
                     if let handle = try? FileHandle(forReadingFrom: cachedURL) {
                         let data = (try? handle.read(upToCount: maxBytes)) ?? Data()
@@ -221,12 +281,25 @@ final class OnlineOnlyViewerState: ObservableObject {
                         self.errorMessage = "Could not read text file."
                     }
                 case .video, .audio:
+                    self.isLoading = false
                     let avPlayer = AVPlayer(url: cachedURL)
                     self.player = avPlayer
                     avPlayer.play()
                 case .external:
+                    self.isLoading = false
                     NSWorkspace.shared.open(cachedURL)
                 }
+            }
+        }
+    }
+
+    private func prefetchAdjacentSiblings(model: SyncModel) {
+        for offset in [1, -1] {
+            let idx = currentIndex + offset
+            guard entries.indices.contains(idx) else { continue }
+            let sibling = entries[idx]
+            if sibling.kind == .image || sibling.kind == .pdf {
+                model.prefetchOnlineOnlyForPreview(stub: sibling.stub)
             }
         }
     }
@@ -430,7 +503,16 @@ private struct OnlineOnlyViewerContent: View {
             }
             .padding()
         } else if let player = state.player {
-            AVPlayerRepresentable(player: player)
+            ZStack {
+                AVPlayerRepresentable(player: player)
+                if !state.videoPlaying, let poster = state.videoPoster {
+                    Image(nsImage: poster)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .allowsHitTesting(false)
+                }
+            }
         } else if let image = state.image {
             ZStack(alignment: .bottomTrailing) {
                 Image(nsImage: image)

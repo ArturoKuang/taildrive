@@ -37,7 +37,8 @@ pub(crate) fn router(app: App) -> Router {
     let authenticated = Router::new()
         .route("/health", get(health))
         .route("/files", get(list_files).put(put_file).delete(delete_file))
-        .route("/files/content", get(get_content))
+        .route("/files/content", get(content::get_content).head(content::head_content))
+        .route("/files/stream-ticket", post(content::create_stream_ticket))
         .route("/files/thumbnail", get(get_thumbnail))
         .route("/files/sync-mode", put(set_sync_mode))
         .route("/folders", post(create_folder))
@@ -60,7 +61,7 @@ pub(crate) fn router(app: App) -> Router {
     Router::new()
         .nest("/v1/reader", crate::reader::router())
         .nest("/v1", authenticated)
-        .route("/s/{token}", get(get_share))
+        .route("/s/{token}", get(content::get_share).head(content::head_share))
         .method_not_allowed_fallback(method_not_allowed)
         .fallback(not_found)
         .with_state(app)
@@ -304,16 +305,6 @@ async fn put_file(
     Ok((write_status(created), Json(upload)).into_response())
 }
 
-async fn get_content(
-    State(app): State<App>,
-    query: Result<Query<FileQuery>, QueryRejection>,
-    headers: HeaderMap,
-) -> ApiResult<Response> {
-    let (path, _) = file_query(query)?;
-    let (entry, range, stream) = app.state.drive.open_file(path, &headers).await?;
-    content::download(entry, range, stream)
-}
-
 async fn delete_file(
     State(app): State<App>,
     query: Result<Query<FileQuery>, QueryRejection>,
@@ -476,16 +467,6 @@ async fn revoke_share(
         .run(move |conn| db::revoke_share(conn, &id))
         .await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-async fn get_share(
-    State(app): State<App>,
-    path: Result<Path<String>, PathRejection>,
-    headers: HeaderMap,
-) -> ApiResult<Response> {
-    let Path(token) = path.map_err(|error| ApiError::bad(error.body_text()))?;
-    let (entry, range, stream) = app.state.drive.open_share(token, &headers).await?;
-    content::download(entry, range, stream)
 }
 
 fn read_json<T>(payload: Result<Json<T>, JsonRejection>) -> ApiResult<T> {

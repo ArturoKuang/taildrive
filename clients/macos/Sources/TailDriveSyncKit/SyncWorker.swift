@@ -167,6 +167,31 @@ private final class ProgressReporter: TransferObserver, @unchecked Sendable {
     }
 }
 
+private final class PreviewProgressReporter: TransferObserver, @unchecked Sendable {
+    let path: String
+    let deliver: (SyncUpdate) -> Void
+    let start = ProcessInfo.processInfo.systemUptime
+    private var lastReport: TimeInterval = -.infinity
+
+    init(path: String, deliver: @escaping (SyncUpdate) -> Void) {
+        self.path = path
+        self.deliver = deliver
+    }
+
+    func progress(bytes: UInt64, total: UInt64) -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastReport >= 0.15 || bytes == total {
+            lastReport = now
+            let speed = Double(bytes) / max(now - start, 0.001)
+            deliver(.transfer(Transfer(
+                path: path, progress: total == 0 ? nil : Double(bytes) / Double(total),
+                bytesPerSecond: speed, state: .active
+            )))
+        }
+        return true
+    }
+}
+
 // SyncModel runs health checks and reconciliation on the same serial queue.
 final class SyncWorker: @unchecked Sendable {
     private let client: TailDriveFfiClient
@@ -381,7 +406,7 @@ final class SyncWorker: @unchecked Sendable {
     }
 
     /// Downloads an online-only file into the bounded read-only PreviewCache without modifying
-    /// the 0-byte `.taildrive` placeholder inside `~/TailDrive`.
+    /// the 0-byte `.taildrive` placeholder inside `~/TailDrive`. Thread-safe for concurrent preview calls.
     func fetchPreviewFile(
         stub: PlaceholderStub,
         deliver: @escaping (SyncUpdate) -> Void
@@ -396,15 +421,13 @@ final class SyncWorker: @unchecked Sendable {
         let staged = tempDir.appendingPathComponent("\(UUID().uuidString)-\(stub.name)")
         defer { try? files.removeItem(at: staged) }
 
-        let wasRunning = control.permits()
-        if !wasRunning { control.setRunning(true) }
-        defer { if !wasRunning { control.setRunning(false) } }
-
-        let observer = ProgressReporter(path: path, control: control, deliver: deliver)
+        let observer = PreviewProgressReporter(path: path, deliver: deliver)
         try client.downloadWithProgress(remotePath: path, destLocalPath: staged.path, observer: observer)
         deliver(.finished(path))
-        let downloadedSha = (try? TailDriveFFI.hashFileSha256(localPath: staged.path)) ?? stub.sha256
-        let shaToKey = downloadedSha.isEmpty ? stub.sha256 : downloadedSha
+        // downloadWithProgress already verified X-Content-SHA256 in Rust; avoid re-hashing the whole file.
+        let shaToKey = stub.sha256.isEmpty
+            ? ((try? TailDriveFFI.hashFileSha256(localPath: staged.path)) ?? "")
+            : stub.sha256
         return try previewCache.install(from: staged, sha256: shaToKey, filename: stub.name)
     }
 

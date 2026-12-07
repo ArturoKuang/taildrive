@@ -13,18 +13,24 @@ import {
   Music,
   X,
 } from 'lucide-react';
-import { fetchFileContent, getContentUrl, hasStoredToken } from '../lib/api';
+import {
+  createStreamTicket,
+  fetchFileContent,
+  getContentUrl,
+  getThumbnailUrl,
+  hasStoredToken,
+} from '../lib/api';
 import { formatBytes, getPreviewKind } from '../lib/format';
 import type { FileItem } from '../types/api';
 
 const TEXT_VIEWER_BYTES = 256 * 1024;
-const BLOB_MEDIA_LIMIT_BYTES = 64 * 1024 * 1024;
+const BLOB_FALLBACK_LIMIT_BYTES = 64 * 1024 * 1024;
 
 type ViewerContent =
   | { kind: 'loading' }
   | { kind: 'message'; text: string }
-  | { kind: 'image'; url: string }
-  | { kind: 'video'; url: string }
+  | { kind: 'image'; url: string; posterUrl?: string }
+  | { kind: 'video'; url: string; posterUrl?: string }
   | { kind: 'audio'; url: string }
   | { kind: 'pdf'; url: string }
   | { kind: 'text'; text: string; truncated: boolean };
@@ -59,9 +65,11 @@ export function MediaViewer({
 
   const [content, setContent] = useState<ViewerContent>({ kind: 'loading' });
   const [zoomed, setZoomed] = useState(false);
+  const [fullImageLoaded, setFullImageLoaded] = useState(false);
 
   useEffect(() => {
     setZoomed(false);
+    setFullImageLoaded(false);
     const kind = getPreviewKind(item.name, item.mime);
     if (!online) {
       setContent({ kind: 'message', text: 'Reconnect to TailDrive to view online-only files.' });
@@ -77,20 +85,17 @@ export function MediaViewer({
     }
 
     const usesToken = hasStoredToken();
-    const directUrl = getContentUrl(item.path);
 
-    // Direct streaming via HTTP Range requests for video/audio (and direct load for images/PDFs)
-    // when using Tailscale same-origin identity — zero JS memory copy and no 32 MB cap.
+    // Direct streaming via HTTP Range requests with content-addressed immutable caching (`?v=<sha256>`)
+    // when using Tailscale same-origin identity — zero JS memory copy and instant scrubbing.
     if (!usesToken && (kind === 'video' || kind === 'audio' || kind === 'image' || kind === 'pdf')) {
-      setContent({ kind, url: directUrl });
-      return;
-    }
-
-    if (kind !== 'text' && item.size_bytes > BLOB_MEDIA_LIMIT_BYTES) {
-      setContent({
-        kind: 'message',
-        text: `This ${kind} is ${formatBytes(item.size_bytes)}. Download it to view in your native player.`,
-      });
+      const directUrl = getContentUrl(item.path, { version: item.sha256, disposition: 'inline' });
+      const posterUrl = kind === 'video' || kind === 'image' ? getThumbnailUrl(item.path, 512) : undefined;
+      if (kind === 'video' || kind === 'image') {
+        setContent({ kind, url: directUrl, posterUrl });
+      } else {
+        setContent({ kind, url: directUrl });
+      }
       return;
     }
 
@@ -101,6 +106,34 @@ export function MediaViewer({
 
     void (async () => {
       try {
+        // In Bearer-token mode, mint a short-lived path-scoped HMAC stream ticket so <video>,
+        // <audio>, <img>, and <object> stream natively via HTTP Range with zero RAM copy and no size cap.
+        if (usesToken && (kind === 'video' || kind === 'audio' || kind === 'image' || kind === 'pdf')) {
+          try {
+            const { ticket } = await createStreamTicket(item.path, controller.signal);
+            if (controller.signal.aborted) return;
+            const streamUrl = getContentUrl(item.path, {
+              version: item.sha256,
+              disposition: 'inline',
+              ticket,
+            });
+            const posterUrl = kind === 'video' || kind === 'image'
+              ? getThumbnailUrl(item.path, 512, ticket)
+              : undefined;
+            if (kind === 'video' || kind === 'image') {
+              setContent({ kind, url: streamUrl, posterUrl });
+            } else {
+              setContent({ kind, url: streamUrl });
+            }
+            return;
+          } catch (ticketErr) {
+            if (controller.signal.aborted) return;
+            if (item.size_bytes > BLOB_FALLBACK_LIMIT_BYTES) {
+              throw ticketErr;
+            }
+          }
+        }
+
         const { blob } = await fetchFileContent(item.path, {
           signal: controller.signal,
           range: truncated ? `bytes=0-${TEXT_VIEWER_BYTES - 1}` : undefined,
@@ -128,6 +161,24 @@ export function MediaViewer({
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
   }, [item, online, onApiError]);
+
+  // Preload immediate adjacent image siblings (+/- 1) into browser cache for instant arrow navigation.
+  useEffect(() => {
+    if (!online || hasStoredToken() || currentIndex < 0) return;
+    const neighbors = [fileSiblings[currentIndex + 1], fileSiblings[currentIndex - 1]];
+    const preloads: HTMLImageElement[] = [];
+    for (const neighbor of neighbors) {
+      if (!neighbor || neighbor.size_bytes === 0 || neighbor.size_bytes > 24 * 1024 * 1024) continue;
+      if (getPreviewKind(neighbor.name, neighbor.mime) !== 'image') continue;
+      const img = new Image();
+      img.decoding = 'async';
+      img.src = getContentUrl(neighbor.path, { version: neighbor.sha256, disposition: 'inline' });
+      preloads.push(img);
+    }
+    return () => {
+      for (const img of preloads) img.src = '';
+    };
+  }, [currentIndex, fileSiblings, online]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -226,10 +277,24 @@ export function MediaViewer({
 
           {content.kind === 'image' && (
             <div className={`viewer-image-scroll${zoomed ? ' zoomed' : ''}`}>
+              {!fullImageLoaded && content.posterUrl && (
+                <img
+                  src={content.posterUrl}
+                  alt=""
+                  aria-hidden="true"
+                  className="viewer-img"
+                  onError={(event) => {
+                    event.currentTarget.style.display = 'none';
+                  }}
+                />
+              )}
               <img
                 src={content.url}
                 alt={item.name}
+                decoding="async"
                 className={zoomed ? 'viewer-img zoomed' : 'viewer-img'}
+                style={!fullImageLoaded && content.posterUrl ? { display: 'none' } : undefined}
+                onLoad={() => setFullImageLoaded(true)}
                 onClick={() => setZoomed((z) => !z)}
                 onError={() => setContent({ kind: 'message', text: 'Unable to display this image format in the browser.' })}
               />
@@ -241,6 +306,8 @@ export function MediaViewer({
               key={content.url}
               className="viewer-video"
               src={content.url}
+              poster={content.posterUrl}
+              preload="auto"
               controls
               autoPlay
               playsInline
@@ -252,7 +319,7 @@ export function MediaViewer({
             <div className="viewer-audio-card">
               <div className="viewer-audio-icon"><Music size={34} /></div>
               <div className="viewer-audio-name">{item.name}</div>
-              <audio key={content.url} className="viewer-audio" src={content.url} controls autoPlay />
+              <audio key={content.url} className="viewer-audio" src={content.url} preload="auto" controls autoPlay />
             </div>
           )}
 

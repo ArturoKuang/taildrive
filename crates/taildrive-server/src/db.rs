@@ -111,6 +111,7 @@ impl Db {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Entry {
     pub item: FileItem,
     pub key: Option<String>,
@@ -183,6 +184,20 @@ pub(crate) fn require(conn: &Connection, path: &DrivePath) -> ApiResult<Entry> {
     get(conn, path)?.ok_or_else(|| {
         ApiError::not_found("no such file or folder").details(json!({ "path": path.as_str() }))
     })
+}
+
+/// Fast-path single-query file lookup for content streaming and HEAD (skips ancestor `sync_mode`
+/// and folder-stats queries).
+pub(crate) fn file_for_download(conn: &Connection, path: &DrivePath) -> ApiResult<Entry> {
+    let mut stmt = conn.prepare_cached("SELECT * FROM files WHERE path = ?1")?;
+    stmt.query_row([path.as_str()], |row| {
+        entry_with_inherited(row, taildrive_core::models::SyncMode::Offline)
+    })
+    .optional()?
+    .ok_or_else(|| {
+        ApiError::not_found("no such file or folder").details(json!({ "path": path.as_str() }))
+    })?
+    .require_file()
 }
 
 fn check_ancestors(conn: &Connection, path: &DrivePath) -> ApiResult<()> {
