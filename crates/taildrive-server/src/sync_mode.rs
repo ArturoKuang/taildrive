@@ -69,6 +69,29 @@ pub(crate) fn inherited_mode_for_path(conn: &Connection, path: &DrivePath) -> Ap
     inherited_mode_for_folder(conn, &path.parent())
 }
 
+pub(crate) fn folder_stats(conn: &Connection, path: &str) -> rusqlite::Result<(u64, u64)> {
+    let lower = format!("{path}/");
+    let upper = format!("{path}0");
+    conn.query_row(
+        "SELECT COALESCE(SUM(size_bytes), 0), COUNT(*) FROM files
+         WHERE type = 'file' AND path >= ?1 AND path < ?2",
+        params![lower, upper],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+}
+
+pub(crate) fn populate_folder_stats(
+    conn: &Connection,
+    item: &mut taildrive_core::models::FileItem,
+) -> ApiResult<()> {
+    if item.kind == FileType::Folder {
+        let (bytes, count) = folder_stats(conn, &item.path)?;
+        item.folder_bytes = Some(bytes);
+        item.folder_file_count = Some(count);
+    }
+    Ok(())
+}
+
 pub(crate) fn set_mode(
     conn: &mut Connection,
     path: &DrivePath,

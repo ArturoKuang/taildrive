@@ -1317,5 +1317,56 @@ async fn sync_mode_defaults_inherits_overrides_and_migrates_legacy_db() {
         .unwrap_err();
     client_error(missing, StatusCode::NOT_FOUND, "ERR_NOT_FOUND");
 
+    // Folder listings report recursive byte totals and file counts without touching size_bytes.
+    let root_items = client.list_files("", None, None).await.unwrap().items;
+    let s23_root = root_items.iter().find(|it| it.path == "s23").unwrap();
+    assert_eq!(s23_root.size_bytes, 0);
+    assert_eq!(s23_root.folder_bytes, Some(22)); // "jpeg-bytes" (10) + "jpeg-bytes-2" (12)
+    assert_eq!(s23_root.folder_file_count, Some(2));
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn static_web_ui_sets_no_cache_on_html_and_immutable_on_assets() {
+    let dir = TempDir::new().unwrap();
+    let web_dir = dir.path().join("web-dist");
+    std::fs::create_dir_all(web_dir.join("assets")).unwrap();
+    std::fs::write(
+        web_dir.join("index.html"),
+        "<!doctype html><title>TD</title>",
+    )
+    .unwrap();
+    std::fs::write(web_dir.join("assets/app-abc123.js"), "console.log(1);").unwrap();
+
+    let mut cfg = config(&dir, 1024 * 1024);
+    cfg.web_dir = Some(web_dir);
+    let server = Server::start(cfg, None).await;
+
+    let html_resp = server.http.get(server.url("/")).send().await.unwrap();
+    assert_eq!(html_resp.status(), StatusCode::OK);
+    assert_eq!(
+        html_resp
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache, no-store, must-revalidate")
+    );
+
+    let asset_resp = server
+        .http
+        .get(server.url("/assets/app-abc123.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(asset_resp.status(), StatusCode::OK);
+    assert_eq!(
+        asset_resp
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("public, max-age=31536000, immutable")
+    );
+
     server.stop().await;
 }

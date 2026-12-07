@@ -157,6 +157,8 @@ fn entry_with_inherited(
             updated_at: row.get("updated_at")?,
             sync_mode,
             sync_mode_inherited,
+            folder_bytes: None,
+            folder_file_count: None,
         },
         key: row.get("object_key")?,
     })
@@ -164,13 +166,17 @@ fn entry_with_inherited(
 
 pub(crate) fn get(conn: &Connection, path: &DrivePath) -> ApiResult<Option<Entry>> {
     let inherited = crate::sync_mode::inherited_mode_for_path(conn, path)?;
-    Ok(conn
+    let mut found = conn
         .query_row(
             "SELECT * FROM files WHERE path = ?1",
             [path.as_str()],
             |row| entry_with_inherited(row, inherited),
         )
-        .optional()?)
+        .optional()?;
+    if let Some(entry) = found.as_mut() {
+        crate::sync_mode::populate_folder_stats(conn, &mut entry.item)?;
+    }
+    Ok(found)
 }
 
 pub(crate) fn require(conn: &Connection, path: &DrivePath) -> ApiResult<Entry> {
@@ -245,7 +251,11 @@ pub(crate) fn list(
     let entries = stmt.query_map(params![path.as_str(), after, limit], |row| {
         Ok(entry_with_inherited(row, inherited)?.item)
     })?;
-    Ok(entries.collect::<Result<_, _>>()?)
+    let mut items: Vec<FileItem> = entries.collect::<Result<_, _>>()?;
+    for item in &mut items {
+        crate::sync_mode::populate_folder_stats(conn, item)?;
+    }
+    Ok(items)
 }
 
 pub(crate) fn create_folder(conn: &Connection, path: &DrivePath) -> ApiResult<FileItem> {

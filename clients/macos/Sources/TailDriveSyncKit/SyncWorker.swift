@@ -307,6 +307,12 @@ final class SyncWorker: @unchecked Sendable {
                     unavailable.insert(path)
                     deliver(.blocked(path, error))
                 }
+            } else if !wantFull && localEntry.materialization == .placeholder {
+                // Upgrade any legacy non-zero-byte stub or untagged placeholder to 0-byte xattr + Finder tag.
+                if let stubURL = try? mirror.placeholderDestination(for: path),
+                   PlaceholderStub.needsFormatOrTagUpgrade(at: stubURL) {
+                    try? mirror.writePlaceholder(for: item, server: serverURL, expected: localEntry)
+                }
             } else if wantFull && localEntry.materialization == .placeholder {
                 do {
                     try downloadAndInstall(item: item, expected: localEntry, deliver: deliver)
@@ -325,6 +331,36 @@ final class SyncWorker: @unchecked Sendable {
                     deliver(.blocked(path, error))
                     if let ffi = error as? FfiError, case .Transport = ffi { throw ffi }
                 }
+            }
+        }
+
+        // Reconcile native Finder folder decorations (blue "Online-only" tag on all online-only
+        // folders, plus custom Cloud Folder icon + Get Info comment on explicitly online-only folders).
+        for path in sortedRemotePaths {
+            guard control.permits() else { return }
+            guard let item = remote[path], item.kind == .folder,
+                  local[path]?.kind == .folder,
+                  let folderURL = try? mirror.destination(for: path) else {
+                continue
+            }
+            if item.syncMode == .onlineOnly {
+                FinderDecoration.setOnlineOnlyTag(true, at: folderURL)
+                if !item.syncModeInherited {
+                    FinderDecoration.setCloudFolderIcon(true, at: folderURL)
+                    let bytes = item.folderBytes ?? 0
+                    let sizeText = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+                    FinderDecoration.setFinderComment(
+                        "Online-only folder in TailDrive (\(sizeText) in cloud, 0 B on disk)",
+                        at: folderURL
+                    )
+                } else {
+                    FinderDecoration.setCloudFolderIcon(false, at: folderURL)
+                    FinderDecoration.setFinderComment(nil, at: folderURL)
+                }
+            } else {
+                FinderDecoration.setOnlineOnlyTag(false, at: folderURL)
+                FinderDecoration.setCloudFolderIcon(false, at: folderURL)
+                FinderDecoration.setFinderComment(nil, at: folderURL)
             }
         }
 
@@ -398,6 +434,21 @@ final class SyncWorker: @unchecked Sendable {
     func freeLocalCopies(under path: String) throws {
         checkpoint.clearHydrated(under: path)
         try save()
+    }
+
+    func drivePath(forLocalURL url: URL) -> String? {
+        let resolved = url.standardizedFileURL.resolvingSymlinksInPath().path
+        let rootPath = mirror.root.path
+        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        guard resolved.hasPrefix(prefix) else { return nil }
+        var relative = String(resolved.dropFirst(prefix.count))
+        while relative.hasSuffix("/") { relative.removeLast() }
+        guard !relative.isEmpty else { return nil }
+        if PlaceholderStub.isPlaceholderName(relative),
+           let stub = PlaceholderStub.read(from: url) {
+            return stub.path
+        }
+        return try? TailDriveFFI.normalizeDrivePath(raw: relative)
     }
 
     func localRevealURL(for path: String) -> URL {

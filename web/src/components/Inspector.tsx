@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Cloud, Copy, Download, File, FolderOpen, HardDrive, Link2, LoaderCircle, Trash2, X } from 'lucide-react';
 import { fetchFileContent } from '../lib/api';
-import { formatAbsoluteTime, formatExactBytes, getPreviewKind } from '../lib/format';
+import { formatAbsoluteTime, formatBytes, formatExactBytes, getPreviewKind } from '../lib/format';
 import type { FileItem, SyncMode } from '../types/api';
 
 const TEXT_PREVIEW_BYTES = 128 * 1024;
@@ -170,8 +170,8 @@ export function Inspector({
               ? 'Connect to TailDrive to change sync mode.'
               : onlineOnly
                 ? folder
-                  ? 'Files in this folder stay on the server and appear as tiny placeholders on synced Macs. Opening one downloads it on demand.'
-                  : 'Stays on the server as a tiny placeholder on synced Macs. Opening it downloads a local copy on demand.'
+                  ? 'Files stay on the server and appear as 0 B placeholders tagged "Online-only" in Finder. Opening one downloads it on demand.'
+                  : 'Stays on the server as a 0 B placeholder tagged "Online-only" in Finder. Opening it downloads a local copy on demand.'
                 : folder
                   ? 'Full copies of files in this folder sync to ~/TailDrive on your Macs for offline access.'
                   : 'Full copy syncs to ~/TailDrive on your Macs for offline access.'}
@@ -181,6 +181,15 @@ export function Inspector({
           <div className="meta-section-title">Details</div>
           <dl className="meta-list inspector-details">
             <div className="meta-row"><dt className="meta-key">Type</dt><dd className="meta-val">{folder ? 'Folder' : item.mime ?? 'File'}</dd></div>
+            {folder && item.folder_bytes !== undefined && (
+              <div className="meta-row">
+                <dt className="meta-key">Cloud size</dt>
+                <dd className="meta-val tabular">
+                  {formatBytes(item.folder_bytes)}
+                  {item.folder_file_count !== undefined && ` · ${item.folder_file_count.toLocaleString()} ${item.folder_file_count === 1 ? 'file' : 'files'}`}
+                </dd>
+              </div>
+            )}
             {!folder && <div className="meta-row"><dt className="meta-key">Size</dt><dd className="meta-val tabular">{formatExactBytes(item.size_bytes)}</dd></div>}
             <div className="meta-row"><dt className="meta-key">Modified</dt><dd className="meta-val tabular">{formatAbsoluteTime(item.updated_at)}</dd></div>
             {!folder && <div className="meta-row"><dt className="meta-key">Version</dt><dd className="meta-val tabular">{item.version}</dd></div>}

@@ -38,6 +38,8 @@ function makeItem(
   updatedAt: string,
   sha256: string | null = null,
   mime: string | null = null,
+  folderBytes?: number,
+  folderFileCount?: number,
 ): FileItem {
   return {
     id,
@@ -52,13 +54,15 @@ function makeItem(
     updated_at: updatedAt,
     sync_mode: syncMode,
     sync_mode_inherited: inherited,
+    ...(folderBytes !== undefined ? { folder_bytes: folderBytes } : {}),
+    ...(folderFileCount !== undefined ? { folder_file_count: folderFileCount } : {}),
   };
 }
 
 const POPULATED_ITEMS: FileItem[] = [
-  makeItem('d_1', 'Camera Uploads', 'Camera Uploads', 'folder', 0, 'online_only', false, '2026-12-06T22:25:24Z'),
-  makeItem('d_2', 'SecondBrain', 'SecondBrain', 'folder', 0, 'offline', true, '2026-11-24T02:34:41Z'),
-  makeItem('d_3', 's23', 's23', 'folder', 0, 'online_only', false, '2026-12-06T22:45:19Z'),
+  makeItem('d_1', 'Camera Uploads', 'Camera Uploads', 'folder', 0, 'online_only', false, '2026-12-06T22:25:24Z', null, null, 205_520_896, 71),
+  makeItem('d_2', 'SecondBrain', 'SecondBrain', 'folder', 0, 'offline', true, '2026-11-24T02:34:41Z', null, null, 618_659_840, 142),
+  makeItem('d_3', 's23', 's23', 'folder', 0, 'online_only', false, '2026-12-06T22:45:19Z', null, null, 22_441_205_760, 8616),
   makeItem(
     'f_1',
     'taildrive-architecture.md',
@@ -95,6 +99,10 @@ const EXTREME_ITEMS: FileItem[] = [
     'online_only',
     false,
     '2026-12-06T22:45:19Z',
+    null,
+    null,
+    48_912_340_992,
+    12480,
   ),
   makeItem(
     'f_x1',

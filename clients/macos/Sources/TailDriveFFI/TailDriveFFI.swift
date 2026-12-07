@@ -984,10 +984,12 @@ public struct FileItem: Equatable, Hashable {
     public var updatedAt: String
     public var syncMode: SyncMode
     public var syncModeInherited: Bool
+    public var folderBytes: UInt64?
+    public var folderFileCount: UInt64?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, name: String, path: String, kind: FileType, sizeBytes: UInt64, mime: String?, sha256: String?, version: UInt64, etag: String?, updatedAt: String, syncMode: SyncMode, syncModeInherited: Bool) {
+    public init(id: String, name: String, path: String, kind: FileType, sizeBytes: UInt64, mime: String?, sha256: String?, version: UInt64, etag: String?, updatedAt: String, syncMode: SyncMode, syncModeInherited: Bool, folderBytes: UInt64?, folderFileCount: UInt64?) {
         self.id = id
         self.name = name
         self.path = path
@@ -1000,6 +1002,8 @@ public struct FileItem: Equatable, Hashable {
         self.updatedAt = updatedAt
         self.syncMode = syncMode
         self.syncModeInherited = syncModeInherited
+        self.folderBytes = folderBytes
+        self.folderFileCount = folderFileCount
     }
 
 
@@ -1029,7 +1033,9 @@ public struct FfiConverterTypeFileItem: FfiConverterRustBuffer {
                 etag: FfiConverterOptionString.read(from: &buf),
                 updatedAt: FfiConverterString.read(from: &buf),
                 syncMode: FfiConverterTypeSyncMode.read(from: &buf),
-                syncModeInherited: FfiConverterBool.read(from: &buf)
+                syncModeInherited: FfiConverterBool.read(from: &buf),
+                folderBytes: FfiConverterOptionUInt64.read(from: &buf),
+                folderFileCount: FfiConverterOptionUInt64.read(from: &buf)
         )
     }
 
@@ -1046,6 +1052,8 @@ public struct FfiConverterTypeFileItem: FfiConverterRustBuffer {
         FfiConverterString.write(value.updatedAt, into: &buf)
         FfiConverterTypeSyncMode.write(value.syncMode, into: &buf)
         FfiConverterBool.write(value.syncModeInherited, into: &buf)
+        FfiConverterOptionUInt64.write(value.folderBytes, into: &buf)
+        FfiConverterOptionUInt64.write(value.folderFileCount, into: &buf)
     }
 }
 

@@ -450,6 +450,7 @@ public final class AppUpdater: ObservableObject {
         fi
 
         if [ "$LAUNCH" = "1" ]; then
+            /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET" >/dev/null 2>&1 || true
             if ! /usr/bin/open -n "$TARGET"; then
                 rm -rf "$TARGET"
                 restore_backup

@@ -33,6 +33,10 @@ pub struct FileItem {
     pub sync_mode: SyncMode,
     #[serde(default)]
     pub sync_mode_inherited: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_file_count: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
