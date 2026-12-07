@@ -226,10 +226,11 @@ jobs:
           )
           PY
 
-          ./target/release/taildrive-server release-sign \
+          target_dir="${CARGO_TARGET_DIR:-target}"
+          "$target_dir/release/taildrive-server" release-sign \
             --manifest "${{ runner.temp }}/release-dist/manifest.json" \
             --output "${{ runner.temp }}/release-dist/manifest.json.sig"
-          ./target/release/taildrive-server release-sign \
+          "$target_dir/release/taildrive-server" release-sign \
             --manifest "${{ runner.temp }}/release-dist/server-manifest.json" \
             --output "${{ runner.temp }}/release-dist/server-manifest.json.sig"
 

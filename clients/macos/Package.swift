@@ -2,9 +2,22 @@
 import Foundation
 import PackageDescription
 
-let rustLibrary = URL(fileURLWithPath: #filePath)
+let repoRoot = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent()
-    .appendingPathComponent("../../target/release/libtaildrive_ffi.a")
+    .appendingPathComponent("../..")
+    .standardizedFileURL
+
+let cargoTargetDir: URL = {
+    if let configured = ProcessInfo.processInfo.environment["CARGO_TARGET_DIR"], !configured.isEmpty {
+        return configured.hasPrefix("/")
+            ? URL(fileURLWithPath: configured, isDirectory: true)
+            : repoRoot.appendingPathComponent(configured, isDirectory: true)
+    }
+    return repoRoot.appendingPathComponent("target", isDirectory: true)
+}()
+
+let rustLibrary = cargoTargetDir
+    .appendingPathComponent("release/libtaildrive_ffi.a")
     .standardizedFileURL.path
 
 let package = Package(
