@@ -70,9 +70,15 @@ jobs:
         env:
           CI: "true"
           JAVA_HOME: /opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home
-          TLA2TOOLS_JAR: /Users/arturokuang/ci/tools/tla2tools.jar
           FORMAL_REPORT_DIR: ${{ runner.temp }}/formal-reports
         run: |
+          if [ -z "${TLA2TOOLS_JAR:-}" ]; then
+            if [ -f "$HOME/ci/tools/tla2tools.jar" ]; then
+              export TLA2TOOLS_JAR="$HOME/ci/tools/tla2tools.jar"
+            else
+              export TLA2TOOLS_JAR="/Users/arturokuang/ci/tools/tla2tools.jar"
+            fi
+          fi
           chmod +x scripts/formal-verify.sh scripts/static-analysis.sh scripts/code-quality.sh scripts/verify-harness-guard.sh scripts/check-formal-drift.sh
           MODE="standard"
           if [ "${{ github.event_name }}" = "schedule" ]; then

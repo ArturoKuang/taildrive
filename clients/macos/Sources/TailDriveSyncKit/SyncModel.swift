@@ -28,6 +28,17 @@ public struct Transfer: Identifiable {
     public let state: State
 }
 
+/// Exponential backoff schedule for retryable transfer errors (capped at 5 minutes so transient
+/// server/network blips recover automatically instead of permanently blocking a file).
+public enum SyncRetryPolicy {
+    public static let retryDelays: [TimeInterval] = [1, 2, 4, 15, 60, 300]
+
+    public static func delay(forAttempt attempt: Int) -> TimeInterval {
+        let idx = min(max(attempt, 0), retryDelays.count - 1)
+        return retryDelays[idx]
+    }
+}
+
 @MainActor
 public final class SyncModel: ObservableObject {
     @Published public private(set) var configuration: DriveConfiguration?
@@ -53,6 +64,7 @@ public final class SyncModel: ObservableObject {
     private var scanning = false
     private var attempts: [String: Int] = [:]
     private var retryDates: [String: Date] = [:]
+    private var cancelledPaths: Set<String> = []
 
     public init() {
         configuration = store.configuration
@@ -145,11 +157,13 @@ public final class SyncModel: ObservableObject {
     }
 
     public func syncNow() {
+        unblockFailedTransfers()
         scanDate = .distantPast
         tick()
     }
 
     public func retry(_ path: String) {
+        cancelledPaths.remove(path)
         attempts.removeValue(forKey: path)
         retryDates.removeValue(forKey: path)
         worker?.control.unblock(path)
@@ -158,10 +172,31 @@ public final class SyncModel: ObservableObject {
     }
 
     public func cancel(_ path: String) {
+        cancelledPaths.insert(path)
         worker?.control.block(path)
         attempts.removeValue(forKey: path)
         retryDates.removeValue(forKey: path)
         updateTransfer(Transfer(path: path, progress: nil, bytesPerSecond: 0, state: .cancelled))
+    }
+
+    private func unblockFailedTransfers() {
+        guard let worker else { return }
+        for transfer in transfers {
+            guard !cancelledPaths.contains(transfer.path) else { continue }
+            switch transfer.state {
+            case .failed, .retrying:
+                attempts.removeValue(forKey: transfer.path)
+                retryDates.removeValue(forKey: transfer.path)
+                worker.control.unblock(transfer.path)
+            case .active, .cancelled:
+                break
+            }
+        }
+        transfers.removeAll { transfer in
+            guard !cancelledPaths.contains(transfer.path) else { return false }
+            if case .failed = transfer.state { return true }
+            return false
+        }
     }
 
     public func revealURL(for path: String) -> URL {
@@ -198,6 +233,7 @@ public final class SyncModel: ObservableObject {
         recent = []
         attempts = [:]
         retryDates = [:]
+        cancelledPaths = []
         connection = .checking
         scanDate = .distantPast
         watcher = FolderWatcher(folder: configuration.folder) { [weak self] in
@@ -247,11 +283,15 @@ public final class SyncModel: ObservableObject {
         guard sender === worker else { return }
         switch update {
         case .health(let health):
+            let recovered = connection != .online && connection != .setup
             connection = .online
             node = health.node
             quota = health.quota
             serverVersion = health.serverVersion
             serverLatestBuild = health.latestBuildNumber
+            if recovered {
+                unblockFailedTransfers()
+            }
         case .quota(let value):
             quota = value
         case .recent(let paths):
@@ -259,6 +299,7 @@ public final class SyncModel: ObservableObject {
         case .transfer(let transfer):
             if sender.control.permits(transfer.path) { updateTransfer(transfer) }
         case .finished(let path):
+            cancelledPaths.remove(path)
             sender.control.unblock(path)
             attempts.removeValue(forKey: path)
             retryDates.removeValue(forKey: path)
@@ -266,10 +307,10 @@ public final class SyncModel: ObservableObject {
         case .blocked(let path, let error):
             guard sender.control.permits(path) else { return }
             let attempts = self.attempts[path, default: 0]
-            let delays: [TimeInterval] = [1, 2, 4]
             let state: Transfer.State
-            if Self.isRetryable(error) && attempts < delays.count {
-                let retryDate = Date(timeIntervalSinceNow: delays[attempts])
+            if Self.isRetryable(error) {
+                let delay = SyncRetryPolicy.delay(forAttempt: attempts)
+                let retryDate = Date(timeIntervalSinceNow: delay)
                 retryDates[path] = retryDate
                 scanDate = min(scanDate, retryDate)
                 self.attempts[path] = attempts + 1

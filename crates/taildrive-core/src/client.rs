@@ -45,9 +45,14 @@ impl ClientError {
     }
 }
 
+/// Minimum read timeout for `complete_upload`, which streams all multipart chunks from object
+/// storage, stages/hashes the combined file, and commits the final object before replying.
+pub const COMPLETE_UPLOAD_MIN_READ_TIMEOUT: Duration = Duration::from_secs(600);
+
 #[derive(Clone)]
 pub struct TailDriveClient {
     http: reqwest::Client,
+    complete_http: reqwest::Client,
     base: Url,
     bearer: Option<String>,
 }
@@ -89,7 +94,12 @@ impl UploadBody {
 
 impl TailDriveClient {
     pub fn new(base: &str, bearer: Option<String>) -> Result<Self, ClientError> {
-        Self::with_http_builder(base, bearer, reqwest::Client::builder())
+        Self::with_http_builders(
+            base,
+            bearer,
+            reqwest::Client::builder(),
+            reqwest::Client::builder(),
+        )
     }
 
     pub fn with_io_timeout(
@@ -97,19 +107,37 @@ impl TailDriveClient {
         bearer: Option<String>,
         timeout: Duration,
     ) -> Result<Self, ClientError> {
-        Self::with_http_builder(
+        Self::with_io_timeouts(
             base,
             bearer,
-            reqwest::Client::builder()
-                .connect_timeout(timeout)
-                .read_timeout(timeout),
+            timeout,
+            timeout.max(COMPLETE_UPLOAD_MIN_READ_TIMEOUT),
         )
     }
 
-    fn with_http_builder(
+    pub fn with_io_timeouts(
+        base: &str,
+        bearer: Option<String>,
+        io_timeout: Duration,
+        complete_read_timeout: Duration,
+    ) -> Result<Self, ClientError> {
+        Self::with_http_builders(
+            base,
+            bearer,
+            reqwest::Client::builder()
+                .connect_timeout(io_timeout)
+                .read_timeout(io_timeout),
+            reqwest::Client::builder()
+                .connect_timeout(io_timeout)
+                .read_timeout(complete_read_timeout),
+        )
+    }
+
+    fn with_http_builders(
         base: &str,
         bearer: Option<String>,
         builder: reqwest::ClientBuilder,
+        complete_builder: reqwest::ClientBuilder,
     ) -> Result<Self, ClientError> {
         let base = Url::parse(base).map_err(|_| ClientError::InvalidBaseUrl)?;
         if !matches!(base.scheme(), "http" | "https")
@@ -122,20 +150,37 @@ impl TailDriveClient {
             return Err(ClientError::InvalidBaseUrl);
         }
         let http = builder.redirect(reqwest::redirect::Policy::none()).build()?;
-        Ok(Self { http, base, bearer })
+        let complete_http = complete_builder
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        Ok(Self {
+            http,
+            complete_http,
+            base,
+            bearer,
+        })
     }
 
-    fn request(&self, method: Method, segments: &[&str]) -> reqwest::RequestBuilder {
+    fn request_with(
+        &self,
+        client: &reqwest::Client,
+        method: Method,
+        segments: &[&str],
+    ) -> reqwest::RequestBuilder {
         let mut url = self.base.clone();
         url.path_segments_mut()
             .expect("validated base URL")
             .pop_if_empty()
             .extend(segments);
-        let request = self.http.request(method, url);
+        let request = client.request(method, url);
         match &self.bearer {
             Some(token) => request.bearer_auth(token),
             None => request,
         }
+    }
+
+    fn request(&self, method: Method, segments: &[&str]) -> reqwest::RequestBuilder {
+        self.request_with(&self.http, method, segments)
     }
 
     pub async fn health(&self) -> Result<HealthResponse, ClientError> {
@@ -231,7 +276,11 @@ impl TailDriveClient {
         if_match: Option<&str>,
     ) -> Result<UploadResponse, ClientError> {
         let request = self
-            .request(Method::POST, &["v1", "uploads", id, "complete"])
+            .request_with(
+                &self.complete_http,
+                Method::POST,
+                &["v1", "uploads", id, "complete"],
+            )
             .header("x-content-sha256", sha256);
         json(conditional(request, if_match)).await
     }
@@ -331,5 +380,53 @@ mod tests {
         let start = tokio::time::Instant::now();
         let _ = retry(|| std::future::ready(Err::<(), _>(ClientError::InvalidBaseUrl))).await;
         assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn complete_upload_uses_extended_read_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if req.starts_with("POST /v1/uploads/") {
+                    let body = r#"{"item":{"id":"f_1","path":"a.m4b","name":"a.m4b","type":"file","size_bytes":10,"sha256":"abc","mime":"audio/mp4","updated_at":"2026-12-06T00:00:00Z","etag":"\"abc\"","version":1},"quota":{"used_bytes":10,"limit_bytes":1000,"remaining_bytes":990,"disk_free_bytes":1000,"disk_floor_bytes":0,"status":"ok"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").await;
+                }
+            }
+        });
+
+        let client = TailDriveClient::with_io_timeouts(
+            &format!("http://{addr}"),
+            None,
+            Duration::from_millis(80),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+
+        // Standard health request hits the 80ms io_timeout.
+        let health_err = client.health().await.unwrap_err();
+        assert!(health_err.is_retryable());
+
+        // complete_upload waits 250ms cleanly under the extended 2s read timeout.
+        let completed = client.complete_upload("u_test", "abc", None).await.unwrap();
+        assert_eq!(completed.item.path, "a.m4b");
+
+        server.await.unwrap();
     }
 }

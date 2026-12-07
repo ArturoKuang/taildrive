@@ -5,6 +5,13 @@ import XCTest
 
 final class TailDriveSyncKitTests: XCTestCase {
     func testRustPathNormalizationAndConflictNames() throws {
+        XCTAssertEqual(SyncRetryPolicy.delay(forAttempt: 0), 1)
+        XCTAssertEqual(SyncRetryPolicy.delay(forAttempt: 1), 2)
+        XCTAssertEqual(SyncRetryPolicy.delay(forAttempt: 2), 4)
+        XCTAssertEqual(SyncRetryPolicy.delay(forAttempt: 3), 15)
+        XCTAssertEqual(SyncRetryPolicy.delay(forAttempt: 4), 60)
+        XCTAssertEqual(SyncRetryPolicy.delay(forAttempt: 5), 300)
+        XCTAssertEqual(SyncRetryPolicy.delay(forAttempt: 99), 300)
         let normalized = try normalizeDrivePath(raw: "documents/cafe\u{301}.txt")
         XCTAssertEqual(Array(normalized.utf8), Array("documents/café.txt".utf8))
         XCTAssertThrowsError(try normalizeDrivePath(raw: "documents/../secret"))
