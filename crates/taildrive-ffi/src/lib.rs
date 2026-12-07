@@ -102,7 +102,7 @@ impl TailDriveFfiClient {
         let client =
             TailDriveClient::with_io_timeout(&base_url, bearer_token, Duration::from_secs(30))?;
         let runtime = Builder::new_multi_thread()
-            .worker_threads(1)
+            .worker_threads(4)
             .enable_all()
             .build()?;
         Ok(Arc::new(Self { client, runtime }))
@@ -189,7 +189,7 @@ impl TailDriveFfiClient {
             &self.client,
             remote.as_str(),
             dest_local_path.as_ref(),
-            observer.as_deref(),
+            observer.map(Arc::from),
         ))
     }
 

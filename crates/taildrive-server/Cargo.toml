@@ -19,7 +19,10 @@ image = { version = "0.25.9", default-features = false, features = ["jpeg", "png
 mime_guess = "2.0.5"
 nix.workspace = true
 opendal.workspace = true
+opendal-http-transport-reqwest = "0.59.5"
 rand.workspace = true
+reqwest.workspace = true
+ring.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
