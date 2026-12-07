@@ -219,6 +219,13 @@ impl TailDriveFfiClient {
     pub fn revoke_share(&self, id: String) -> Result<(), FfiError> {
         Ok(self.runtime.block_on(self.client.revoke_share(&id))?)
     }
+
+    pub fn fetch_thumbnail(&self, path: String, size: u32) -> Result<Vec<u8>, FfiError> {
+        let path = parse_path(&path)?;
+        Ok(self
+            .runtime
+            .block_on(self.client.fetch_thumbnail(path.as_str(), size))?)
+    }
 }
 
 #[uniffi::export]

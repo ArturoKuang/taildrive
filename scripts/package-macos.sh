@@ -26,10 +26,83 @@ rm -f "$bin_path/TailDriveApp"
 (cd clients/macos && swift build -c release --product TailDriveApp)
 app_bundle="$out_dir/TailDrive.app"
 rm -rf "$app_bundle"
-mkdir -p "$app_bundle/Contents/MacOS" "$app_bundle/Contents/Resources"
+mkdir -p "$app_bundle/Contents/MacOS" "$app_bundle/Contents/Resources" "$app_bundle/Contents/PlugIns"
 cp "$bin_path/TailDriveApp" "$app_bundle/Contents/MacOS/TailDriveApp"
 chmod 755 "$app_bundle/Contents/MacOS/TailDriveApp"
 swift "$repo_root/scripts/generate-placeholder-icon.swift" "$app_bundle/Contents/Resources/TailDrivePlaceholder.icns"
+
+# Build and embed the Quick Look Thumbnail Provider extension for 0-byte .taildrive placeholders.
+thumb_appex="$app_bundle/Contents/PlugIns/TailDriveThumbnailExtension.appex"
+mkdir -p "$thumb_appex/Contents/MacOS"
+swiftc -O -parse-as-library \
+    -Xlinker -e -Xlinker _NSExtensionMain \
+    -framework AppKit -framework CoreGraphics -framework Foundation \
+    -framework ImageIO -framework QuickLookThumbnailing -framework UniformTypeIdentifiers \
+    "$repo_root/clients/macos/ThumbnailExtension/ThumbnailProvider.swift" \
+    -o "$thumb_appex/Contents/MacOS/TailDriveThumbnailExtension"
+chmod 755 "$thumb_appex/Contents/MacOS/TailDriveThumbnailExtension"
+
+cat > "$thumb_appex/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>TailDrive Thumbnail Extension</string>
+	<key>CFBundleExecutable</key>
+	<string>TailDriveThumbnailExtension</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.taildrive.macos.thumbnail</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>TailDriveThumbnailExtension</string>
+	<key>CFBundlePackageType</key>
+	<string>XPC!</string>
+	<key>CFBundleShortVersionString</key>
+	<string>${base_version}</string>
+	<key>CFBundleSupportedPlatforms</key>
+	<array>
+		<string>MacOSX</string>
+	</array>
+	<key>CFBundleVersion</key>
+	<string>${build_number}</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>NSExtension</key>
+	<dict>
+		<key>NSExtensionAttributes</key>
+		<dict>
+			<key>QLSupportedContentTypes</key>
+			<array>
+				<string>com.taildrive.placeholder</string>
+			</array>
+			<key>QLThumbnailMinimumDimension</key>
+			<integer>0</integer>
+		</dict>
+		<key>NSExtensionPointIdentifier</key>
+		<string>com.apple.quicklook.thumbnail</string>
+		<key>NSExtensionPrincipalClass</key>
+		<string>TailDriveThumbnailProvider</string>
+	</dict>
+</dict>
+</plist>
+EOF
+
+thumb_entitlements=$(mktemp)
+trap 'rm -f "$thumb_entitlements"' EXIT
+cat > "$thumb_entitlements" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+</dict>
+</plist>
+EOF
 
 cat > "$app_bundle/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -143,7 +216,8 @@ cat > "$app_bundle/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-codesign --force --deep --sign - "$app_bundle"
+codesign --force --sign - --entitlements "$thumb_entitlements" "$thumb_appex"
+codesign --force --sign - "$app_bundle"
 codesign --verify --deep --strict "$app_bundle"
 
 zip_path="$out_dir/TailDrive-macos-${arch}-${short_sha}.zip"

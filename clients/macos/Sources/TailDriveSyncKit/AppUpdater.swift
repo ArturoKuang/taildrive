@@ -451,6 +451,10 @@ public final class AppUpdater: ObservableObject {
 
         if [ "$LAUNCH" = "1" ]; then
             /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET" >/dev/null 2>&1 || true
+            if [ -d "$TARGET/Contents/PlugIns/TailDriveThumbnailExtension.appex" ]; then
+                /usr/bin/pluginkit -a "$TARGET/Contents/PlugIns/TailDriveThumbnailExtension.appex" >/dev/null 2>&1 || true
+                /usr/bin/pluginkit -e use -i com.taildrive.macos.thumbnail >/dev/null 2>&1 || true
+            fi
             if ! /usr/bin/open -n "$TARGET"; then
                 rm -rf "$TARGET"
                 restore_backup

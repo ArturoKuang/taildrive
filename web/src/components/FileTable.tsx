@@ -1,17 +1,21 @@
-import { ArrowDown, ArrowUp, Cloud, Download, File, FolderClosed, HardDrive, Trash2, Upload } from 'lucide-react';
+import { ArrowDown, ArrowUp, Cloud, Download, Eye, FolderClosed, HardDrive, Trash2, Upload } from 'lucide-react';
 import { formatAbsoluteTime, formatBytes, formatTimestamp } from '../lib/format';
 import type { FileItem, SortDirection, SortField, SyncMode } from '../types/api';
+import { MediaThumb } from './MediaThumb';
 
 export interface Sort {
   field: SortField;
   direction: SortDirection;
 }
 
+export type ViewMode = 'list' | 'grid';
+
 interface FileTableProps {
   items: FileItem[];
   selectedPath: string | null;
   busySyncPath: string | null;
   sort: Sort;
+  viewMode: ViewMode;
   loading: boolean;
   error: string | null;
   cached: boolean;
@@ -21,6 +25,7 @@ interface FileTableProps {
   onSort: (field: SortField) => void;
   onSelect: (item: FileItem) => void;
   onOpen: (item: FileItem) => void;
+  onView: (item: FileItem) => void;
   onToggleSyncMode: (item: FileItem, nextMode: SyncMode) => void;
   onDownload: (item: FileItem) => void;
   onDelete: (item: FileItem) => void;
@@ -29,14 +34,109 @@ interface FileTableProps {
 }
 
 export function FileTable({
-  items, selectedPath, busySyncPath, sort, loading, error, cached, filtering, writable, online,
-  onSort, onSelect, onOpen, onToggleSyncMode, onDownload, onDelete, onUpload, onRefresh,
+  items, selectedPath, busySyncPath, sort, viewMode, loading, error, cached, filtering, writable, online,
+  onSort, onSelect, onOpen, onView, onToggleSyncMode, onDownload, onDelete, onUpload, onRefresh,
 }: FileTableProps) {
   const SortIcon = sort.direction === 'asc' ? ArrowUp : ArrowDown;
 
   return (
     <>
       <div className="table-scroll" aria-busy={loading}>
+        {viewMode === 'grid' ? (
+          <div className="media-grid" role="list" aria-label="Files in this folder">
+            {loading && !cached && Array.from({ length: 8 }, (_, idx) => (
+              <div className="media-card skeleton" key={idx} aria-hidden="true">
+                <div className="media-card-thumb shimmer-bar" />
+                <div className="media-card-body">
+                  <span className="shimmer-bar" style={{ width: '75%' }} />
+                  <span className="shimmer-bar" style={{ width: '45%' }} />
+                </div>
+              </div>
+            ))}
+            {items.map((item) => {
+              const folder = item.type === 'folder';
+              const selected = item.path === selectedPath;
+              const syncMode: SyncMode = item.sync_mode ?? 'offline';
+              const onlineOnly = syncMode === 'online_only';
+              const nextMode: SyncMode = onlineOnly ? 'offline' : 'online_only';
+              const syncBusy = busySyncPath === item.path;
+              const sizeLabel = folder
+                ? (item.folder_bytes !== undefined && item.folder_bytes > 0 ? formatBytes(item.folder_bytes) : 'Folder')
+                : formatBytes(item.size_bytes);
+              return (
+                <div
+                  key={item.id}
+                  role="listitem"
+                  className={`media-card${selected ? ' selected' : ''}`}
+                  onClick={() => onSelect(item)}
+                  onDoubleClick={() => (folder ? onOpen(item) : onView(item))}
+                >
+                  <button
+                    type="button"
+                    className="media-card-thumb"
+                    data-file-row
+                    aria-pressed={selected}
+                    aria-label={`${folder ? 'Open' : 'Select'} ${item.name}`}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onSelect(item);
+                    }}
+                    onDoubleClick={(event) => {
+                      event.stopPropagation();
+                      if (folder) onOpen(item);
+                      else onView(item);
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') {
+                        event.preventDefault();
+                        if (folder) onOpen(item);
+                        else onView(item);
+                      }
+                    }}
+                  >
+                    <MediaThumb item={item} size="lg" online={online} />
+                    {onlineOnly && (
+                      <span className="media-card-cloud-pill" title="Online-only">
+                        <Cloud size={11} aria-hidden="true" />
+                        <span>Online-only</span>
+                      </span>
+                    )}
+                  </button>
+                  <div className="media-card-body">
+                    <div className="media-card-name" title={item.name}>{item.name}</div>
+                    <div className="media-card-foot">
+                      <span className="media-card-meta tabular">{sizeLabel}</span>
+                      <div className="media-card-actions" onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}>
+                        {!folder && (
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            aria-label={`View ${item.name}`}
+                            title="View"
+                            disabled={!online}
+                            onClick={() => onView(item)}
+                          >
+                            <Eye size={13} />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className={`icon-btn${onlineOnly ? ' cloud-active' : ''}`}
+                          aria-label={onlineOnly ? `Make ${item.name} available offline` : `Make ${item.name} online-only`}
+                          title={onlineOnly ? 'Make available offline' : 'Make online-only'}
+                          disabled={!writable || syncBusy}
+                          onClick={() => onToggleSyncMode(item, nextMode)}
+                        >
+                          {onlineOnly ? <HardDrive size={13} /> : <Cloud size={13} />}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
         <table className="file-table" aria-label="Files in this folder">
           <thead>
             <tr>
@@ -82,7 +182,6 @@ export function FileTable({
             ))}
             {items.map((item) => {
               const folder = item.type === 'folder';
-              const ItemIcon = folder ? FolderClosed : File;
               const selected = item.path === selectedPath;
               const syncMode: SyncMode = item.sync_mode ?? 'offline';
               const onlineOnly = syncMode === 'online_only';
@@ -96,7 +195,7 @@ export function FileTable({
                   className={`file-row${selected ? ' selected' : ''}`}
                   key={item.id}
                   onClick={() => onSelect(item)}
-                  onDoubleClick={() => onOpen(item)}
+                  onDoubleClick={() => (folder ? onOpen(item) : onView(item))}
                 >
                   <td>
                     <button
@@ -111,11 +210,12 @@ export function FileTable({
                       onKeyDown={(event) => {
                         if (event.key === 'Enter') {
                           event.preventDefault();
-                          onOpen(item);
+                          if (folder) onOpen(item);
+                          else onView(item);
                         }
                       }}
                     >
-                      <ItemIcon size={16} className={`file-icon${folder ? ' folder' : ''}${onlineOnly ? ' online-only' : ''}`} />
+                      <MediaThumb item={item} size="sm" online={online} />
                       <span className="file-name-text" title={item.name}>{item.name}</span>
                       {onlineOnly && (
                         <span className="sync-inline-indicator" aria-hidden="true">
@@ -146,6 +246,17 @@ export function FileTable({
                   <td className="cell-sha" title={item.sha256 ?? undefined}>{item.sha256?.slice(0, 10) ?? '—'}</td>
                   <td>
                     <div className="row-actions" onClick={(event) => event.stopPropagation()} onDoubleClick={(event) => event.stopPropagation()}>
+                      {!folder && (
+                        <button
+                          className="icon-btn"
+                          aria-label={`View ${item.name}`}
+                          title="View"
+                          disabled={!online}
+                          onClick={() => onView(item)}
+                        >
+                          <Eye size={14} />
+                        </button>
+                      )}
                       <button
                         className={`icon-btn${onlineOnly ? ' cloud-active' : ''}`}
                         aria-label={onlineOnly ? `Make ${item.name} available offline` : `Make ${item.name} online-only`}
@@ -170,6 +281,7 @@ export function FileTable({
             })}
           </tbody>
         </table>
+        )}
         {error && (
           <div className="empty-state">
             <h3>Unable to load this folder</h3>
@@ -196,7 +308,7 @@ export function FileTable({
             ? 'Loading folder…'
             : `${items.length} ${items.length === 1 ? 'item' : 'items'}${!online ? ' (offline cache)' : ''}`}
         </span>
-        <span>↑ ↓ Select · Enter Open</span>
+        <span>↑ ↓ Select · Enter / Double-click View</span>
       </div>
     </>
   );

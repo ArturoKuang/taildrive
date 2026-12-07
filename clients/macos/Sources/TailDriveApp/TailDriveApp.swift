@@ -56,7 +56,7 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate {
         if !pendingURLs.isEmpty {
             let queued = pendingURLs
             pendingURLs = []
-            syncModel.openPlaceholderFiles(queued)
+            OnlineOnlyViewerController.shared.openPlaceholders(queued, model: syncModel)
         }
     }
 
@@ -74,7 +74,7 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate {
         let placeholders = urls.filter { $0.pathExtension.lowercased() == PlaceholderStub.fileExtension }
         guard !placeholders.isEmpty else { return }
         if let model = Self.model {
-            model.openPlaceholderFiles(placeholders)
+            OnlineOnlyViewerController.shared.openPlaceholders(placeholders, model: model)
         } else {
             Self.pendingURLs.append(contentsOf: placeholders)
         }
@@ -115,6 +115,22 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate {
             process.standardError = FileHandle.nullDevice
             try? process.run()
             process.waitUntilExit()
+
+            let appexURL = bundleURL
+                .appendingPathComponent("Contents/PlugIns/TailDriveThumbnailExtension.appex")
+            let pluginkit = "/usr/bin/pluginkit"
+            if FileManager.default.fileExists(atPath: appexURL.path),
+               FileManager.default.isExecutableFile(atPath: pluginkit) {
+                for args in [["-a", appexURL.path], ["-e", "use", "-i", "com.taildrive.macos.thumbnail"]] {
+                    let pk = Process()
+                    pk.executableURL = URL(fileURLWithPath: pluginkit)
+                    pk.arguments = args
+                    pk.standardOutput = FileHandle.nullDevice
+                    pk.standardError = FileHandle.nullDevice
+                    try? pk.run()
+                    pk.waitUntilExit()
+                }
+            }
         }
     }
 }

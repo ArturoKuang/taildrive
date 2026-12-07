@@ -326,6 +326,16 @@ impl TailDriveClient {
         checked(self.request(Method::DELETE, &["v1", "shares", id])).await?;
         Ok(())
     }
+
+    pub async fn fetch_thumbnail(&self, path: &str, size: u32) -> Result<Vec<u8>, ClientError> {
+        let size_str = size.to_string();
+        let response = checked(
+            self.request(Method::GET, &["v1", "files", "thumbnail"])
+                .query(&[("path", path), ("size", size_str.as_str())]),
+        )
+        .await?;
+        Ok(response.bytes().await?.to_vec())
+    }
 }
 
 fn conditional(

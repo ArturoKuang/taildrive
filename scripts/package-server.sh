@@ -38,6 +38,12 @@ fi
 stage_dir=$(mktemp -d)
 trap 'rm -rf "$stage_dir"' EXIT
 install -m 755 "$target_dir/release/taildrive-server" "$stage_dir/taildrive-server"
+if [ "$os" = "darwin" ] && [ -f "$repo_root/scripts/taildrive-media-thumb.swift" ] && command -v swiftc >/dev/null 2>&1; then
+    swiftc -O "$repo_root/scripts/taildrive-media-thumb.swift" \
+        -framework AVFoundation -framework CoreGraphics -framework Foundation -framework ImageIO -framework UniformTypeIdentifiers \
+        -o "$stage_dir/taildrive-media-thumb"
+    chmod 755 "$stage_dir/taildrive-media-thumb"
+fi
 if [ -d "$repo_root/web/dist" ]; then
     cp -R "$repo_root/web/dist" "$stage_dir/web-dist"
 fi

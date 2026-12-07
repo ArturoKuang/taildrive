@@ -101,7 +101,19 @@ export function parentFolderPath(path: string): string {
   return idx === -1 ? '' : clean.slice(0, idx);
 }
 
-export type PreviewKind = 'image' | 'pdf' | 'text' | 'none';
+export type PreviewKind = 'image' | 'video' | 'audio' | 'pdf' | 'text' | 'none';
+
+const IMAGE_EXTENSIONS = new Set([
+  'png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp', 'ico', 'heic', 'heif', 'tif', 'tiff',
+]);
+
+const VIDEO_EXTENSIONS = new Set([
+  'mp4', 'mov', 'm4v', 'webm', 'mkv', 'avi', '3gp', 'mts',
+]);
+
+const AUDIO_EXTENSIONS = new Set([
+  'mp3', 'm4a', 'wav', 'aac', 'flac', 'ogg', 'opus', 'aiff',
+]);
 
 const TEXT_EXTENSIONS = new Set([
   'txt', 'md', 'markdown', 'json', 'yaml', 'yml', 'toml', 'xml', 'csv', 'tsv',
@@ -111,10 +123,36 @@ const TEXT_EXTENSIONS = new Set([
   'dockerfile', 'makefile', 'gitignore', 'lock', 'svg',
 ]);
 
+function fileExtension(name: string): string {
+  const lower = name.toLowerCase();
+  const base = lower.split('/').pop() || lower;
+  const dot = base.lastIndexOf('.');
+  return dot === -1 ? '' : base.slice(dot + 1);
+}
+
+export function isVideoFile(name: string, mime: string | null): boolean {
+  const m = (mime || '').toLowerCase();
+  return m.startsWith('video/') || VIDEO_EXTENSIONS.has(fileExtension(name));
+}
+
+export function isThumbnailable(name: string, mime: string | null): boolean {
+  const m = (mime || '').toLowerCase();
+  const ext = fileExtension(name);
+  if (m === 'image/svg+xml' || ext === 'svg') return false;
+  if (m.startsWith('image/') || m.startsWith('video/') || m === 'application/pdf') return true;
+  return IMAGE_EXTENSIONS.has(ext) || VIDEO_EXTENSIONS.has(ext) || ext === 'pdf';
+}
+
 export function getPreviewKind(name: string, mime: string | null): PreviewKind {
   const m = (mime || '').toLowerCase();
   if (m.startsWith('image/') && m !== 'image/svg+xml') {
     return 'image';
+  }
+  if (m.startsWith('video/')) {
+    return 'video';
+  }
+  if (m.startsWith('audio/')) {
+    return 'audio';
   }
   if (m === 'application/pdf' || name.toLowerCase().endsWith('.pdf')) {
     return 'pdf';
@@ -138,13 +176,12 @@ export function getPreviewKind(name: string, mime: string | null): PreviewKind {
   if (base === 'dockerfile' || base === 'makefile' || base === 'readme' || base === 'license') {
     return 'text';
   }
-  const dot = base.lastIndexOf('.');
-  if (dot !== -1) {
-    const ext = base.slice(dot + 1);
+  const ext = fileExtension(name);
+  if (ext) {
     if (TEXT_EXTENSIONS.has(ext)) return 'text';
-    if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp', 'ico'].includes(ext)) {
-      return 'image';
-    }
+    if (IMAGE_EXTENSIONS.has(ext)) return 'image';
+    if (VIDEO_EXTENSIONS.has(ext)) return 'video';
+    if (AUDIO_EXTENSIONS.has(ext)) return 'audio';
   }
   return 'none';
 }

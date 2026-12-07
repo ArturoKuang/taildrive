@@ -152,9 +152,12 @@ public struct PlaceholderStub: Codable, Equatable, Sendable {
         FinderDecoration.setOnlineOnlyTag(true, at: staged)
         let sizeText = ByteCountFormatter.string(fromByteCount: Int64(stub.sizeBytes), countStyle: .file)
         FinderDecoration.setFinderComment(
-            "Online-only in TailDrive (\(sizeText)) — double-click to download and open",
+            "Online-only in TailDrive (\(sizeText)) — double-click to view",
             at: staged
         )
+        if files.fileExists(atPath: url.path) {
+            FinderDecoration.preserveThumbnail(from: url, to: staged, expectedSha: stub.sha256)
+        }
 
         if files.fileExists(atPath: url.path) {
             if rename(staged.path, url.path) != 0 {
