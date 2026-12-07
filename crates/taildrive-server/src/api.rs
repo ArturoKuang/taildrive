@@ -14,6 +14,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE};
 use futures_util::TryStreamExt;
 use serde::Deserialize;
 use taildrive_core::{
+    client::{CLIENT_CAPABILITIES_HEADER, SYNC_MODE_CAPABILITY},
     models::{
         CreateShareRequest, FileItem, HealthResponse, InitUploadRequest, ListFilesResponse,
         ListSharesResponse, SetSyncModeRequest, SetSyncModeResponse,
@@ -315,8 +316,29 @@ async fn get_content(
 async fn delete_file(
     State(app): State<App>,
     query: Result<Query<FileQuery>, QueryRejection>,
+    headers: HeaderMap,
 ) -> ApiResult<Json<taildrive_core::models::DeleteResponse>> {
     let (path, recursive) = file_query(query)?;
+    let sync_mode_aware = header_text(&headers, CLIENT_CAPABILITIES_HEADER)?.is_some_and(|raw| {
+        raw.split(',')
+            .any(|cap| cap.trim().eq_ignore_ascii_case(SYNC_MODE_CAPABILITY))
+    });
+    if !sync_mode_aware {
+        let check_path = path.clone();
+        let blocked = app
+            .state
+            .drive
+            .db
+            .run(move |conn| crate::sync_mode::touches_online_only(conn, &check_path, recursive))
+            .await?;
+        if blocked {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "ERR_CLIENT_OUTDATED",
+                "this file or folder is online-only; update TailDrive before deleting it",
+            ));
+        }
+    }
     Ok(Json(app.state.drive.delete(path, recursive).await?))
 }
 

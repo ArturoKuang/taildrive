@@ -92,6 +92,34 @@ pub(crate) fn populate_folder_stats(
     Ok(())
 }
 
+/// Returns `true` if `path` itself is effectively `online_only` or (when `recursive`)
+/// any descendant inside `path` is explicitly marked `online_only`.
+pub(crate) fn touches_online_only(
+    conn: &Connection,
+    path: &DrivePath,
+    recursive: bool,
+) -> ApiResult<bool> {
+    let Some(entry) = db::get(conn, path)? else {
+        return Ok(false);
+    };
+    if entry.item.sync_mode == SyncMode::OnlineOnly {
+        return Ok(true);
+    }
+    if recursive && entry.item.kind == FileType::Folder {
+        let lower = format!("{path}/");
+        let upper = format!("{path}0");
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM files WHERE sync_mode = 'online_only' AND path >= ?1 AND path < ?2 LIMIT 1",
+                params![lower, upper],
+                |row| row.get(0),
+            )
+            .optional()?;
+        return Ok(found.is_some());
+    }
+    Ok(false)
+}
+
 pub(crate) fn set_mode(
     conn: &mut Connection,
     path: &DrivePath,
