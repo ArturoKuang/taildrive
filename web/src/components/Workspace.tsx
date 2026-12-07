@@ -3,10 +3,11 @@ import { Upload, X } from 'lucide-react';
 import { useUploadQueue, type QuotaBlockInfo } from '../hooks/useUploadQueue';
 import {
   createFolder, createShare, deleteFile, fetchFileContent, fileContentUrl,
-  listAllFilesInFolder, listShares, revokeShare,
+  listAllFilesInFolder, listShares, revokeShare, setSyncMode,
 } from '../lib/api';
 import { copyTextToClipboard, formatBytes, formatGigabytes, joinDrivePath, parentFolderPath } from '../lib/format';
-import type { ConnectionState, FileItem, HealthResponse, NavTab, QuotaInfo, ShareItem, SortField } from '../types/api';
+import type { UiFixtureSnapshot } from '../lib/uiFixture';
+import type { ConnectionState, FileItem, HealthResponse, NavTab, QuotaInfo, ShareItem, SortField, SyncMode } from '../types/api';
 import { FileTable, type Sort } from './FileTable';
 import { Inspector } from './Inspector';
 import { SharedLinks } from './SharedLinks';
@@ -30,21 +31,25 @@ interface WorkspaceProps {
   onQuota: (quota: QuotaInfo) => void;
   theme: 'light' | 'dark';
   onToggleTheme: () => void;
+  fixture?: UiFixtureSnapshot;
 }
 
 export function Workspace({
   health, hasToken, connection, probing, onReconnect, onApiError, onLogout, onQuota,
-  theme, onToggleTheme,
+  theme, onToggleTheme, fixture,
 }: WorkspaceProps) {
   const [tab, setTab] = useState<NavTab>('drive');
   const [path, setPath] = useState('');
   const [search, setSearch] = useState('');
   const [sort, setSort] = useState<Sort>({ field: 'name', direction: 'asc' });
-  const [selection, setSelection] = useState<string | null>(null);
-  const [folders, setFolders] = useState<Map<string, FileItem[]>>(() => new Map());
-  const [folderError, setFolderError] = useState<string | null>(null);
-  const [loadingFolder, setLoadingFolder] = useState(true);
+  const [selection, setSelection] = useState<string | null>(fixture?.selectedPath ?? null);
+  const [folders, setFolders] = useState<Map<string, FileItem[]>>(() =>
+    fixture ? new Map([['', fixture.items]]) : new Map(),
+  );
+  const [folderError, setFolderError] = useState<string | null>(fixture?.error ?? null);
+  const [loadingFolder, setLoadingFolder] = useState(fixture ? fixture.loading : true);
   const [folderRefresh, setFolderRefresh] = useState(0);
+  const [busySyncPath, setBusySyncPath] = useState<string | null>(null);
   const [shares, setShares] = useState<ShareItem[] | null>(null);
   const [sharesError, setSharesError] = useState<string | null>(null);
   const [loadingShares, setLoadingShares] = useState(false);
@@ -77,7 +82,18 @@ export function Workspace({
   const refreshShares = () => setSharesRefresh((value) => value + 1);
 
   useEffect(() => {
-    if (!online || tab !== 'drive') return;
+    if (!fixture) return;
+    setTab('drive');
+    setPath('');
+    setSearch('');
+    setFolders(fixture.loading ? new Map() : new Map([['', fixture.items]]));
+    setSelection(fixture.selectedPath);
+    setFolderError(fixture.error);
+    setLoadingFolder(fixture.loading);
+  }, [fixture]);
+
+  useEffect(() => {
+    if (fixture || !online || tab !== 'drive') return;
     const controller = new AbortController();
     setLoadingFolder(true);
     setFolderError(null);
@@ -92,10 +108,10 @@ export function Workspace({
       if (!controller.signal.aborted) setLoadingFolder(false);
     });
     return () => controller.abort();
-  }, [path, tab, online, folderRefresh, onApiError]);
+  }, [fixture, path, tab, online, folderRefresh, onApiError]);
 
   useEffect(() => {
-    if (!online) return;
+    if (fixture || !online) return;
     const controller = new AbortController();
     setLoadingShares(true);
     setSharesError(null);
@@ -305,6 +321,59 @@ export function Workspace({
     });
   }
 
+  async function changeSyncMode(item: FileItem, nextMode: SyncMode) {
+    if (!writable || busySyncPath) return;
+    setBusySyncPath(item.path);
+    try {
+      if (fixture) {
+        const updated: FileItem = {
+          ...item,
+          sync_mode: nextMode,
+          sync_mode_inherited: false,
+        };
+        setFolders((current) => {
+          const parent = parentFolderPath(item.path);
+          const before = current.get(parent);
+          return before
+            ? new Map(current).set(parent, before.map((entry) => (entry.path === item.path ? updated : entry)))
+            : current;
+        });
+        setNotice({
+          text: nextMode === 'online_only'
+            ? `${item.name} set to Online-only — synced Macs will replace local copies with placeholders.`
+            : `${item.name} set to Available offline — synced Macs will keep full local copies.`,
+          tone: 'ok',
+        });
+        return;
+      }
+      const { item: updated, affected_count } = await setSyncMode(item.path, nextMode);
+      const parent = parentFolderPath(updated.path);
+      setFolders((current) => {
+        const next = new Map(current);
+        const before = next.get(parent);
+        if (before) {
+          next.set(parent, before.map((entry) => (entry.path === updated.path ? updated : entry)));
+        }
+        // Invalidate cached descendant folder listings so inherited sync badges refresh.
+        for (const key of next.keys()) {
+          if (key === updated.path || key.startsWith(`${updated.path}/`)) next.delete(key);
+        }
+        return next;
+      });
+      const countText = item.type === 'folder' && affected_count > 1 ? ` (${affected_count.toLocaleString()} items)` : '';
+      setNotice({
+        text: nextMode === 'online_only'
+          ? `${item.name} set to Online-only${countText} — synced Macs will replace local copies with placeholders.`
+          : `${item.name} set to Available offline${countText} — synced Macs will keep full local copies.`,
+        tone: 'ok',
+      });
+    } catch (error) {
+      reportError(error);
+    } finally {
+      setBusySyncPath(null);
+    }
+  }
+
   async function download(item: FileItem) {
     if (!online) return;
     try {
@@ -434,7 +503,7 @@ export function Workspace({
           onTriggerUpload={() => fileInput.current?.click()}
         />
         <StatusBanner connection={connection} nodeName={health.node} retrying={probing} onRetry={onReconnect} />
-        <div className="workspace-body">
+        <div className={`workspace-body${selected ? ' inspector-open' : ''}`}>
           {tab === 'drive' && (
             <>
               <main
@@ -453,6 +522,7 @@ export function Workspace({
                 <FileTable
                   items={items}
                   selectedPath={selected?.path ?? null}
+                  busySyncPath={busySyncPath}
                   sort={sort}
                   loading={online && loadingFolder}
                   error={online ? folderError : null}
@@ -463,6 +533,7 @@ export function Workspace({
                   onSort={changeSort}
                   onSelect={(item) => setSelection(item.path)}
                   onOpen={openItem}
+                  onToggleSyncMode={(item, nextMode) => { void changeSyncMode(item, nextMode); }}
                   onDownload={(item) => { void download(item); }}
                   onDelete={openDelete}
                   onUpload={() => fileInput.current?.click()}
@@ -478,8 +549,10 @@ export function Workspace({
                   item={selected}
                   online={online}
                   writable={writable}
+                  syncBusy={busySyncPath === selected.path}
                   onClose={() => setSelection(null)}
                   onOpen={openItem}
+                  onSetSyncMode={(item, mode) => { void changeSyncMode(item, mode); }}
                   onDownload={(item) => { void download(item); }}
                   onShare={openCreateLink}
                   onDelete={openDelete}

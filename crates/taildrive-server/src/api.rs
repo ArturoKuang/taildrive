@@ -16,7 +16,7 @@ use serde::Deserialize;
 use taildrive_core::{
     models::{
         CreateShareRequest, FileItem, HealthResponse, InitUploadRequest, ListFilesResponse,
-        ListSharesResponse,
+        ListSharesResponse, SetSyncModeRequest, SetSyncModeResponse,
     },
     path::{DrivePath, parse_folder_path, parse_path},
     update::{ReleaseManifest, current_build_info},
@@ -37,6 +37,7 @@ pub(crate) fn router(app: App) -> Router {
         .route("/health", get(health))
         .route("/files", get(list_files).put(put_file).delete(delete_file))
         .route("/files/content", get(get_content))
+        .route("/files/sync-mode", put(set_sync_mode))
         .route("/folders", post(create_folder))
         .route("/uploads", post(init_upload))
         .route("/uploads/{id}", axum::routing::delete(abort_upload))
@@ -116,7 +117,9 @@ async fn get_update_artifact(
         return Err(ApiError::bad("invalid artifact name"));
     }
     let Some(dir) = app.state.releases_dir.as_deref() else {
-        return Err(ApiError::not_found("updates are not configured on this server"));
+        return Err(ApiError::not_found(
+            "updates are not configured on this server",
+        ));
     };
     let path = dir.join("artifacts").join(&name);
     let file = match tokio::fs::File::open(&path).await {
@@ -150,7 +153,9 @@ async fn serve_release_file(
     cache_control: &'static str,
 ) -> ApiResult<Response> {
     let Some(dir) = releases_dir else {
-        return Err(ApiError::not_found("updates are not configured on this server"));
+        return Err(ApiError::not_found(
+            "updates are not configured on this server",
+        ));
     };
     let bytes = match tokio::fs::read(dir.join(filename)).await {
         Ok(bytes) => bytes,
@@ -313,6 +318,22 @@ async fn delete_file(
 ) -> ApiResult<Json<taildrive_core::models::DeleteResponse>> {
     let (path, recursive) = file_query(query)?;
     Ok(Json(app.state.drive.delete(path, recursive).await?))
+}
+
+async fn set_sync_mode(
+    State(app): State<App>,
+    payload: Result<Json<SetSyncModeRequest>, JsonRejection>,
+) -> ApiResult<Json<SetSyncModeResponse>> {
+    let payload = read_json(payload)?;
+    let path = parse_path(&payload.path)?;
+    let mode = payload.sync_mode;
+    let response = app
+        .state
+        .drive
+        .db
+        .run(move |conn| crate::sync_mode::set_mode(conn, &path, mode))
+        .await?;
+    Ok(Json(response))
 }
 
 async fn init_upload(

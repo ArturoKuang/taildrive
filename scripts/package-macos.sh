@@ -65,6 +65,42 @@ cat > "$app_bundle/Contents/Info.plist" <<EOF
 	<string>${commit_sha}</string>
 	<key>TailDriveBuiltAt</key>
 	<string>${built_at}</string>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>TailDrive Online-Only File</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.taildrive.placeholder</string>
+			</array>
+		</dict>
+	</array>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.taildrive.placeholder</string>
+			<key>UTTypeDescription</key>
+			<string>TailDrive Online-Only File</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+				<string>public.json</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>taildrive</string>
+				</array>
+			</dict>
+		</dict>
+	</array>
 </dict>
 </plist>
 EOF

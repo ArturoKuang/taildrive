@@ -48,10 +48,17 @@ public final class SyncModel: ObservableObject {
     @Published public private(set) var node = "macmini-ci"
     @Published public private(set) var transfers: [Transfer] = []
     @Published public private(set) var recent: [String] = []
+    @Published public private(set) var folders: [FolderSyncSummary] = []
+    @Published public private(set) var localTotalBytes: UInt64 = 0
+    @Published public private(set) var cloudTotalBytes: UInt64 = 0
+    @Published public private(set) var busyFolderPath: String?
+    @Published public private(set) var statusNotice: String?
     @Published public private(set) var syncError: String?
     @Published public private(set) var saving = false
     @Published public private(set) var serverVersion: String?
     @Published public private(set) var serverLatestBuild: UInt64?
+
+    public var onOpenHydratedFile: ((URL) -> Void)?
 
     private let store = SettingsStore()
     private let queue = DispatchQueue(label: "com.taildrive.macos.sync", qos: .utility)
@@ -200,7 +207,98 @@ public final class SyncModel: ObservableObject {
     }
 
     public func revealURL(for path: String) -> URL {
-        folder.appendingPathComponent(path)
+        worker?.localRevealURL(for: path) ?? folder.appendingPathComponent(path)
+    }
+
+    public func dismissNotice() {
+        statusNotice = nil
+    }
+
+    public func setFolderSyncMode(path: String, mode: SyncMode) {
+        guard let worker, busyFolderPath == nil else { return }
+        busyFolderPath = path
+        statusNotice = nil
+        syncError = nil
+        queue.async { [weak self] in
+            let result = Result { try worker.setSyncMode(path: path, mode: mode) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.worker === worker else { return }
+                self.busyFolderPath = nil
+                switch result {
+                case .success(let response):
+                    let name = response.item.name
+                    self.statusNotice = mode == .onlineOnly
+                        ? "\(name) set to Online-only — local copies are being replaced with placeholders."
+                        : "\(name) set to Available offline — downloading full copies."
+                    self.syncNow()
+                case .failure(let error):
+                    self.record(error)
+                }
+            }
+        }
+    }
+
+    public func freeLocalCopies(under path: String) {
+        guard let worker, busyFolderPath == nil else { return }
+        busyFolderPath = path
+        statusNotice = nil
+        syncError = nil
+        queue.async { [weak self] in
+            let result = Result { try worker.freeLocalCopies(under: path) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.worker === worker else { return }
+                self.busyFolderPath = nil
+                switch result {
+                case .success:
+                    self.statusNotice = "Replacing local copies in \(path) with online-only placeholders."
+                    self.syncNow()
+                case .failure(let error):
+                    self.record(error)
+                }
+            }
+        }
+    }
+
+    public func openPlaceholderFiles(_ urls: [URL]) {
+        guard let worker else {
+            syncError = "Configure your TailDrive server in Preferences before opening online-only files."
+            return
+        }
+        let stubs = urls.compactMap { url -> (URL, PlaceholderStub)? in
+            guard let stub = PlaceholderStub.read(from: url) else { return nil }
+            return (url, stub)
+        }
+        guard !stubs.isEmpty else { return }
+        statusNotice = stubs.count == 1
+            ? "Downloading \(stubs[0].1.name)…"
+            : "Downloading \(stubs.count) online-only files…"
+        syncError = nil
+        queue.async { [weak self] in
+            let deliver: (SyncUpdate) -> Void = { [weak self] update in
+                DispatchQueue.main.async { [weak self] in self?.receive(update, from: worker) }
+            }
+            for (_, stub) in stubs {
+                let result = Result { try worker.hydrate(path: stub.path, deliver: deliver) }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.worker === worker else { return }
+                    switch result {
+                    case .success(let localURL):
+                        self.statusNotice = nil
+                        self.onOpenHydratedFile?(localURL)
+                        self.syncNow()
+                    case .failure(let error):
+                        self.statusNotice = nil
+                        if let ffi = error as? FfiError, case .Transport = ffi {
+                            let size = ByteCountFormatter.string(fromByteCount: Int64(stub.sizeBytes), countStyle: .file)
+                            self.syncError = "\(stub.name) is online-only (\(size)). Connect to Tailscale to open it."
+                            self.connection = self.networkAvailable ? .unreachable : .offline
+                        } else {
+                            self.syncError = "Could not open \(stub.name): \(Self.message(for: error))"
+                        }
+                    }
+                }
+            }
+        }
     }
 
     public func prepareForShutdown() {
@@ -228,9 +326,14 @@ public final class SyncModel: ObservableObject {
         next.control.setRunning(!paused)
         self.configuration = configuration
         syncError = nil
+        statusNotice = nil
         quota = nil
         transfers = []
         recent = []
+        folders = []
+        localTotalBytes = 0
+        cloudTotalBytes = 0
+        busyFolderPath = nil
         attempts = [:]
         retryDates = [:]
         cancelledPaths = []
@@ -296,6 +399,10 @@ public final class SyncModel: ObservableObject {
             quota = value
         case .recent(let paths):
             recent = paths
+        case .folders(let summaries, let localBytes, let cloudBytes):
+            folders = summaries
+            localTotalBytes = localBytes
+            cloudTotalBytes = cloudBytes
         case .transfer(let transfer):
             if sender.control.permits(transfer.path) { updateTransfer(transfer) }
         case .finished(let path):

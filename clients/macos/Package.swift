@@ -27,7 +27,7 @@ let package = Package(
         ),
         .target(name: "TailDriveFFI", dependencies: ["CTailDriveFFI"], exclude: ["CTailDriveFFI"]),
         .target(name: "TailDriveSyncKit", dependencies: ["TailDriveFFI"]),
-        .executableTarget(name: "TailDriveApp", dependencies: ["TailDriveSyncKit"]),
+        .executableTarget(name: "TailDriveApp", dependencies: ["TailDriveSyncKit", "TailDriveFFI"]),
         .testTarget(name: "TailDriveSyncKitTests", dependencies: ["TailDriveSyncKit", "TailDriveFFI"]),
     ]
 )

@@ -7,6 +7,7 @@ mod drive;
 pub mod error;
 pub mod reader;
 pub mod storage;
+mod sync_mode;
 
 use std::{future::Future, net::SocketAddr, sync::Arc};
 

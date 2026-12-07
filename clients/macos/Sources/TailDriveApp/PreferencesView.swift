@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import TailDriveFFI
 import TailDriveSyncKit
 
 struct PreferencesView: View {
@@ -39,6 +40,45 @@ struct PreferencesView: View {
                 .disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.saving)
             }
             Divider()
+            if !model.folders.isEmpty {
+                Section {
+                    ForEach(model.folders) { folder in
+                        LabeledContent {
+                            Picker("", selection: Binding(
+                                get: { folder.syncMode },
+                                set: { next in
+                                    if next != folder.syncMode {
+                                        model.setFolderSyncMode(path: folder.path, mode: next)
+                                    }
+                                }
+                            )) {
+                                Text("Available offline").tag(SyncMode.offline)
+                                Text("Online-only").tag(SyncMode.onlineOnly)
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .frame(width: 220)
+                            .disabled(model.connection != .online || model.busyFolderPath != nil)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(folder.name)
+                                Text(folder.syncMode == .onlineOnly
+                                     ? "\(ByteCountFormatter.string(fromByteCount: Int64(folder.remoteBytes), countStyle: .file)) cloud · \(ByteCountFormatter.string(fromByteCount: Int64(folder.localBytes), countStyle: .file)) local"
+                                     : "\(ByteCountFormatter.string(fromByteCount: Int64(folder.localBytes), countStyle: .file)) on this Mac")
+                                    .font(.caption)
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    Text("Online-only folders store tiny placeholders on synced Macs and download files when opened.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } header: {
+                    Text("Folder Sync Mode").font(.headline)
+                }
+                Divider()
+            }
             Toggle("Automatically check for releases on main", isOn: $updater.autoCheckEnabled)
             LabeledContent("Current version") {
                 HStack(spacing: 8) {
@@ -70,7 +110,7 @@ struct PreferencesView: View {
             }
         }
         .padding(20)
-        .frame(width: 480)
+        .frame(width: 520)
         .onAppear {
             address = model.configuration?.server.absoluteString ?? ""
             folder = model.folder

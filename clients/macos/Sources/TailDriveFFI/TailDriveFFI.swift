@@ -593,6 +593,8 @@ public protocol TailDriveFfiClientProtocol: AnyObject, Sendable {
 
     func revokeShare(id: String) throws
 
+    func setSyncMode(path: String, syncMode: SyncMode) throws  -> SetSyncModeResponse
+
     func uploadFile(remotePath: String, localFilePath: String, ifMatch: String?) throws  -> UploadResult
 
     func uploadWithProgress(remotePath: String, localFilePath: String, ifMatch: String?, observer: TransferObserver?) throws  -> UploadResult
@@ -751,6 +753,17 @@ open func revokeShare(id: String)throws   {try rustCallWithError(FfiConverterTyp
         FfiConverterString.lower(id),uniffiCallStatus
     )
 }
+}
+
+open func setSyncMode(path: String, syncMode: SyncMode)throws  -> SetSyncModeResponse  {
+    return try  FfiConverterTypeSetSyncModeResponse_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_taildrive_ffi_fn_method_taildrivefficlient_set_sync_mode(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(path),
+        FfiConverterTypeSyncMode_lower(syncMode),uniffiCallStatus
+    )
+})
 }
 
 open func uploadFile(remotePath: String, localFilePath: String, ifMatch: String?)throws  -> UploadResult  {
@@ -969,10 +982,12 @@ public struct FileItem: Equatable, Hashable {
     public var version: UInt64
     public var etag: String?
     public var updatedAt: String
+    public var syncMode: SyncMode
+    public var syncModeInherited: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, name: String, path: String, kind: FileType, sizeBytes: UInt64, mime: String?, sha256: String?, version: UInt64, etag: String?, updatedAt: String) {
+    public init(id: String, name: String, path: String, kind: FileType, sizeBytes: UInt64, mime: String?, sha256: String?, version: UInt64, etag: String?, updatedAt: String, syncMode: SyncMode, syncModeInherited: Bool) {
         self.id = id
         self.name = name
         self.path = path
@@ -983,6 +998,8 @@ public struct FileItem: Equatable, Hashable {
         self.version = version
         self.etag = etag
         self.updatedAt = updatedAt
+        self.syncMode = syncMode
+        self.syncModeInherited = syncModeInherited
     }
 
 
@@ -1010,7 +1027,9 @@ public struct FfiConverterTypeFileItem: FfiConverterRustBuffer {
                 sha256: FfiConverterOptionString.read(from: &buf),
                 version: FfiConverterUInt64.read(from: &buf),
                 etag: FfiConverterOptionString.read(from: &buf),
-                updatedAt: FfiConverterString.read(from: &buf)
+                updatedAt: FfiConverterString.read(from: &buf),
+                syncMode: FfiConverterTypeSyncMode.read(from: &buf),
+                syncModeInherited: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -1025,6 +1044,8 @@ public struct FfiConverterTypeFileItem: FfiConverterRustBuffer {
         FfiConverterUInt64.write(value.version, into: &buf)
         FfiConverterOptionString.write(value.etag, into: &buf)
         FfiConverterString.write(value.updatedAt, into: &buf)
+        FfiConverterTypeSyncMode.write(value.syncMode, into: &buf)
+        FfiConverterBool.write(value.syncModeInherited, into: &buf)
     }
 }
 
@@ -1243,6 +1264,60 @@ public func FfiConverterTypeQuotaInfo_lift(_ buf: RustBuffer) throws -> QuotaInf
 #endif
 public func FfiConverterTypeQuotaInfo_lower(_ value: QuotaInfo) -> RustBuffer {
     return FfiConverterTypeQuotaInfo.lower(value)
+}
+
+
+public struct SetSyncModeResponse: Equatable, Hashable {
+    public var item: FileItem
+    public var affectedCount: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(item: FileItem, affectedCount: UInt64) {
+        self.item = item
+        self.affectedCount = affectedCount
+    }
+
+
+
+
+}
+
+#if compiler(>=6)
+extension SetSyncModeResponse: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSetSyncModeResponse: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SetSyncModeResponse {
+        return
+            try SetSyncModeResponse(
+                item: FfiConverterTypeFileItem.read(from: &buf),
+                affectedCount: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: SetSyncModeResponse, into buf: inout [UInt8]) {
+        FfiConverterTypeFileItem.write(value.item, into: &buf)
+        FfiConverterUInt64.write(value.affectedCount, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSetSyncModeResponse_lift(_ buf: RustBuffer) throws -> SetSyncModeResponse {
+    return try FfiConverterTypeSetSyncModeResponse.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSetSyncModeResponse_lower(_ value: SetSyncModeResponse) -> RustBuffer {
+    return FfiConverterTypeSetSyncModeResponse.lower(value)
 }
 
 
@@ -1919,6 +1994,72 @@ public func FfiConverterTypeSyncAction_lower(_ value: SyncAction) -> RustBuffer 
 
 
 
+public enum SyncMode: Equatable, Hashable {
+
+    case offline
+    case onlineOnly
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension SyncMode: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSyncMode: FfiConverterRustBuffer {
+    typealias SwiftType = SyncMode
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SyncMode {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+        case 1: return .offline
+
+        case 2: return .onlineOnly
+
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: SyncMode, into buf: inout [UInt8]) {
+        switch value {
+
+
+        case .offline:
+            writeInt(&buf, Int32(1))
+
+
+        case .onlineOnly:
+            writeInt(&buf, Int32(2))
+
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSyncMode_lift(_ buf: RustBuffer) throws -> SyncMode {
+    return try FfiConverterTypeSyncMode.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSyncMode_lower(_ value: SyncMode) -> RustBuffer {
+    return FfiConverterTypeSyncMode.lower(value)
+}
+
+
+
+
 public enum UpdateCheck: Equatable, Hashable {
 
     case upToDate(current: BuildInfo
@@ -2496,6 +2637,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_taildrive_ffi_checksum_method_taildrivefficlient_revoke_share() != 30487) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_taildrive_ffi_checksum_method_taildrivefficlient_set_sync_mode() != 46344) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_taildrive_ffi_checksum_method_taildrivefficlient_upload_file() != 16826) {

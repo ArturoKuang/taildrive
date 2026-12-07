@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react';
-import { Copy, Download, File, FolderOpen, Link2, LoaderCircle, Trash2, X } from 'lucide-react';
+import { Cloud, Copy, Download, File, FolderOpen, HardDrive, Link2, LoaderCircle, Trash2, X } from 'lucide-react';
 import { fetchFileContent } from '../lib/api';
 import { formatAbsoluteTime, formatExactBytes, getPreviewKind } from '../lib/format';
-import type { FileItem } from '../types/api';
+import type { FileItem, SyncMode } from '../types/api';
 
 const TEXT_PREVIEW_BYTES = 128 * 1024;
 const MEDIA_PREVIEW_BYTES = 32 * 1024 * 1024;
@@ -91,8 +91,10 @@ interface InspectorProps {
   item: FileItem;
   online: boolean;
   writable: boolean;
+  syncBusy: boolean;
   onClose: () => void;
   onOpen: (item: FileItem) => void;
+  onSetSyncMode: (item: FileItem, mode: SyncMode) => void;
   onDownload: (item: FileItem) => void;
   onShare: (item: FileItem) => void;
   onDelete: (item: FileItem) => void;
@@ -101,10 +103,16 @@ interface InspectorProps {
 }
 
 export function Inspector({
-  item, online, writable, onClose, onOpen, onDownload, onShare, onDelete, onCopy, onApiError,
+  item, online, writable, syncBusy, onClose, onOpen, onSetSyncMode, onDownload, onShare, onDelete, onCopy, onApiError,
 }: InspectorProps) {
   const folder = item.type === 'folder';
   const fingerprint = item.sha256;
+  const syncMode: SyncMode = item.sync_mode ?? 'offline';
+  const onlineOnly = syncMode === 'online_only';
+  const hasParent = item.path.includes('/');
+  const provenance = item.sync_mode_inherited
+    ? (syncMode === 'online_only' || hasParent ? 'Inherited' : 'Default')
+    : 'Custom';
 
   return (
     <aside className="inspector" aria-label="Inspector">
@@ -128,6 +136,47 @@ export function Inspector({
           )}
           <button className="btn btn-danger-ghost full-span" disabled={!writable} onClick={() => onDelete(item)}><Trash2 size={14} /> Delete</button>
         </div>
+        <section className="sync-section" aria-label="Local sync mode">
+          <div className="sync-section-head">
+            <span className="meta-section-title">Sync on Macs</span>
+            <span className="sync-provenance">{provenance}</span>
+          </div>
+          <div className="sync-segmented" role="radiogroup" aria-label={`Sync mode for ${item.name}`}>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={!onlineOnly}
+              className={`sync-segment${!onlineOnly ? ' active' : ''}`}
+              disabled={!writable || syncBusy}
+              onClick={() => { if (onlineOnly) onSetSyncMode(item, 'offline'); }}
+            >
+              <HardDrive size={13} aria-hidden="true" />
+              <span>Available offline</span>
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={onlineOnly}
+              className={`sync-segment${onlineOnly ? ' active online-only' : ''}`}
+              disabled={!writable || syncBusy}
+              onClick={() => { if (!onlineOnly) onSetSyncMode(item, 'online_only'); }}
+            >
+              <Cloud size={13} aria-hidden="true" />
+              <span>Online-only</span>
+            </button>
+          </div>
+          <p className="sync-help">
+            {!writable
+              ? 'Connect to TailDrive to change sync mode.'
+              : onlineOnly
+                ? folder
+                  ? 'Files in this folder stay on the server and appear as tiny placeholders on synced Macs. Opening one downloads it on demand.'
+                  : 'Stays on the server as a tiny placeholder on synced Macs. Opening it downloads a local copy on demand.'
+                : folder
+                  ? 'Full copies of files in this folder sync to ~/TailDrive on your Macs for offline access.'
+                  : 'Full copy syncs to ~/TailDrive on your Macs for offline access.'}
+          </p>
+        </section>
         <section className="meta-section" aria-label="File details">
           <div className="meta-section-title">Details</div>
           <dl className="meta-list inspector-details">

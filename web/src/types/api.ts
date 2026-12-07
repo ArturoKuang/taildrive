@@ -1,4 +1,5 @@
 export type FileType = 'file' | 'folder';
+export type SyncMode = 'offline' | 'online_only';
 
 export interface FileItem {
   id: string;
@@ -11,6 +12,18 @@ export interface FileItem {
   version: number;
   etag: string | null;
   updated_at: string;
+  sync_mode?: SyncMode;
+  sync_mode_inherited?: boolean;
+}
+
+export interface SetSyncModeRequest {
+  path: string;
+  sync_mode: SyncMode;
+}
+
+export interface SetSyncModeResponse {
+  item: FileItem;
+  affected_count: number;
 }
 
 export type QuotaStatus = 'ok' | 'warn' | 'full';

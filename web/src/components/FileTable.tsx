@@ -1,6 +1,6 @@
-import { ArrowDown, ArrowUp, Download, File, FolderClosed, Trash2, Upload } from 'lucide-react';
+import { ArrowDown, ArrowUp, Cloud, Download, File, FolderClosed, HardDrive, Trash2, Upload } from 'lucide-react';
 import { formatAbsoluteTime, formatBytes, formatTimestamp } from '../lib/format';
-import type { FileItem, SortDirection, SortField } from '../types/api';
+import type { FileItem, SortDirection, SortField, SyncMode } from '../types/api';
 
 export interface Sort {
   field: SortField;
@@ -10,6 +10,7 @@ export interface Sort {
 interface FileTableProps {
   items: FileItem[];
   selectedPath: string | null;
+  busySyncPath: string | null;
   sort: Sort;
   loading: boolean;
   error: string | null;
@@ -20,21 +21,16 @@ interface FileTableProps {
   onSort: (field: SortField) => void;
   onSelect: (item: FileItem) => void;
   onOpen: (item: FileItem) => void;
+  onToggleSyncMode: (item: FileItem, nextMode: SyncMode) => void;
   onDownload: (item: FileItem) => void;
   onDelete: (item: FileItem) => void;
   onUpload: () => void;
   onRefresh: () => void;
 }
 
-const columns = [
-  { field: 'name', label: 'Name' },
-  { field: 'size', label: 'Size' },
-  { field: 'modified', label: 'Modified' },
-] satisfies { field: SortField; label: string }[];
-
 export function FileTable({
-  items, selectedPath, sort, loading, error, cached, filtering, writable, online,
-  onSort, onSelect, onOpen, onDownload, onDelete, onUpload, onRefresh,
+  items, selectedPath, busySyncPath, sort, loading, error, cached, filtering, writable, online,
+  onSort, onSelect, onOpen, onToggleSyncMode, onDownload, onDelete, onUpload, onRefresh,
 }: FileTableProps) {
   const SortIcon = sort.direction === 'asc' ? ArrowUp : ArrowDown;
 
@@ -44,18 +40,34 @@ export function FileTable({
         <table className="file-table" aria-label="Files in this folder">
           <thead>
             <tr>
-              {columns.map(({ field, label }) => (
-                <th
-                  key={field}
-                  className={`col-${field}`}
-                  scope="col"
-                  aria-sort={field === sort.field ? (sort.direction === 'asc' ? 'ascending' : 'descending') : undefined}
-                >
-                  <button className={`sort-btn${field === sort.field ? ' active' : ''}`} onClick={() => onSort(field)}>
-                    {label}{field === sort.field && <SortIcon size={12} />}
-                  </button>
-                </th>
-              ))}
+              <th
+                className="col-name"
+                scope="col"
+                aria-sort={sort.field === 'name' ? (sort.direction === 'asc' ? 'ascending' : 'descending') : undefined}
+              >
+                <button className={`sort-btn${sort.field === 'name' ? ' active' : ''}`} onClick={() => onSort('name')}>
+                  Name{sort.field === 'name' && <SortIcon size={12} />}
+                </button>
+              </th>
+              <th className="col-sync" scope="col">Sync</th>
+              <th
+                className="col-size"
+                scope="col"
+                aria-sort={sort.field === 'size' ? (sort.direction === 'asc' ? 'ascending' : 'descending') : undefined}
+              >
+                <button className={`sort-btn${sort.field === 'size' ? ' active' : ''}`} onClick={() => onSort('size')}>
+                  Size{sort.field === 'size' && <SortIcon size={12} />}
+                </button>
+              </th>
+              <th
+                className="col-modified"
+                scope="col"
+                aria-sort={sort.field === 'modified' ? (sort.direction === 'asc' ? 'ascending' : 'descending') : undefined}
+              >
+                <button className={`sort-btn${sort.field === 'modified' ? ' active' : ''}`} onClick={() => onSort('modified')}>
+                  Modified{sort.field === 'modified' && <SortIcon size={12} />}
+                </button>
+              </th>
               <th className="col-sha" scope="col">SHA-256</th>
               <th className="col-actions" scope="col">Actions</th>
             </tr>
@@ -63,7 +75,7 @@ export function FileTable({
           <tbody>
             {loading && !cached && Array.from({ length: 6 }, (_, row) => (
               <tr className="file-row" key={row} aria-hidden="true">
-                {['55%', '60%', '75%', '75%', '60%'].map((width, index) => (
+                {['55%', '65%', '60%', '75%', '75%', '60%'].map((width, index) => (
                   <td key={index}><span className="shimmer-bar" style={{ width }} /></td>
                 ))}
               </tr>
@@ -72,6 +84,13 @@ export function FileTable({
               const folder = item.type === 'folder';
               const ItemIcon = folder ? FolderClosed : File;
               const selected = item.path === selectedPath;
+              const syncMode: SyncMode = item.sync_mode ?? 'offline';
+              const onlineOnly = syncMode === 'online_only';
+              const nextMode: SyncMode = onlineOnly ? 'offline' : 'online_only';
+              const syncBusy = busySyncPath === item.path;
+              const syncTitle = onlineOnly
+                ? (item.sync_mode_inherited ? 'Online-only (inherited from parent folder)' : 'Online-only — stored in cloud with local placeholders')
+                : 'Available offline — synced as full local files';
               return (
                 <tr
                   className={`file-row${selected ? ' selected' : ''}`}
@@ -97,20 +116,40 @@ export function FileTable({
                       }}
                     >
                       <ItemIcon size={16} className={`file-icon${folder ? ' folder' : ''}`} />
-                      <span className="file-name-text">{item.name}</span>
+                      <span className="file-name-text" title={item.name}>{item.name}</span>
+                      {onlineOnly && (
+                        <span className="sync-inline-indicator" aria-hidden="true">
+                          <Cloud size={13} />
+                        </span>
+                      )}
                     </button>
                   </td>
-                  <td className="cell-meta mono tabular">{folder ? '—' : formatBytes(item.size_bytes)}</td>
+                  <td>
+                    <span className={`sync-badge ${onlineOnly ? 'online-only' : 'offline'}`} title={syncTitle}>
+                      {onlineOnly ? <Cloud size={12} aria-hidden="true" /> : <HardDrive size={12} aria-hidden="true" />}
+                      <span>{onlineOnly ? 'Online-only' : 'Offline'}</span>
+                    </span>
+                  </td>
+                  <td className="cell-meta mono tabular" title={folder ? undefined : formatBytes(item.size_bytes)}>{folder ? '—' : formatBytes(item.size_bytes)}</td>
                   <td className="cell-meta tabular" title={formatAbsoluteTime(item.updated_at)}>{formatTimestamp(item.updated_at)}</td>
                   <td className="cell-sha" title={item.sha256 ?? undefined}>{item.sha256?.slice(0, 10) ?? '—'}</td>
                   <td>
                     <div className="row-actions" onClick={(event) => event.stopPropagation()} onDoubleClick={(event) => event.stopPropagation()}>
+                      <button
+                        className={`icon-btn${onlineOnly ? ' cloud-active' : ''}`}
+                        aria-label={onlineOnly ? `Make ${item.name} available offline` : `Make ${item.name} online-only`}
+                        title={onlineOnly ? 'Make available offline' : 'Make online-only'}
+                        disabled={!writable || syncBusy}
+                        onClick={() => onToggleSyncMode(item, nextMode)}
+                      >
+                        {onlineOnly ? <HardDrive size={14} /> : <Cloud size={14} />}
+                      </button>
                       {!folder && (
-                        <button className="icon-btn" aria-label={`Download ${item.name}`} title="Download" disabled={!online} onClick={() => onDownload(item)}>
+                        <button className="icon-btn desktop-only-action" aria-label={`Download ${item.name}`} title="Download" disabled={!online} onClick={() => onDownload(item)}>
                           <Download size={14} />
                         </button>
                       )}
-                      <button className="icon-btn danger" aria-label={`Delete ${item.name}`} title="Delete" disabled={!writable} onClick={() => onDelete(item)}>
+                      <button className="icon-btn danger desktop-only-action" aria-label={`Delete ${item.name}`} title="Delete" disabled={!writable} onClick={() => onDelete(item)}>
                         <Trash2 size={14} />
                       </button>
                     </div>
@@ -141,7 +180,11 @@ export function FileTable({
         )}
       </div>
       <div className="table-footer tabular">
-        <span>{items.length} {items.length === 1 ? 'item' : 'items'}</span>
+        <span>
+          {loading && !cached
+            ? 'Loading folder…'
+            : `${items.length} ${items.length === 1 ? 'item' : 'items'}${!online ? ' (offline cache)' : ''}`}
+        </span>
         <span>↑ ↓ Select · Enter Open</span>
       </div>
     </>

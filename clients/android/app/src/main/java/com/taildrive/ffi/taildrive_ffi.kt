@@ -735,6 +735,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_taildrive_ffi_checksum_method_taildrivefficlient_revoke_share(
     ): Int
+    external fun uniffi_taildrive_ffi_checksum_method_taildrivefficlient_set_sync_mode(
+    ): Int
     external fun uniffi_taildrive_ffi_checksum_method_taildrivefficlient_upload_file(
     ): Int
     external fun uniffi_taildrive_ffi_checksum_method_taildrivefficlient_upload_with_progress(
@@ -788,6 +790,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_taildrive_ffi_fn_method_taildrivefficlient_revoke_share(`ptr`: Long,`id`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
     ): Unit
+    external fun uniffi_taildrive_ffi_fn_method_taildrivefficlient_set_sync_mode(`ptr`: Long,`path`: RustBuffer.ByValue,`syncMode`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    ): RustBuffer.ByValue
     external fun uniffi_taildrive_ffi_fn_method_taildrivefficlient_upload_file(`ptr`: Long,`remotePath`: RustBuffer.ByValue,`localFilePath`: RustBuffer.ByValue,`ifMatch`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
     external fun uniffi_taildrive_ffi_fn_method_taildrivefficlient_upload_with_progress(`ptr`: Long,`remotePath`: RustBuffer.ByValue,`localFilePath`: RustBuffer.ByValue,`ifMatch`: RustBuffer.ByValue,`observer`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
@@ -988,6 +992,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_taildrive_ffi_checksum_method_taildrivefficlient_revoke_share() and 0xFFFF) != 30487) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_taildrive_ffi_checksum_method_taildrivefficlient_set_sync_mode() and 0xFFFF) != 46344) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_taildrive_ffi_checksum_method_taildrivefficlient_upload_file() and 0xFFFF) != 16826) {
@@ -1436,6 +1443,8 @@ public interface TailDriveFfiClientInterface {
 
     fun `revokeShare`(`id`: kotlin.String)
 
+    fun `setSyncMode`(`path`: kotlin.String, `syncMode`: SyncMode): SetSyncModeResponse
+
     fun `uploadFile`(`remotePath`: kotlin.String, `localFilePath`: kotlin.String, `ifMatch`: kotlin.String?): UploadResult
 
     fun `uploadWithProgress`(`remotePath`: kotlin.String, `localFilePath`: kotlin.String, `ifMatch`: kotlin.String?, `observer`: TransferObserver?): UploadResult
@@ -1692,6 +1701,22 @@ open class TailDriveFfiClient: Disposable, AutoCloseable, TailDriveFfiClientInte
 
 
 
+    @Throws(FfiException::class)override fun `setSyncMode`(`path`: kotlin.String, `syncMode`: SyncMode): SetSyncModeResponse {
+            return FfiConverterTypeSetSyncModeResponse.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_taildrive_ffi_fn_method_taildrivefficlient_set_sync_mode(
+        it,
+
+        FfiConverterString.lower(`path`),
+        FfiConverterTypeSyncMode.lower(`syncMode`),_status)
+}
+    }
+    )
+    }
+
+
+
     @Throws(FfiException::class)override fun `uploadFile`(`remotePath`: kotlin.String, `localFilePath`: kotlin.String, `ifMatch`: kotlin.String?): UploadResult {
             return FfiConverterTypeUploadResult.lift(
     callWithHandle {
@@ -1892,6 +1917,10 @@ data class FileItem (
     var `etag`: kotlin.String?
     ,
     var `updatedAt`: kotlin.String
+    ,
+    var `syncMode`: SyncMode
+    ,
+    var `syncModeInherited`: kotlin.Boolean
 
 ){
 
@@ -1918,6 +1947,8 @@ public object FfiConverterTypeFileItem: FfiConverterRustBuffer<FileItem> {
             FfiConverterULong.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterString.read(buf),
+            FfiConverterTypeSyncMode.read(buf),
+            FfiConverterBoolean.read(buf),
         )
     }
 
@@ -1931,7 +1962,9 @@ public object FfiConverterTypeFileItem: FfiConverterRustBuffer<FileItem> {
             FfiConverterOptionalString.allocationSize(value.`sha256`) +
             FfiConverterULong.allocationSize(value.`version`) +
             FfiConverterOptionalString.allocationSize(value.`etag`) +
-            FfiConverterString.allocationSize(value.`updatedAt`)
+            FfiConverterString.allocationSize(value.`updatedAt`) +
+            FfiConverterTypeSyncMode.allocationSize(value.`syncMode`) +
+            FfiConverterBoolean.allocationSize(value.`syncModeInherited`)
     )
 
     override fun write(value: FileItem, buf: ByteBuffer) {
@@ -1945,6 +1978,8 @@ public object FfiConverterTypeFileItem: FfiConverterRustBuffer<FileItem> {
             FfiConverterULong.write(value.`version`, buf)
             FfiConverterOptionalString.write(value.`etag`, buf)
             FfiConverterString.write(value.`updatedAt`, buf)
+            FfiConverterTypeSyncMode.write(value.`syncMode`, buf)
+            FfiConverterBoolean.write(value.`syncModeInherited`, buf)
     }
 }
 
@@ -2109,6 +2144,44 @@ public object FfiConverterTypeQuotaInfo: FfiConverterRustBuffer<QuotaInfo> {
             FfiConverterOptionalULong.write(value.`diskFreeBytes`, buf)
             FfiConverterULong.write(value.`diskFloorBytes`, buf)
             FfiConverterTypeQuotaStatus.write(value.`status`, buf)
+    }
+}
+
+
+
+data class SetSyncModeResponse (
+    var `item`: FileItem
+    ,
+    var `affectedCount`: kotlin.ULong
+
+){
+
+
+
+
+
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeSetSyncModeResponse: FfiConverterRustBuffer<SetSyncModeResponse> {
+    override fun read(buf: ByteBuffer): SetSyncModeResponse {
+        return SetSyncModeResponse(
+            FfiConverterTypeFileItem.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: SetSyncModeResponse) = (
+            FfiConverterTypeFileItem.allocationSize(value.`item`) +
+            FfiConverterULong.allocationSize(value.`affectedCount`)
+    )
+
+    override fun write(value: SetSyncModeResponse, buf: ByteBuffer) {
+            FfiConverterTypeFileItem.write(value.`item`, buf)
+            FfiConverterULong.write(value.`affectedCount`, buf)
     }
 }
 
@@ -2791,6 +2864,40 @@ public object FfiConverterTypeSyncAction : FfiConverterRustBuffer<SyncAction>{
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
+    }
+}
+
+
+
+
+
+
+enum class SyncMode {
+
+    OFFLINE,
+    ONLINE_ONLY;
+
+
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeSyncMode: FfiConverterRustBuffer<SyncMode> {
+    override fun read(buf: ByteBuffer) = try {
+        SyncMode.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: SyncMode) = 4UL
+
+    override fun write(value: SyncMode, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
     }
 }
 
