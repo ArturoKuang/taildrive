@@ -101,4 +101,28 @@ class DriveContractTest {
         assertEquals(listOf(1000L, 2000L, 4000L), waits)
         assertEquals((1..3).map(TransferProgress::Backoff), states)
     }
+
+    @Test fun freeUpSelectionRequiresMatchingRemoteSha256AndByteSize() {
+        val exactDigest = sha256("backed-up-photo".byteInputStream())
+        val wrongSizeDigest = Digest(exactDigest.bytes + 1, exactDigest.hex)
+        val unbackedDigest = sha256("local-only-photo".byteInputStream())
+
+        val remote = listOf(
+            DriveItem("1", "IMG_001.jpg", "Camera Uploads/IMG_001.jpg", "file", exactDigest.bytes,
+                "image/jpeg", exactDigest.hex.uppercase(), "2026-12-06T00:00:00Z"),
+            DriveItem("2", "Subfolder", "Camera Uploads/Subfolder", "folder", 0,
+                null, unbackedDigest.hex, "2026-12-06T00:00:00Z"),
+            DriveItem("3", "MissingHash.jpg", "Camera Uploads/MissingHash.jpg", "file", unbackedDigest.bytes,
+                "image/jpeg", null, "2026-12-06T00:00:00Z"),
+        )
+        val local = listOf(
+            MediaDigestMatch("match.jpg", exactDigest),
+            MediaDigestMatch("wrong-size.jpg", wrongSizeDigest),
+            MediaDigestMatch("unbacked.jpg", unbackedDigest),
+        )
+
+        val selected = selectBackedUpMedia(local, remote)
+        assertEquals(listOf("match.jpg"), selected.map { it.item })
+        assertTrue(selectBackedUpMedia(local, emptyList()).isEmpty())
+    }
 }

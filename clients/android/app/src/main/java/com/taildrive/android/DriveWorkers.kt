@@ -232,7 +232,7 @@ internal class CameraBackupWorker(context: Context, params: WorkerParameters) : 
         drive.backup.scanLock.withLock {
             try {
                 val repository = drive.repositories.open(connection)
-                val media = cameraMedia()
+                val media = applicationContext.queryCameraMedia()
                 var siblings: MutableList<DriveItem>? = null
                 var uploaded = 0
                 var unreadable = 0
@@ -247,7 +247,7 @@ internal class CameraBackupWorker(context: Context, params: WorkerParameters) : 
                                 val entries = siblings ?: cameraFolder(repository).toMutableList().also { siblings = it }
                                 val match = entries.any { it.sha256.equals(hash, ignoreCase = true) }
                                 if (!match) {
-                                    val path = DrivePaths.child(CAMERA_FOLDER, item.name)
+                                    val path = DrivePaths.child(CAMERA_BACKUP_FOLDER, item.name)
                                     val date = item.modified.takeIf { it > 0 }?.let(Instant::ofEpochSecond)
                                         ?: Instant.EPOCH
                                     val tag = "${CONFLICT_TIME.format(date)}-${hash.take(8)}"
@@ -277,37 +277,108 @@ internal class CameraBackupWorker(context: Context, params: WorkerParameters) : 
 
     private suspend fun cameraFolder(repository: TailDriveRepository): List<DriveItem> {
         try {
-            repository.createFolder(CAMERA_FOLDER)
+            repository.createFolder(CAMERA_BACKUP_FOLDER)
         } catch (failure: DriveFailure) {
             if (failure.code != "ERR_ALREADY_EXISTS") throw failure
         }
-        return repository.listAll(CAMERA_FOLDER)
+        return repository.listAll(CAMERA_BACKUP_FOLDER)
     }
+}
 
-    private fun cameraMedia(): List<CameraMedia> = buildList {
-        val resolver = applicationContext.contentResolver
-        val path = if (Build.VERSION.SDK_INT >= 29) MediaStore.MediaColumns.RELATIVE_PATH else "_data"
-        val selection = if (Build.VERSION.SDK_INT >= 29) "$path = ?" else "$path LIKE ?"
-        val arguments = arrayOf(if (Build.VERSION.SDK_INT >= 29) "DCIM/Camera/" else "%/DCIM/Camera/%")
-        val columns = arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME,
-            MediaStore.MediaColumns.MIME_TYPE, MediaStore.MediaColumns.DATE_MODIFIED)
-        val collections = listOf(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
-        for (collection in collections) {
-            resolver.query(collection, columns, selection, arguments, "${MediaStore.MediaColumns._ID} ASC")?.use { rows ->
-                while (rows.moveToNext()) {
-                    val name = rows.getString(1) ?: continue
-                    add(CameraMedia(ContentUris.withAppendedId(collection, rows.getLong(0)), name,
-                        rows.getString(2), rows.getLong(3)))
-                }
+internal const val CAMERA_BACKUP_FOLDER = "Camera Uploads"
+internal const val FREE_UP_DELETE_BATCH_SIZE = 200
+
+internal data class CameraMedia(val uri: Uri, val name: String, val mime: String?, val modified: Long)
+
+internal data class VerifiedMediaCandidate(
+    val uri: Uri,
+    val name: String,
+    val sizeBytes: Long,
+    val sha256: String,
+)
+
+internal data class FreeUpPlan(
+    val items: List<VerifiedMediaCandidate>,
+    val skippedUnreadable: Int = 0,
+    val priorFreedCount: Int = 0,
+    val priorFreedBytes: Long = 0L,
+) {
+    val totalBytes: Long get() = items.sumOf { it.sizeBytes }
+}
+
+internal data class MediaDigestMatch<T>(val item: T, val digest: Digest)
+
+internal fun remoteBackedUpDigests(remoteItems: List<DriveItem>): Set<Pair<String, Long>> =
+    remoteItems.asSequence()
+        .filter { !it.isFolder && !it.sha256.isNullOrBlank() && it.sizeBytes >= 0 }
+        .map { it.sha256!!.lowercase() to it.sizeBytes }
+        .toSet()
+
+internal fun isVerifiedBackedUp(digest: Digest, remoteDigests: Set<Pair<String, Long>>): Boolean =
+    (digest.hex.lowercase() to digest.bytes) in remoteDigests
+
+internal fun <T> selectBackedUpMedia(
+    local: List<MediaDigestMatch<T>>,
+    remoteItems: List<DriveItem>,
+): List<MediaDigestMatch<T>> {
+    val remoteDigests = remoteBackedUpDigests(remoteItems)
+    if (remoteDigests.isEmpty()) return emptyList()
+    return local.filter { isVerifiedBackedUp(it.digest, remoteDigests) }
+}
+
+internal fun Context.queryCameraMedia(): List<CameraMedia> = buildList {
+    val resolver = contentResolver
+    val path = if (Build.VERSION.SDK_INT >= 29) MediaStore.MediaColumns.RELATIVE_PATH else "_data"
+    val selection = if (Build.VERSION.SDK_INT >= 29) "$path = ?" else "$path LIKE ?"
+    val arguments = arrayOf(if (Build.VERSION.SDK_INT >= 29) "DCIM/Camera/" else "%/DCIM/Camera/%")
+    val columns = arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME,
+        MediaStore.MediaColumns.MIME_TYPE, MediaStore.MediaColumns.DATE_MODIFIED)
+    val collections = listOf(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+    for (collection in collections) {
+        resolver.query(collection, columns, selection, arguments, "${MediaStore.MediaColumns._ID} ASC")?.use { rows ->
+            while (rows.moveToNext()) {
+                val name = rows.getString(1) ?: continue
+                add(CameraMedia(ContentUris.withAppendedId(collection, rows.getLong(0)), name,
+                    rows.getString(2), rows.getLong(3)))
             }
         }
     }
+}
 
-    private data class CameraMedia(val uri: Uri, val name: String, val mime: String?, val modified: Long)
-
-    private companion object {
-        const val CAMERA_FOLDER = "Camera Uploads"
+internal suspend fun findBackedUpCameraMedia(
+    context: Context,
+    repository: TailDriveRepository,
+): FreeUpPlan = withContext(Dispatchers.IO) {
+    val remoteItems = try {
+        repository.listAll(CAMERA_BACKUP_FOLDER)
+    } catch (failure: DriveFailure) {
+        if (failure.status == 404 || failure.code == "ERR_NOT_FOUND") emptyList() else throw failure
     }
+    val remoteDigests = remoteBackedUpDigests(remoteItems)
+    if (remoteDigests.isEmpty()) return@withContext FreeUpPlan(emptyList())
+
+    val candidates = mutableListOf<VerifiedMediaCandidate>()
+    var skipped = 0
+    for (item in context.queryCameraMedia()) {
+        ensureActive()
+        try {
+            val digest = context.contentResolver.openInputStream(item.uri)?.use { input ->
+                sha256(input) { ensureActive() }
+            }
+            if (digest == null) {
+                skipped++
+            } else if (isVerifiedBackedUp(digest, remoteDigests)) {
+                candidates += VerifiedMediaCandidate(item.uri, item.name, digest.bytes, digest.hex)
+            }
+        } catch (_: IOException) {
+            skipped++
+        } catch (_: SecurityException) {
+            skipped++
+        } catch (_: IllegalArgumentException) {
+            skipped++
+        }
+    }
+    FreeUpPlan(candidates, skipped)
 }
 
 private val CONFLICT_TIME: DateTimeFormatter = DateTimeFormatter.ofPattern("uuuuMMdd'T'HHmmss'Z'")

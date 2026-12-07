@@ -365,12 +365,17 @@ private fun LoadingRow() {
 @Composable
 internal fun BackupPane(
     backup: BackupStatus,
+    freeUp: FreeUpState,
     network: NetworkState,
     permitted: Boolean,
     toggle: (Boolean) -> Unit,
     run: () -> Unit,
+    freeUpSpace: () -> Unit,
 ) {
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
         Surface(
             color = MaterialTheme.colorScheme.surface,
             shape = MaterialTheme.shapes.medium,
@@ -400,6 +405,37 @@ internal fun BackupPane(
                         }, style = MaterialTheme.typography.labelMedium)
                         TextButton(onClick = run) { Text(if (permitted) "Back up now" else "Allow access") }
                     }
+                }
+            }
+        }
+        Surface(
+            color = MaterialTheme.colorScheme.surface,
+            shape = MaterialTheme.shapes.medium,
+            border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        ) {
+            Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Free up device storage", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "Removes local DCIM/Camera photos and videos only after verifying a matching SHA-256 copy exists in Camera Uploads.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                freeUp.message?.let { Text(it, style = MaterialTheme.typography.labelMedium) }
+                Button(
+                    enabled = network == NetworkState.Connected && !freeUp.scanning && !freeUp.deleting,
+                    onClick = freeUpSpace,
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                ) {
+                    if (freeUp.scanning || freeUp.deleting) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text(when {
+                        freeUp.scanning -> "Scanning backed-up photos…"
+                        freeUp.deleting -> "Freeing space…"
+                        !permitted -> "Allow access to free up photos"
+                        else -> "Free up backed-up photos"
+                    })
                 }
             }
         }

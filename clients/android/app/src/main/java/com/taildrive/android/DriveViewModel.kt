@@ -35,6 +35,13 @@ internal data class UpdateBannerState(
     val error: String? = null,
 )
 
+internal data class FreeUpState(
+    val scanning: Boolean = false,
+    val deleting: Boolean = false,
+    val pending: FreeUpPlan? = null,
+    val message: String? = null,
+)
+
 internal data class BrowserState(
     val initializing: Boolean = true,
     val editingConnection: Boolean = false,
@@ -54,6 +61,7 @@ internal data class BrowserState(
     val preview: PreviewState? = null,
     val share: ShareLink? = null,
     val update: UpdateBannerState = UpdateBannerState(),
+    val freeUp: FreeUpState = FreeUpState(),
 ) {
     val showSetup: Boolean get() = !initializing && (connection == null || editingConnection)
 }
@@ -82,6 +90,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
     private var browserJob: Job? = null
     private var previewJob: Job? = null
     private var connectingJob: Job? = null
+    private var freeUpJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -158,7 +167,8 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
 
     fun editConnection(error: String? = null) {
         dismissPreview()
-        mutable.update { it.copy(editingConnection = true, setupError = error) }
+        freeUpJob?.cancel()
+        mutable.update { it.copy(editingConnection = true, setupError = error, freeUp = FreeUpState()) }
     }
 
     fun cancelSetup() {
@@ -301,6 +311,109 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                 throw cancelled
             } catch (failure: Exception) {
                 showFailure(failure)
+            }
+        }
+    }
+
+    fun scanFreeUpSpace() {
+        val current = state.value.freeUp
+        if (current.scanning || current.deleting) return
+        val connection = state.value.connection ?: return
+        freeUpJob?.cancel()
+        freeUpJob = viewModelScope.launch {
+            if (drive.network.current() != NetworkState.Connected) {
+                mutable.update { it.copy(freeUp = FreeUpState(message = "Connect Tailscale to verify backed-up photos.")) }
+                return@launch
+            }
+            mutable.update {
+                it.copy(freeUp = FreeUpState(scanning = true, message = "Verifying backed-up photos and videos…"))
+            }
+            try {
+                val repository = drive.repositories.open(connection)
+                val plan = findBackedUpCameraMedia(drive.context, repository)
+                if (plan.items.isEmpty()) {
+                    val skipped = if (plan.skippedUnreadable > 0) " (${plan.skippedUnreadable} unreadable skipped)" else ""
+                    val msg = "No backed-up photos or videos on this device to free up$skipped."
+                    mutable.update { it.copy(freeUp = FreeUpState(message = msg)) }
+                } else {
+                    mutable.update { it.copy(freeUp = FreeUpState(pending = plan)) }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                mutable.update { it.copy(freeUp = FreeUpState(message = failure.message ?: "Could not verify backed-up photos.")) }
+                showFailure(failure)
+            }
+        }
+    }
+
+    fun dismissFreeUp() {
+        mutable.update { it.copy(freeUp = it.freeUp.copy(pending = null, deleting = false)) }
+    }
+
+    fun beginFreeUpDelete() {
+        mutable.update { it.copy(freeUp = it.freeUp.copy(deleting = true)) }
+    }
+
+    fun onFreeUpDeleteResult(approved: Boolean, batchCount: Int, batchBytes: Long) {
+        val current = state.value.freeUp.pending
+        if (!approved) {
+            val message = if (current != null && current.priorFreedCount > 0) {
+                val label = if (current.priorFreedCount == 1) "file" else "files"
+                "Freed ${current.priorFreedCount} $label (${formatSize(current.priorFreedBytes)}) before canceling."
+            } else {
+                "Canceled — no photos or videos were removed."
+            }
+            mutable.update { it.copy(freeUp = FreeUpState(message = message)) }
+            return
+        }
+        val remaining = current?.items?.drop(batchCount).orEmpty()
+        val totalCount = (current?.priorFreedCount ?: 0) + batchCount
+        val totalBytes = (current?.priorFreedBytes ?: 0L) + batchBytes
+        if (remaining.isNotEmpty()) {
+            mutable.update {
+                it.copy(
+                    freeUp = FreeUpState(
+                        pending = FreeUpPlan(remaining, current?.skippedUnreadable ?: 0, totalCount, totalBytes),
+                        message = "Freed $totalCount so far (${formatSize(totalBytes)})…",
+                    ),
+                )
+            }
+        } else {
+            val label = if (totalCount == 1) "file" else "files"
+            val message = "Freed $totalCount $label (${formatSize(totalBytes)})"
+            mutable.update { it.copy(freeUp = FreeUpState(message = message)) }
+            notices.trySend(message)
+        }
+    }
+
+    fun completeLegacyFreeUp() {
+        val plan = state.value.freeUp.pending ?: return
+        freeUpJob?.cancel()
+        freeUpJob = viewModelScope.launch {
+            mutable.update { it.copy(freeUp = it.freeUp.copy(deleting = true)) }
+            try {
+                val (removedCount, removedBytes) = withContext(Dispatchers.IO) {
+                    var count = 0
+                    var bytes = 0L
+                    for (item in plan.items) {
+                        val deleted = runCatching { drive.context.contentResolver.delete(item.uri, null, null) }.getOrDefault(0)
+                        if (deleted > 0) {
+                            count++
+                            bytes += item.sizeBytes
+                        }
+                    }
+                    count to bytes
+                }
+                val label = if (removedCount == 1) "file" else "files"
+                val message = if (removedCount > 0) "Freed $removedCount $label (${formatSize(removedBytes)})"
+                else "No local files could be removed."
+                mutable.update { it.copy(freeUp = FreeUpState(message = message)) }
+                if (removedCount > 0) notices.trySend(message)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                mutable.update { it.copy(freeUp = FreeUpState(message = failure.message ?: "Could not remove local files.")) }
             }
         }
     }

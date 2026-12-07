@@ -1,16 +1,20 @@
 package com.taildrive.android
 
+import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -103,7 +107,9 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
     var uploadParent by rememberSaveable { mutableStateOf("") }
     var downloadId by rememberSaveable { mutableStateOf<String?>(null) }
     var deleting by remember { mutableStateOf<DriveItem?>(null) }
-    var pendingPermission by rememberSaveable { mutableStateOf(false) }
+    var pendingCameraAction by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingDeleteCount by rememberSaveable { mutableStateOf(0) }
+    var pendingDeleteBytes by rememberSaveable { mutableStateOf(0L) }
     val openFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) model.queueUpload(uri, uploadParent)
     }
@@ -114,9 +120,23 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
         downloadId = null
     }
     val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-        if (pendingPermission && context.hasCameraPermissions()) model.backup(true)
-        else if (pendingPermission) model.notify("Allow access to all photos and videos to turn on camera backup.")
-        pendingPermission = false
+        val action = pendingCameraAction
+        pendingCameraAction = null
+        if (action != null && context.hasCameraPermissions()) {
+            when (action) {
+                "backup" -> model.backup(true)
+                "freeUp" -> model.scanFreeUpSpace()
+            }
+        } else if (action != null) {
+            model.notify("Allow access to all photos and videos to continue.")
+        }
+    }
+    val deleteMedia = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+        val count = pendingDeleteCount
+        val bytes = pendingDeleteBytes
+        pendingDeleteCount = 0
+        pendingDeleteBytes = 0L
+        model.onFreeUpDeleteResult(result.resultCode == Activity.RESULT_OK, count, bytes)
     }
 
     fun openTailscale() {
@@ -268,17 +288,28 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
                             state, online, search, model::query, model::sort, model::folder, model::preview,
                             model::refresh, ::upload,
                         )
-                        DriveTab.Backup -> BackupPane(backup, network, context.hasCameraPermissions(),
+                        DriveTab.Backup -> BackupPane(
+                            backup = backup,
+                            freeUp = state.freeUp,
+                            network = network,
+                            permitted = context.hasCameraPermissions(),
                             toggle = { enabled ->
                                 if (enabled && !context.hasCameraPermissions()) {
-                                    pendingPermission = true
+                                    pendingCameraAction = "backup"
                                     permissions.launch(cameraPermissionRequest())
                                 } else model.backup(enabled)
                             },
                             run = {
                                 if (context.hasCameraPermissions()) model.backup(true)
                                 else {
-                                    pendingPermission = true
+                                    pendingCameraAction = "backup"
+                                    permissions.launch(cameraPermissionRequest())
+                                }
+                            },
+                            freeUpSpace = {
+                                if (context.hasCameraPermissions()) model.scanFreeUpSpace()
+                                else {
+                                    pendingCameraAction = "freeUp"
                                     permissions.launch(cameraPermissionRequest())
                                 }
                             },
@@ -347,6 +378,67 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
                     }) { Text("Copy link") }
                 },
                 dismissButton = { TextButton(onClick = model::dismissShare) { Text("Close") } },
+            )
+        }
+        state.freeUp.pending?.let { plan ->
+            val batch = plan.items.take(FREE_UP_DELETE_BATCH_SIZE)
+            val batchBytes = batch.sumOf { it.sizeBytes }
+            val fileLabel = if (plan.items.size == 1) "file" else "files"
+            AlertDialog(
+                onDismissRequest = model::dismissFreeUp,
+                title = { Text("Free up ${formatSize(plan.totalBytes)}?") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "${plan.items.size} $fileLabel in DCIM/Camera " +
+                                "${if (plan.items.size == 1) "is" else "are"} verified in Camera Uploads by SHA-256. " +
+                                "Removing local copies keeps them safely in TailDrive.",
+                        )
+                        if (plan.items.size > batch.size) {
+                            Text(
+                                "This will remove the first ${batch.size} files (${formatSize(batchBytes)}) now, " +
+                                    "then prompt for the remaining ${plan.items.size - batch.size}.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (plan.skippedUnreadable > 0) {
+                            Text(
+                                "${plan.skippedUnreadable} unreadable local files were skipped and will not be touched.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(enabled = !state.freeUp.deleting, onClick = {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            try {
+                                pendingDeleteCount = batch.size
+                                pendingDeleteBytes = batchBytes
+                                model.beginFreeUpDelete()
+                                val intentSender = MediaStore.createDeleteRequest(
+                                    context.contentResolver,
+                                    batch.map { it.uri },
+                                ).intentSender
+                                deleteMedia.launch(IntentSenderRequest.Builder(intentSender).build())
+                            } catch (failure: Exception) {
+                                pendingDeleteCount = 0
+                                pendingDeleteBytes = 0L
+                                model.dismissFreeUp()
+                                model.notify(failure.message ?: "Could not open Android delete confirmation.")
+                            }
+                        } else {
+                            model.completeLegacyFreeUp()
+                        }
+                    }) {
+                        Text("Free up space", color = MaterialTheme.colorScheme.error)
+                    }
+                },
+                dismissButton = {
+                    TextButton(enabled = !state.freeUp.deleting, onClick = model::dismissFreeUp) { Text("Cancel") }
+                },
             )
         }
         state.quotaAlert?.let { message ->
