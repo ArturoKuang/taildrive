@@ -301,7 +301,7 @@ public final class SyncModel: ObservableObject {
     }
 
     public func openPlaceholderFiles(_ urls: [URL]) {
-        guard let worker else {
+        guard worker != nil else {
             syncError = "Configure your TailDrive server in Preferences before opening online-only files."
             return
         }
@@ -310,36 +310,98 @@ public final class SyncModel: ObservableObject {
             return (url, stub)
         }
         guard !stubs.isEmpty else { return }
-        statusNotice = stubs.count == 1
-            ? "Downloading \(stubs[0].1.name)…"
-            : "Downloading \(stubs.count) online-only files…"
+        for (_, stub) in stubs {
+            openPlaceholderInPreviewCache(stub: stub)
+        }
+    }
+
+    public func openPlaceholderInPreviewCache(stub: PlaceholderStub) {
+        statusNotice = "Opening \(stub.name)…"
         syncError = nil
+        fetchOnlineOnlyForPreview(stub: stub) { [weak self] result in
+            guard let self else { return }
+            self.statusNotice = nil
+            switch result {
+            case .success(let cachedURL):
+                self.onOpenHydratedFile?(cachedURL)
+            case .failure(let error):
+                self.syncError = error.message
+            }
+        }
+    }
+
+    public func fetchOnlineOnlyForPreview(
+        stub: PlaceholderStub,
+        completion: @escaping @MainActor (Result<URL, PreviewError>) -> Void
+    ) {
+        guard let worker else {
+            completion(.failure(PreviewError("Configure your TailDrive server in Preferences first.")))
+            return
+        }
         queue.async { [weak self] in
             let deliver: (SyncUpdate) -> Void = { [weak self] update in
                 DispatchQueue.main.async { [weak self] in self?.receive(update, from: worker) }
             }
-            for (_, stub) in stubs {
-                let result = Result { try worker.hydrate(path: stub.path, deliver: deliver) }
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.worker === worker else { return }
-                    switch result {
-                    case .success(let localURL):
-                        self.statusNotice = nil
-                        self.onOpenHydratedFile?(localURL)
-                        self.syncNow()
-                    case .failure(let error):
-                        self.statusNotice = nil
-                        if let ffi = error as? FfiError, case .Transport = ffi {
-                            let size = ByteCountFormatter.string(fromByteCount: Int64(stub.sizeBytes), countStyle: .file)
-                            self.syncError = "\(stub.name) is online-only (\(size)). Connect to Tailscale to open it."
-                            self.connection = self.networkAvailable ? .unreachable : .offline
-                        } else {
-                            self.syncError = "Could not open \(stub.name): \(Self.message(for: error))"
-                        }
+            let result = Result { try worker.fetchPreviewFile(stub: stub, deliver: deliver) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.worker === worker else { return }
+                switch result {
+                case .success(let cachedURL):
+                    completion(.success(cachedURL))
+                case .failure(let error):
+                    if let ffi = error as? FfiError, case .Transport = ffi {
+                        let size = ByteCountFormatter.string(fromByteCount: Int64(stub.sizeBytes), countStyle: .file)
+                        self.connection = self.networkAvailable ? .unreachable : .offline
+                        completion(.failure(PreviewError("\(stub.name) is online-only (\(size)). Connect to Tailscale to view it.")))
+                    } else {
+                        completion(.failure(PreviewError("Could not load \(stub.name): \(Self.message(for: error))")))
                     }
                 }
             }
         }
+    }
+
+    public func hydratePlaceholderForOffline(
+        stub: PlaceholderStub,
+        completion: @escaping @MainActor (Result<URL, PreviewError>) -> Void
+    ) {
+        guard let worker else {
+            completion(.failure(PreviewError("Configure your TailDrive server in Preferences first.")))
+            return
+        }
+        queue.async { [weak self] in
+            let deliver: (SyncUpdate) -> Void = { [weak self] update in
+                DispatchQueue.main.async { [weak self] in self?.receive(update, from: worker) }
+            }
+            let result = Result { try worker.hydrate(path: stub.path, deliver: deliver) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.worker === worker else { return }
+                switch result {
+                case .success(let localURL):
+                    self.syncNow()
+                    completion(.success(localURL))
+                case .failure(let error):
+                    completion(.failure(PreviewError("Could not download \(stub.name): \(Self.message(for: error))")))
+                }
+            }
+        }
+    }
+
+    public func contentStreamURL(forPath path: String) -> URL? {
+        guard let base = configuration?.server else { return nil }
+        var components = URLComponents(url: base, resolvingAgainstBaseURL: false)
+        components?.path = "/v1/files/content"
+        components?.queryItems = [URLQueryItem(name: "path", value: path)]
+        return components?.url
+    }
+
+    public func bearerTokenForViewer() -> String? {
+        guard let server = configuration?.server,
+              let token = try? store.token(for: server),
+              !token.isEmpty else {
+            return nil
+        }
+        return token
     }
 
     public func prepareForShutdown() {

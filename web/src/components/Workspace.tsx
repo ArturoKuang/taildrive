@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
-import { Cloud, Upload, X } from 'lucide-react';
+import { Cloud, LayoutGrid, List, Upload, X } from 'lucide-react';
 import { useUploadQueue, type QuotaBlockInfo } from '../hooks/useUploadQueue';
 import {
   createFolder, createShare, deleteFile, fetchFileContent, fileContentUrl,
@@ -8,8 +8,9 @@ import {
 import { copyTextToClipboard, formatBytes, formatGigabytes, joinDrivePath, parentFolderPath } from '../lib/format';
 import type { UiFixtureSnapshot } from '../lib/uiFixture';
 import type { ConnectionState, FileItem, HealthResponse, NavTab, QuotaInfo, ShareItem, SortField, SyncMode } from '../types/api';
-import { FileTable, type Sort } from './FileTable';
+import { FileTable, type Sort, type ViewMode } from './FileTable';
 import { Inspector } from './Inspector';
+import { MediaViewer } from './MediaViewer';
 import { SharedLinks } from './SharedLinks';
 import { Sidebar } from './Sidebar';
 import { StatusBanner } from './StatusBanner';
@@ -42,6 +43,14 @@ export function Workspace({
   const [path, setPath] = useState('');
   const [search, setSearch] = useState('');
   const [syncFilter, setSyncFilter] = useState<'all' | 'offline' | 'online_only'>('all');
+  const [viewMode, setViewMode] = useState<ViewMode>(() => {
+    try {
+      return localStorage.getItem('taildrive_view_mode') === 'grid' ? 'grid' : 'list';
+    } catch {
+      return 'list';
+    }
+  });
+  const [viewerPath, setViewerPath] = useState<string | null>(null);
   const [sort, setSort] = useState<Sort>({ field: 'name', direction: 'asc' });
   const [selection, setSelection] = useState<string | null>(fixture?.selectedPath ?? null);
   const [folders, setFolders] = useState<Map<string, FileItem[]>>(() =>
@@ -243,13 +252,35 @@ export function Workspace({
     setSearch('');
     setSyncFilter('all');
     setSelection(null);
+    setViewerPath(null);
     setFolderError(null);
     setLoadingFolder(online);
   }
 
+  function changeViewMode(next: ViewMode) {
+    setViewMode(next);
+    try {
+      localStorage.setItem('taildrive_view_mode', next);
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
   function openItem(item: FileItem) {
     if (item.type === 'folder') navigate(item.path);
-    else setSelection(item.path);
+    else {
+      setSelection(item.path);
+      setViewerPath(item.path);
+    }
+  }
+
+  function viewItem(item: FileItem) {
+    if (item.type === 'folder') {
+      navigate(item.path);
+      return;
+    }
+    setSelection(item.path);
+    setViewerPath(item.path);
   }
 
   function openNewFolder() {
@@ -596,19 +627,44 @@ export function Workspace({
                         Online-only <span className="tabular">({syncCounts.onlineOnlyCount})</span>
                       </button>
                     </div>
-                    <div className="sync-strip-summary tabular">
-                      {syncCounts.onlineOnlyCount > 0 ? (
-                        <>
-                          <Cloud size={13} aria-hidden="true" className="sync-strip-cloud" />
-                          <span>
-                            {syncCounts.onlineOnlyBytes > 0
-                              ? `${formatBytes(syncCounts.onlineOnlyBytes)} online-only (0 B local on Macs)`
-                              : `${syncCounts.onlineOnlyCount} online-only (0 B local on Macs)`}
-                          </span>
-                        </>
-                      ) : (
-                        <span>All items sync offline to Macs</span>
-                      )}
+                    <div className="sync-strip-right">
+                      <div className="sync-strip-summary tabular">
+                        {syncCounts.onlineOnlyCount > 0 ? (
+                          <>
+                            <Cloud size={13} aria-hidden="true" className="sync-strip-cloud" />
+                            <span>
+                              {syncCounts.onlineOnlyBytes > 0
+                                ? `${formatBytes(syncCounts.onlineOnlyBytes)} online-only (0 B local on Macs)`
+                                : `${syncCounts.onlineOnlyCount} online-only (0 B local on Macs)`}
+                            </span>
+                          </>
+                        ) : (
+                          <span>All items sync offline to Macs</span>
+                        )}
+                      </div>
+                      <div className="view-mode-toggle" role="group" aria-label="View mode">
+                        <button
+                          type="button"
+                          className={`view-mode-btn${viewMode === 'list' ? ' active' : ''}`}
+                          aria-pressed={viewMode === 'list'}
+                          aria-label="List view"
+                          title="List view"
+                          onClick={() => changeViewMode('list')}
+                        >
+                          <List size={14} />
+                        </button>
+                        <button
+                          type="button"
+                          className={`view-mode-btn${viewMode === 'grid' ? ' active' : ''}`}
+                          aria-pressed={viewMode === 'grid'}
+                          aria-label="Grid gallery view"
+                          title="Grid gallery view"
+                          data-view-grid
+                          onClick={() => changeViewMode('grid')}
+                        >
+                          <LayoutGrid size={14} />
+                        </button>
+                      </div>
                     </div>
                   </div>
                 )}
@@ -617,6 +673,7 @@ export function Workspace({
                   selectedPath={selected?.path ?? null}
                   busySyncPath={busySyncPath}
                   sort={sort}
+                  viewMode={viewMode}
                   loading={online && loadingFolder}
                   error={online ? folderError : null}
                   cached={cachedItems !== undefined}
@@ -626,6 +683,7 @@ export function Workspace({
                   onSort={changeSort}
                   onSelect={(item) => setSelection(item.path)}
                   onOpen={openItem}
+                  onView={viewItem}
                   onToggleSyncMode={(item, nextMode) => { void changeSyncMode(item, nextMode); }}
                   onDownload={(item) => { void download(item); }}
                   onDelete={openDelete}
@@ -645,6 +703,7 @@ export function Workspace({
                   syncBusy={busySyncPath === selected.path}
                   onClose={() => setSelection(null)}
                   onOpen={openItem}
+                  onView={viewItem}
                   onSetSyncMode={(item, mode) => { void changeSyncMode(item, mode); }}
                   onDownload={(item) => { void download(item); }}
                   onShare={openCreateLink}
@@ -653,6 +712,26 @@ export function Workspace({
                   onApiError={onApiError}
                 />
               )}
+              {viewerPath && (() => {
+                const viewerItem = items.find((entry) => entry.path === viewerPath && entry.type === 'file');
+                if (!viewerItem) return null;
+                return (
+                  <MediaViewer
+                    item={viewerItem}
+                    siblings={items}
+                    online={online}
+                    writable={writable}
+                    onSelect={(next) => {
+                      setSelection(next.path);
+                      setViewerPath(next.path);
+                    }}
+                    onClose={() => setViewerPath(null)}
+                    onDownload={(target) => { void download(target); }}
+                    onShare={openCreateLink}
+                    onApiError={onApiError}
+                  />
+                );
+              })()}
             </>
           )}
           {tab === 'shares' && (

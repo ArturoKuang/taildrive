@@ -174,6 +174,7 @@ final class SyncWorker: @unchecked Sendable {
     private var mirror: LocalMirror
     private let stateFile: URL
     private var checkpoint: Checkpoint
+    private let previewCache = PreviewCache()
     let control = SyncControl()
 
     init(configuration: DriveConfiguration, client: TailDriveFfiClient, stateDirectory: URL? = nil) throws {
@@ -376,6 +377,95 @@ final class SyncWorker: @unchecked Sendable {
 
         for path in current.subtracting(planned) { deliver(.finished(path)) }
         emitSummaries(remote: remote, local: local, deliver: deliver)
+        populateMissingThumbnails(remote: remote, local: local, deliver: deliver)
+    }
+
+    /// Downloads an online-only file into the bounded read-only PreviewCache without modifying
+    /// the 0-byte `.taildrive` placeholder inside `~/TailDrive`.
+    func fetchPreviewFile(
+        stub: PlaceholderStub,
+        deliver: @escaping (SyncUpdate) -> Void
+    ) throws -> URL {
+        if let cached = previewCache.cachedFile(sha256: stub.sha256, filename: stub.name) {
+            return cached
+        }
+        let path = try TailDriveFFI.normalizeDrivePath(raw: stub.path)
+        let files = FileManager.default
+        let tempDir = files.temporaryDirectory.appendingPathComponent("taildrive-preview-stage", isDirectory: true)
+        try files.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let staged = tempDir.appendingPathComponent("\(UUID().uuidString)-\(stub.name)")
+        defer { try? files.removeItem(at: staged) }
+
+        let wasRunning = control.permits()
+        if !wasRunning { control.setRunning(true) }
+        defer { if !wasRunning { control.setRunning(false) } }
+
+        let observer = ProgressReporter(path: path, control: control, deliver: deliver)
+        try client.downloadWithProgress(remotePath: path, destLocalPath: staged.path, observer: observer)
+        deliver(.finished(path))
+        let downloadedSha = (try? TailDriveFFI.hashFileSha256(localPath: staged.path)) ?? stub.sha256
+        let shaToKey = downloadedSha.isEmpty ? stub.sha256 : downloadedSha
+        return try previewCache.install(from: staged, sha256: shaToKey, filename: stub.name)
+    }
+
+    private func populateMissingThumbnails(
+        remote: [String: FileItem],
+        local: [String: LocalEntry],
+        deliver: @escaping (SyncUpdate) -> Void
+    ) {
+        var candidates: [(item: FileItem, sha256: String, stubURL: URL)] = []
+        for path in remote.keys.sorted() {
+            guard let item = remote[path],
+                  item.kind == .file,
+                  item.syncMode == .onlineOnly,
+                  let sha = item.sha256,
+                  local[path]?.materialization == .placeholder,
+                  FinderDecoration.isThumbnailableMedia(name: item.name, mime: item.mime),
+                  let stubURL = try? mirror.placeholderDestination(for: path),
+                  FileManager.default.fileExists(atPath: stubURL.path),
+                  !FinderDecoration.hasThumbnailState(forSha: sha, at: stubURL) else {
+                continue
+            }
+            candidates.append((item, sha, stubURL))
+        }
+        guard !candidates.isEmpty else { return }
+
+        let batchLimit = 64
+        let hasMore = candidates.count > batchLimit
+        let batch = Array(candidates.prefix(batchLimit))
+        let queue = DispatchQueue(label: "com.taildrive.thumbnails", attributes: .concurrent)
+        let limitSem = DispatchSemaphore(value: 4)
+        let group = DispatchGroup()
+
+        for entry in batch {
+            guard control.permits() else { break }
+            limitSem.wait()
+            group.enter()
+            queue.async { [client, control] in
+                defer {
+                    limitSem.signal()
+                    group.leave()
+                }
+                guard control.permits() else { return }
+                do {
+                    let jpeg = try client.fetchThumbnail(path: entry.item.path, size: 256)
+                    if !jpeg.isEmpty {
+                        FinderDecoration.writeThumbnail(jpeg, sha256: entry.sha256, at: entry.stubURL)
+                    }
+                } catch FfiError.Http(415, _, _, _) {
+                    FinderDecoration.markThumbnailUnavailable(sha256: entry.sha256, at: entry.stubURL)
+                } catch FfiError.Http(404, _, _, _) {
+                    // File was removed remotely; ignore until next reconciliation.
+                } catch {
+                    // Transient error or server doesn't support thumbnails yet; retry on next sync.
+                }
+            }
+        }
+        group.wait()
+
+        if hasMore && control.permits() {
+            deliver(.rescan)
+        }
     }
 
     /// Hydrates a single online-only `.taildrive` placeholder on demand and returns the

@@ -727,6 +727,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_taildrive_ffi_checksum_method_taildrivefficlient_download_with_progress(
     ): Int
+    external fun uniffi_taildrive_ffi_checksum_method_taildrivefficlient_fetch_thumbnail(
+    ): Int
     external fun uniffi_taildrive_ffi_checksum_method_taildrivefficlient_health(
     ): Int
     external fun uniffi_taildrive_ffi_checksum_method_taildrivefficlient_list_files(
@@ -782,6 +784,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_taildrive_ffi_fn_method_taildrivefficlient_download_with_progress(`ptr`: Long,`remotePath`: RustBuffer.ByValue,`destLocalPath`: RustBuffer.ByValue,`observer`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
     ): Unit
+    external fun uniffi_taildrive_ffi_fn_method_taildrivefficlient_fetch_thumbnail(`ptr`: Long,`path`: RustBuffer.ByValue,`size`: Int,uniffi_out_err: UniffiRustCallStatus,
+    ): RustBuffer.ByValue
     external fun uniffi_taildrive_ffi_fn_method_taildrivefficlient_health(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
     external fun uniffi_taildrive_ffi_fn_method_taildrivefficlient_list_files(`ptr`: Long,`path`: RustBuffer.ByValue,`cursor`: RustBuffer.ByValue,`limit`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
@@ -980,6 +984,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_taildrive_ffi_checksum_method_taildrivefficlient_download_with_progress() and 0xFFFF) != 23573) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_taildrive_ffi_checksum_method_taildrivefficlient_fetch_thumbnail() and 0xFFFF) != 63764) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_taildrive_ffi_checksum_method_taildrivefficlient_health() and 0xFFFF) != 43535) {
@@ -1227,6 +1234,29 @@ public object FfiConverterUShort: FfiConverter<UShort, Short> {
 /**
  * @suppress
  */
+public object FfiConverterUInt: FfiConverter<UInt, Int> {
+    override fun lift(value: Int): UInt {
+        return value.toUInt()
+    }
+
+    override fun read(buf: ByteBuffer): UInt {
+        return lift(buf.getInt())
+    }
+
+    override fun lower(value: UInt): Int {
+        return value.toInt()
+    }
+
+    override fun allocationSize(value: UInt) = 4UL
+
+    override fun write(value: UInt, buf: ByteBuffer) {
+        buf.putInt(value.toInt())
+    }
+}
+
+/**
+ * @suppress
+ */
 public object FfiConverterULong: FfiConverter<ULong, Long> {
     override fun lift(value: Long): ULong {
         return value.toULong()
@@ -1324,6 +1354,25 @@ public object FfiConverterString: FfiConverter<String, RustBuffer.ByValue> {
         val byteBuf = toUtf8(value)
         buf.putInt(byteBuf.limit())
         buf.put(byteBuf)
+    }
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
+    override fun read(buf: ByteBuffer): ByteArray {
+        val len = buf.getInt()
+        val byteArr = ByteArray(len)
+        buf.get(byteArr)
+        return byteArr
+    }
+    override fun allocationSize(value: ByteArray): ULong {
+        return 4UL + value.size.toULong()
+    }
+    override fun write(value: ByteArray, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        buf.put(value)
     }
 }
 
@@ -1434,6 +1483,8 @@ public interface TailDriveFfiClientInterface {
     fun `downloadFile`(`remotePath`: kotlin.String, `destLocalPath`: kotlin.String)
 
     fun `downloadWithProgress`(`remotePath`: kotlin.String, `destLocalPath`: kotlin.String, `observer`: TransferObserver?)
+
+    fun `fetchThumbnail`(`path`: kotlin.String, `size`: kotlin.UInt): kotlin.ByteArray
 
     fun `health`(): HealthResponse
 
@@ -1639,6 +1690,22 @@ open class TailDriveFfiClient: Disposable, AutoCloseable, TailDriveFfiClientInte
 }
     }
 
+
+
+
+    @Throws(FfiException::class)override fun `fetchThumbnail`(`path`: kotlin.String, `size`: kotlin.UInt): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_taildrive_ffi_fn_method_taildrivefficlient_fetch_thumbnail(
+        it,
+
+        FfiConverterString.lower(`path`),
+        FfiConverterUInt.lower(`size`),_status)
+}
+    }
+    )
+    }
 
 
 

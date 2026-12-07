@@ -38,6 +38,7 @@ pub(crate) fn router(app: App) -> Router {
         .route("/health", get(health))
         .route("/files", get(list_files).put(put_file).delete(delete_file))
         .route("/files/content", get(get_content))
+        .route("/files/thumbnail", get(get_thumbnail))
         .route("/files/sync-mode", put(set_sync_mode))
         .route("/folders", post(create_folder))
         .route("/uploads", post(init_upload))
@@ -340,6 +341,25 @@ async fn delete_file(
         }
     }
     Ok(Json(app.state.drive.delete(path, recursive).await?))
+}
+
+#[derive(Deserialize)]
+struct ThumbnailQuery {
+    path: String,
+    size: Option<u32>,
+}
+
+async fn get_thumbnail(
+    State(app): State<App>,
+    query: Result<Query<ThumbnailQuery>, QueryRejection>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let Query(query) = query.map_err(|error| ApiError::bad(error.body_text()))?;
+    let path = parse_path(&query.path)?;
+    app.state
+        .thumbnails
+        .serve_response(&app.state.drive, path, query.size, &headers)
+        .await
 }
 
 async fn set_sync_mode(

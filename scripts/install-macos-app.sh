@@ -55,6 +55,10 @@ if ! mv "$tmp_dir/extracted/TailDrive.app" "$target_app" 2>/dev/null; then
 fi
 rm -rf "$backup_app"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$target_app" >/dev/null 2>&1 || true
+if [ -d "$target_app/Contents/PlugIns/TailDriveThumbnailExtension.appex" ]; then
+    /usr/bin/pluginkit -a "$target_app/Contents/PlugIns/TailDriveThumbnailExtension.appex" >/dev/null 2>&1 || true
+    /usr/bin/pluginkit -e use -i com.taildrive.macos.thumbnail >/dev/null 2>&1 || true
+fi
 
 echo "Installed TailDrive ${version} -> ${target_app}"
 if [ "${TAILDRIVE_NO_LAUNCH:-0}" != "1" ]; then

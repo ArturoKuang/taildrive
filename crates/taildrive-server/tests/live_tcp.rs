@@ -1414,3 +1414,78 @@ async fn static_web_ui_sets_no_cache_on_html_and_immutable_on_assets() {
 
     server.stop().await;
 }
+
+#[tokio::test]
+async fn thumbnail_endpoint_generates_caches_and_rejects_non_media() {
+    let dir = TempDir::new().unwrap();
+    let server = Server::start(config(&dir, 4 * 1024 * 1024), None).await;
+    let client = server.typed();
+
+    let mut png_bytes = std::io::Cursor::new(Vec::new());
+    let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+        320,
+        160,
+        image::Rgb([18, 120, 210]),
+    ));
+    img.write_to(&mut png_bytes, image::ImageFormat::Png)
+        .unwrap();
+    client
+        .put_file(
+            "s23/photo.png",
+            UploadBody::from_bytes(Bytes::from(png_bytes.into_inner())),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    put(&client, "s23/note.txt", b"hello world").await;
+
+    let thumb = client.fetch_thumbnail("s23/photo.png", 256).await.unwrap();
+    assert!(thumb.len() > 20);
+    assert_eq!(&thumb[..2], &[0xff, 0xd8]);
+
+    let resp = server
+        .http
+        .get(server.url("/v1/files/thumbnail"))
+        .bearer_auth(TOKEN)
+        .query(&[("path", "s23/photo.png"), ("size", "256")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/jpeg")
+    );
+    let etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_owned();
+
+    let cached = server
+        .http
+        .get(server.url("/v1/files/thumbnail"))
+        .bearer_auth(TOKEN)
+        .query(&[("path", "s23/photo.png"), ("size", "256")])
+        .header(reqwest::header::IF_NONE_MATCH, etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+
+    let unsupported = server
+        .http
+        .get(server.url("/v1/files/thumbnail"))
+        .bearer_auth(TOKEN)
+        .query(&[("path", "s23/note.txt"), ("size", "256")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unsupported.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    server.stop().await;
+}

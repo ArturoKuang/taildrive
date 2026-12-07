@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { Cloud, Copy, Download, File, FolderOpen, HardDrive, Link2, LoaderCircle, Trash2, X } from 'lucide-react';
-import { fetchFileContent } from '../lib/api';
+import { Cloud, Copy, Download, Eye, File, FolderOpen, HardDrive, Link2, LoaderCircle, Trash2, X } from 'lucide-react';
+import { fetchFileContent, getContentUrl, hasStoredToken } from '../lib/api';
 import { formatAbsoluteTime, formatBytes, formatExactBytes, getPreviewKind } from '../lib/format';
 import type { FileItem, SyncMode } from '../types/api';
 
@@ -11,7 +11,7 @@ type Preview =
   | { kind: 'loading' }
   | { kind: 'message'; text: string }
   | { kind: 'text'; text: string; truncated: boolean }
-  | { kind: 'image' | 'pdf'; url: string };
+  | { kind: 'image' | 'video' | 'audio' | 'pdf'; url: string };
 
 function FilePreview({ item, onApiError, online }: {
   item: FileItem;
@@ -22,12 +22,24 @@ function FilePreview({ item, onApiError, online }: {
 
   useEffect(() => {
     const kind = getPreviewKind(item.name, item.mime);
-    if (!online || kind === 'none' || (kind !== 'text' && item.size_bytes > MEDIA_PREVIEW_BYTES)) {
+    const usesToken = hasStoredToken();
+    if (!online || kind === 'none') {
       setPreview({ kind: 'message', text: !online ? 'Preview unavailable offline' : 'Preview unavailable for this file' });
       return;
     }
     if (item.size_bytes === 0) {
       setPreview({ kind: 'message', text: 'This file is empty' });
+      return;
+    }
+
+    // Stream video/audio directly over HTTP Range requests when using Tailscale identity auth.
+    if (!usesToken && (kind === 'video' || kind === 'audio' || kind === 'image')) {
+      setPreview({ kind, url: getContentUrl(item.path) });
+      return;
+    }
+
+    if (kind !== 'text' && item.size_bytes > MEDIA_PREVIEW_BYTES) {
+      setPreview({ kind: 'message', text: 'Click View or Download to open this large file.' });
       return;
     }
 
@@ -46,7 +58,9 @@ function FilePreview({ item, onApiError, online }: {
           const text = await blob.slice(0, TEXT_PREVIEW_BYTES).text();
           if (!controller.signal.aborted) setPreview({ kind, text, truncated });
         } else {
-          const media = kind === 'pdf' ? blob.slice(0, blob.size, 'application/pdf') : blob;
+          const media = kind === 'pdf'
+            ? blob.slice(0, blob.size, 'application/pdf')
+            : (item.mime ? blob.slice(0, blob.size, item.mime) : blob);
           objectUrl = URL.createObjectURL(media);
           setPreview({ kind, url: objectUrl });
         }
@@ -72,6 +86,22 @@ function FilePreview({ item, onApiError, online }: {
           <img src={preview.url} alt={item.name} onError={() => setPreview({ kind: 'message', text: 'Unable to display this image' })} />
         </div>
       )}
+      {preview.kind === 'video' && (
+        <video
+          key={preview.url}
+          className="preview-video"
+          src={preview.url}
+          controls
+          playsInline
+          preload="metadata"
+          onError={() => setPreview({ kind: 'message', text: 'Unable to play this video in browser' })}
+        />
+      )}
+      {preview.kind === 'audio' && (
+        <div className="preview-audio-wrap">
+          <audio key={preview.url} className="preview-audio" src={preview.url} controls preload="metadata" />
+        </div>
+      )}
       {preview.kind === 'pdf' && (
         <object className="preview-pdf" data={preview.url} type="application/pdf" aria-label={`Preview of ${item.name}`}>
           <div className="preview-placeholder">Download this PDF to view it.</div>
@@ -94,6 +124,7 @@ interface InspectorProps {
   syncBusy: boolean;
   onClose: () => void;
   onOpen: (item: FileItem) => void;
+  onView: (item: FileItem) => void;
   onSetSyncMode: (item: FileItem, mode: SyncMode) => void;
   onDownload: (item: FileItem) => void;
   onShare: (item: FileItem) => void;
@@ -103,7 +134,7 @@ interface InspectorProps {
 }
 
 export function Inspector({
-  item, online, writable, syncBusy, onClose, onOpen, onSetSyncMode, onDownload, onShare, onDelete, onCopy, onApiError,
+  item, online, writable, syncBusy, onClose, onOpen, onView, onSetSyncMode, onDownload, onShare, onDelete, onCopy, onApiError,
 }: InspectorProps) {
   const folder = item.type === 'folder';
   const fingerprint = item.sha256;
@@ -130,6 +161,7 @@ export function Inspector({
             <button className="btn full-span" onClick={() => onOpen(item)}><FolderOpen size={14} /> Open Folder</button>
           ) : (
             <>
+              <button className="btn btn-primary full-span" disabled={!online} onClick={() => onView(item)}><Eye size={14} /> View File</button>
               <button className="btn" disabled={!online} onClick={() => onDownload(item)}><Download size={14} /> Download</button>
               <button className="btn" disabled={!writable} onClick={() => onShare(item)}><Link2 size={14} /> Copy Share Link</button>
             </>

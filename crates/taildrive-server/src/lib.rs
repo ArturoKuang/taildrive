@@ -8,6 +8,7 @@ pub mod error;
 pub mod reader;
 pub mod storage;
 mod sync_mode;
+mod thumbnails;
 
 use std::{future::Future, net::SocketAddr, sync::Arc};
 
@@ -37,6 +38,7 @@ struct AppState {
     web_dir: Option<std::path::PathBuf>,
     releases_dir: Option<std::path::PathBuf>,
     reader: Arc<reader::Reader>,
+    thumbnails: Arc<thumbnails::ThumbnailService>,
 }
 
 impl App {
@@ -51,6 +53,7 @@ impl App {
     ) -> StartupResult<Self> {
         let reader = reader::Reader::open(&config, storage.clone()).await?;
         let drive = Drive::new(&config, storage).await?;
+        let thumbnails = Arc::new(thumbnails::ThumbnailService::new(&config.data_dir));
         Ok(Self {
             state: Arc::new(AppState {
                 drive,
@@ -64,6 +67,7 @@ impl App {
                 web_dir: config.web_dir,
                 releases_dir: config.releases_dir,
                 reader,
+                thumbnails,
             }),
         })
     }

@@ -322,6 +322,10 @@ jobs:
           mkdir -p "$bin_dir"
           install -m 755 "$stage/taildrive-server" "$bin_dir/.taildrive-server.new.$$"
           mv "$bin_dir/.taildrive-server.new.$$" "$bin_dir/taildrive-server"
+          if [ -f "$stage/taildrive-media-thumb" ]; then
+            install -m 755 "$stage/taildrive-media-thumb" "$bin_dir/.taildrive-media-thumb.new.$$"
+            mv "$bin_dir/.taildrive-media-thumb.new.$$" "$bin_dir/taildrive-media-thumb"
+          fi
 
           if [ -n "$web_dir" ] && [ -d "$stage/web-dist" ]; then
             parent_web=$(dirname "$web_dir")

@@ -680,6 +680,68 @@ final class TailDriveSyncKitTests: XCTestCase {
             XCTFail("Loopback TailDrive server failed to start: \(try String(contentsOf: log, encoding: .utf8))")
         }
     }
+
+    func testPreviewCacheStoresReadOnlyAndPrunesLRU() throws {
+        try withTemporaryDirectory { root in
+            let cache = PreviewCache(root: root.appendingPathComponent("cache"), maxBytes: 150)
+            let tmp1 = root.appendingPathComponent("a.jpg")
+            let tmp2 = root.appendingPathComponent("b.jpg")
+            try Data(repeating: 0x41, count: 100).write(to: tmp1)
+            try Data(repeating: 0x42, count: 100).write(to: tmp2)
+
+            let sha1 = String(repeating: "a", count: 64)
+            let sha2 = String(repeating: "b", count: 64)
+
+            let cached1 = try cache.install(from: tmp1, sha256: sha1, filename: "a.jpg")
+            XCTAssertEqual(cache.cachedFile(sha256: sha1, filename: "a.jpg")?.path, cached1.path)
+            let perms = try FileManager.default.attributesOfItem(atPath: cached1.path)[.posixPermissions] as? NSNumber
+            XCTAssertEqual(perms?.intValue, 0o444)
+
+            // Ensure strictly newer mtime before installing second entry over the 150B budget.
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -60)], ofItemAtPath: cached1.path)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -60)], ofItemAtPath: cached1.deletingLastPathComponent().path)
+            let cached2 = try cache.install(from: tmp2, sha256: sha2, filename: "b.jpg")
+            XCTAssertNotNil(cache.cachedFile(sha256: sha2, filename: "b.jpg"))
+            XCTAssertEqual(cached2.lastPathComponent, "b.jpg")
+            XCTAssertNil(cache.cachedFile(sha256: sha1, filename: "a.jpg"))
+        }
+    }
+
+    func testThumbnailXattrPersistsAcrossStubRewrite() throws {
+        try withTemporaryDirectory { root in
+            let sha = String(repeating: "c", count: 64)
+            let stubURL = root.appendingPathComponent("photo.jpg.taildrive")
+            let item = FileItem(
+                id: "f_thumb",
+                name: "photo.jpg",
+                path: "s23/photo.jpg",
+                kind: .file,
+                sizeBytes: 4096,
+                mime: "image/jpeg",
+                sha256: sha,
+                version: 1,
+                etag: "\"v1\"",
+                updatedAt: "2026-12-07T00:00:00Z",
+                syncMode: .onlineOnly,
+                syncModeInherited: true,
+                folderBytes: nil,
+                folderFileCount: nil
+            )
+            let stub = try XCTUnwrap(PlaceholderStub(item: item, server: URL(string: "https://example.ts.net")!))
+            try PlaceholderStub.write(stub, to: stubURL)
+            XCTAssertFalse(FinderDecoration.hasThumbnailState(forSha: sha, at: stubURL))
+
+            let fakeJpeg = Data([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])
+            FinderDecoration.writeThumbnail(fakeJpeg, sha256: sha, at: stubURL)
+            XCTAssertTrue(FinderDecoration.hasThumbnailState(forSha: sha, at: stubURL))
+            XCTAssertEqual(FinderDecoration.readThumbnail(at: stubURL), fakeJpeg)
+
+            // Rewriting the stub with the same sha must preserve the thumbnail xattr.
+            try PlaceholderStub.write(stub, to: stubURL)
+            XCTAssertEqual(FinderDecoration.readThumbnail(at: stubURL), fakeJpeg)
+            XCTAssertEqual((try FileManager.default.attributesOfItem(atPath: stubURL.path)[.size] as? NSNumber)?.int64Value, 0)
+        }
+    }
 }
 
 private final class CancelAfterFirstChunk: TransferObserver {

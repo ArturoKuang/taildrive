@@ -130,6 +130,35 @@ async function requestJson<T>(
   return (await res.json()) as T;
 }
 
+export function hasStoredToken(): boolean {
+  return getStoredToken() !== null;
+}
+
+export function getThumbnailUrl(path: string, size: 128 | 256 | 512 = 256): string {
+  const params = new URLSearchParams({ path, size: String(size) });
+  return `/v1/files/thumbnail?${params.toString()}`;
+}
+
+export function getContentUrl(path: string): string {
+  const params = new URLSearchParams({ path });
+  return `/v1/files/content?${params.toString()}`;
+}
+
+export async function fetchThumbnailBlob(
+  path: string,
+  size: 128 | 256 | 512 = 256,
+  signal?: AbortSignal,
+): Promise<Blob> {
+  const res = await fetch(getThumbnailUrl(path, size), {
+    signal,
+    headers: authHeaders(),
+  });
+  if (!res.ok) {
+    throw await parseErrorResponse(res);
+  }
+  return await res.blob();
+}
+
 export async function probeHealth(tokenOverride?: string | null, signal?: AbortSignal): Promise<HealthResponse> {
   return requestJson<HealthResponse>('/v1/health', { signal }, tokenOverride);
 }
