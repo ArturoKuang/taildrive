@@ -1921,6 +1921,10 @@ data class FileItem (
     var `syncMode`: SyncMode
     ,
     var `syncModeInherited`: kotlin.Boolean
+    ,
+    var `folderBytes`: kotlin.ULong?
+    ,
+    var `folderFileCount`: kotlin.ULong?
 
 ){
 
@@ -1949,6 +1953,8 @@ public object FfiConverterTypeFileItem: FfiConverterRustBuffer<FileItem> {
             FfiConverterString.read(buf),
             FfiConverterTypeSyncMode.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterOptionalULong.read(buf),
+            FfiConverterOptionalULong.read(buf),
         )
     }
 
@@ -1964,7 +1970,9 @@ public object FfiConverterTypeFileItem: FfiConverterRustBuffer<FileItem> {
             FfiConverterOptionalString.allocationSize(value.`etag`) +
             FfiConverterString.allocationSize(value.`updatedAt`) +
             FfiConverterTypeSyncMode.allocationSize(value.`syncMode`) +
-            FfiConverterBoolean.allocationSize(value.`syncModeInherited`)
+            FfiConverterBoolean.allocationSize(value.`syncModeInherited`) +
+            FfiConverterOptionalULong.allocationSize(value.`folderBytes`) +
+            FfiConverterOptionalULong.allocationSize(value.`folderFileCount`)
     )
 
     override fun write(value: FileItem, buf: ByteBuffer) {
@@ -1980,6 +1988,8 @@ public object FfiConverterTypeFileItem: FfiConverterRustBuffer<FileItem> {
             FfiConverterString.write(value.`updatedAt`, buf)
             FfiConverterTypeSyncMode.write(value.`syncMode`, buf)
             FfiConverterBoolean.write(value.`syncModeInherited`, buf)
+            FfiConverterOptionalULong.write(value.`folderBytes`, buf)
+            FfiConverterOptionalULong.write(value.`folderFileCount`, buf)
     }
 }
 

@@ -472,7 +472,11 @@ final class TailDriveSyncKitTests: XCTestCase {
             let stubDiskSize = try XCTUnwrap(
                 (files.attributesOfItem(atPath: vid1BStub.path)[.size] as? NSNumber)?.intValue
             )
-            XCTAssertLessThan(stubDiskSize, 2048)
+            XCTAssertEqual(stubDiskSize, 0)
+            XCTAssertTrue(FinderDecoration.hasOnlineOnlyTag(at: vid1BStub))
+            XCTAssertTrue(FinderDecoration.hasOnlineOnlyTag(at: folderB.appendingPathComponent("s23")))
+            XCTAssertTrue(FinderDecoration.hasOnlineOnlyTag(at: folderB.appendingPathComponent("s23/DCIM")))
+            XCTAssertFalse(FinderDecoration.hasOnlineOnlyTag(at: folderB.appendingPathComponent("SecondBrain")))
 
             let s23Summary = try XCTUnwrap(lastSummaries.first { $0.path == "s23" })
             XCTAssertEqual(s23Summary.syncMode, .onlineOnly)
@@ -513,11 +517,61 @@ final class TailDriveSyncKitTests: XCTestCase {
             XCTAssertFalse(files.fileExists(atPath: vid1B.path))
             XCTAssertTrue(files.fileExists(atPath: vid1BStub.path))
 
-            // Switching Camera Uploads back to Available offline re-downloads the real file on Client B.
+            // Switching Camera Uploads back to Available offline re-downloads the real file on Client B
+            // and clears the Finder Online-only tag on both folder and file.
             _ = try workerB.setSyncMode(path: "Camera Uploads", mode: .offline)
             try workerB.sync { _ in }
             XCTAssertEqual(try Data(contentsOf: photoB), photoData)
             XCTAssertFalse(files.fileExists(atPath: photoBStub.path))
+            XCTAssertFalse(FinderDecoration.hasOnlineOnlyTag(at: folderB.appendingPathComponent("Camera Uploads")))
+            XCTAssertFalse(FinderDecoration.hasOnlineOnlyTag(at: photoB))
+        }
+    }
+
+    func testLegacyBodyJsonPlaceholderUpgradesToZeroByteXattrAndTag() throws {
+        try withTestServer { server, root in
+            let files = FileManager.default
+            let folder = root.appendingPathComponent("client", isDirectory: true)
+            let state = root.appendingPathComponent("state", isDirectory: true)
+            let client = try makeClient(server)
+            let worker = try SyncWorker(
+                configuration: DriveConfiguration(server: server, folder: folder),
+                client: client, stateDirectory: state
+            )
+            worker.control.setRunning(true)
+
+            let camDir = folder.appendingPathComponent("Camera Uploads", isDirectory: true)
+            try files.createDirectory(at: camDir, withIntermediateDirectories: true)
+            let photo = camDir.appendingPathComponent("legacy.jpg")
+            try Data("photo-data".utf8).write(to: photo)
+            try worker.sync { _ in }
+            _ = try client.setSyncMode(path: "Camera Uploads", syncMode: .onlineOnly)
+            try worker.sync { _ in }
+
+            let stubURL = PlaceholderStub.placeholderURL(for: photo)
+            let stub = try XCTUnwrap(PlaceholderStub.read(from: stubURL, expectedPath: "Camera Uploads/legacy.jpg"))
+
+            // Overwrite with a v1 body-JSON placeholder (non-zero size, no xattr, no Finder tag).
+            try files.removeItem(at: stubURL)
+            let legacyBody = try JSONEncoder().encode(stub)
+            try legacyBody.write(to: stubURL)
+            XCTAssertGreaterThan(
+                try XCTUnwrap((files.attributesOfItem(atPath: stubURL.path)[.size] as? NSNumber)?.intValue),
+                0
+            )
+            XCTAssertFalse(FinderDecoration.hasOnlineOnlyTag(at: stubURL))
+
+            // Next sync transparently upgrades it to a 0-byte xattr placeholder with the Online-only Finder tag.
+            try worker.sync { _ in }
+            XCTAssertEqual(
+                try XCTUnwrap((files.attributesOfItem(atPath: stubURL.path)[.size] as? NSNumber)?.intValue),
+                0
+            )
+            XCTAssertTrue(FinderDecoration.hasOnlineOnlyTag(at: stubURL))
+            XCTAssertEqual(
+                PlaceholderStub.read(from: stubURL, expectedPath: "Camera Uploads/legacy.jpg")?.sha256,
+                stub.sha256
+            )
         }
     }
 

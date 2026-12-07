@@ -1,0 +1,182 @@
+import AppKit
+import Foundation
+import UniformTypeIdentifiers
+
+/// Native macOS Finder visual indicators for online-only files and folders.
+///
+/// All operations are idempotent (they check current xattrs before mutating) so
+/// periodic sync cycles never churn inode `ctime` or trigger FSEvents rescan loops.
+public enum FinderDecoration {
+    private static let tagsXattr = "com.apple.metadata:_kMDItemUserTags"
+    private static let commentXattr = "com.apple.metadata:kMDItemFinderComment"
+    private static let iconMarkerXattr = "com.taildrive.folder_icon"
+
+    /// macOS Finder tag `"Online-only"` with Blue label color (color index 4).
+    public static let onlineOnlyTagEntry = "Online-only\n4"
+    public static let onlineOnlyTagName = "Online-only"
+    private static let currentIconMarker = "cloud-v1"
+
+    public static func hasOnlineOnlyTag(at url: URL) -> Bool {
+        readRawTags(at: url).contains { tagName($0) == onlineOnlyTagName }
+    }
+
+    public static func setOnlineOnlyTag(_ enabled: Bool, at url: URL) {
+        let existing = readRawTags(at: url)
+        let hasExact = existing.contains(onlineOnlyTagEntry)
+        let hasAny = existing.contains { tagName($0) == onlineOnlyTagName }
+
+        if enabled {
+            if hasExact { return }
+            var next = existing.filter { tagName($0) != onlineOnlyTagName }
+            next.append(onlineOnlyTagEntry)
+            writeRawTags(next, at: url)
+        } else {
+            if !hasAny { return }
+            let next = existing.filter { tagName($0) != onlineOnlyTagName }
+            if next.isEmpty {
+                removexattr(url.path, tagsXattr, 0)
+            } else {
+                writeRawTags(next, at: url)
+            }
+        }
+    }
+
+    public static func setFinderComment(_ comment: String?, at url: URL) {
+        let current = readFinderComment(at: url)
+        if current == comment { return }
+        guard let comment, !comment.isEmpty else {
+            removexattr(url.path, commentXattr, 0)
+            return
+        }
+        guard let data = try? PropertyListSerialization.data(
+            fromPropertyList: comment, format: .binary, options: 0
+        ) else { return }
+        _ = data.withUnsafeBytes { ptr in
+            setxattr(url.path, commentXattr, ptr.baseAddress, data.count, 0, 0)
+        }
+    }
+
+    public static func setCloudFolderIcon(_ enabled: Bool, at url: URL) {
+        let currentMarker = readStringXattr(iconMarkerXattr, at: url)
+        if enabled {
+            if currentMarker == currentIconMarker { return }
+            let icon = makeCloudFolderIcon()
+            if NSWorkspace.shared.setIcon(icon, forFile: url.path, options: []) {
+                writeStringXattr(currentIconMarker, name: iconMarkerXattr, at: url)
+            }
+        } else {
+            if currentMarker == nil { return }
+            _ = NSWorkspace.shared.setIcon(nil, forFile: url.path, options: [])
+            removexattr(url.path, iconMarkerXattr, 0)
+        }
+    }
+
+    private static func makeCloudFolderIcon() -> NSImage {
+        let size = NSSize(width: 256, height: 256)
+        let base = NSWorkspace.shared.icon(for: .folder)
+        let image = NSImage(size: size)
+        image.lockFocus()
+        defer { image.unlockFocus() }
+
+        base.draw(in: NSRect(origin: .zero, size: size))
+
+        // Crisp circular sky-blue cloud badge in the lower-right quadrant.
+        let badgeDiameter: CGFloat = 104
+        let badgeRect = NSRect(
+            x: size.width - badgeDiameter - 14,
+            y: 22,
+            width: badgeDiameter,
+            height: badgeDiameter
+        )
+        NSColor.white.withAlphaComponent(0.95).setFill()
+        NSBezierPath(ovalIn: badgeRect).fill()
+
+        let innerRect = badgeRect.insetBy(dx: 6, dy: 6)
+        NSColor(calibratedRed: 0.01, green: 0.41, blue: 0.63, alpha: 1.0).setFill()
+        NSBezierPath(ovalIn: innerRect).fill()
+
+        if let symbol = NSImage(
+            systemSymbolName: "icloud.and.arrow.down",
+            accessibilityDescription: "Online-only folder"
+        ) {
+            let config = NSImage.SymbolConfiguration(pointSize: 44, weight: .semibold)
+            let styled = symbol.withSymbolConfiguration(config) ?? symbol
+            let tinted = NSImage(size: styled.size)
+            tinted.lockFocus()
+            NSColor.white.set()
+            let symbolBounds = NSRect(origin: .zero, size: styled.size)
+            styled.draw(in: symbolBounds)
+            symbolBounds.fill(using: .sourceAtop)
+            tinted.unlockFocus()
+
+            let drawRect = NSRect(
+                x: innerRect.midX - styled.size.width / 2,
+                y: innerRect.midY - styled.size.height / 2,
+                width: styled.size.width,
+                height: styled.size.height
+            )
+            tinted.draw(in: drawRect)
+        }
+        return image
+    }
+
+    private static func tagName(_ raw: String) -> String {
+        raw.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? raw
+    }
+
+    private static func readRawTags(at url: URL) -> [String] {
+        guard let data = readDataXattr(tagsXattr, at: url),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil),
+              let tags = plist as? [String] else {
+            return []
+        }
+        return tags
+    }
+
+    private static func writeRawTags(_ tags: [String], at url: URL) {
+        guard let data = try? PropertyListSerialization.data(
+            fromPropertyList: tags, format: .binary, options: 0
+        ) else { return }
+        _ = data.withUnsafeBytes { ptr in
+            setxattr(url.path, tagsXattr, ptr.baseAddress, data.count, 0, 0)
+        }
+    }
+
+    private static func readFinderComment(at url: URL) -> String? {
+        guard let data = readDataXattr(commentXattr, at: url),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil),
+              let text = plist as? String else {
+            return nil
+        }
+        return text
+    }
+
+    static func readDataXattr(_ name: String, at url: URL) -> Data? {
+        let size = getxattr(url.path, name, nil, 0, 0, 0)
+        guard size > 0 else { return nil }
+        var buffer = Data(count: size)
+        let read = buffer.withUnsafeMutableBytes { ptr in
+            getxattr(url.path, name, ptr.baseAddress, size, 0, 0)
+        }
+        guard read == size else { return nil }
+        return buffer
+    }
+
+    static func writeDataXattr(_ data: Data, name: String, at url: URL) throws {
+        let rc = data.withUnsafeBytes { ptr in
+            setxattr(url.path, name, ptr.baseAddress, data.count, 0, 0)
+        }
+        if rc != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+
+    private static func readStringXattr(_ name: String, at url: URL) -> String? {
+        guard let data = readDataXattr(name, at: url) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private static func writeStringXattr(_ value: String, name: String, at url: URL) {
+        try? writeDataXattr(Data(value.utf8), name: name, at: url)
+    }
+}

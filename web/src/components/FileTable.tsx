@@ -115,7 +115,7 @@ export function FileTable({
                         }
                       }}
                     >
-                      <ItemIcon size={16} className={`file-icon${folder ? ' folder' : ''}`} />
+                      <ItemIcon size={16} className={`file-icon${folder ? ' folder' : ''}${onlineOnly ? ' online-only' : ''}`} />
                       <span className="file-name-text" title={item.name}>{item.name}</span>
                       {onlineOnly && (
                         <span className="sync-inline-indicator" aria-hidden="true">
@@ -130,7 +130,18 @@ export function FileTable({
                       <span>{onlineOnly ? 'Online-only' : 'Offline'}</span>
                     </span>
                   </td>
-                  <td className="cell-meta mono tabular" title={folder ? undefined : formatBytes(item.size_bytes)}>{folder ? '—' : formatBytes(item.size_bytes)}</td>
+                  <td
+                    className="cell-meta mono tabular"
+                    title={folder
+                      ? (item.folder_bytes !== undefined
+                        ? `${formatBytes(item.folder_bytes)} across ${(item.folder_file_count ?? 0).toLocaleString()} ${(item.folder_file_count ?? 0) === 1 ? 'file' : 'files'}`
+                        : undefined)
+                      : formatBytes(item.size_bytes)}
+                  >
+                    {folder
+                      ? (item.folder_bytes !== undefined && item.folder_bytes > 0 ? formatBytes(item.folder_bytes) : '—')
+                      : formatBytes(item.size_bytes)}
+                  </td>
                   <td className="cell-meta tabular" title={formatAbsoluteTime(item.updated_at)}>{formatTimestamp(item.updated_at)}</td>
                   <td className="cell-sha" title={item.sha256 ?? undefined}>{item.sha256?.slice(0, 10) ?? '—'}</td>
                   <td>

@@ -54,6 +54,7 @@ if ! mv "$tmp_dir/extracted/TailDrive.app" "$target_app" 2>/dev/null; then
     /usr/bin/ditto "$tmp_dir/extracted/TailDrive.app" "$target_app"
 fi
 rm -rf "$backup_app"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$target_app" >/dev/null 2>&1 || true
 
 echo "Installed TailDrive ${version} -> ${target_app}"
 if [ "${TAILDRIVE_NO_LAUNCH:-0}" != "1" ]; then

@@ -14,6 +14,8 @@ export interface FileItem {
   updated_at: string;
   sync_mode?: SyncMode;
   sync_mode_inherited?: boolean;
+  folder_bytes?: number;
+  folder_file_count?: number;
 }
 
 export interface SetSyncModeRequest {

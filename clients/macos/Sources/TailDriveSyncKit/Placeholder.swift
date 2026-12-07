@@ -1,11 +1,12 @@
 import Foundation
 import TailDriveFFI
 
-/// Compact on-disk placeholder representing an online-only TailDrive file.
+/// Zero-byte APFS placeholder representing an online-only TailDrive file.
 ///
-/// Stored at `<filename>.taildrive` with `hasHiddenExtension = true` so Finder
-/// displays the original filename while scripts/CLI tools never mistake a tiny
-/// JSON stub for a corrupted media file. Double-clicking opens it via TailDrive.app,
+/// Stored as a 0-byte `<filename>.taildrive` file whose JSON metadata lives in the
+/// `com.taildrive.placeholder` extended attribute (occupying **0 data blocks on disk**),
+/// with `hasHiddenExtension = true`, the blue `"Online-only"` Finder tag, and a Finder
+/// Get Info comment showing the real cloud size. Double-clicking opens it via TailDrive.app,
 /// which downloads the real file, verifies SHA-256, removes the stub, and opens the
 /// hydrated file in its default application.
 public struct PlaceholderStub: Codable, Equatable, Sendable {
@@ -13,6 +14,7 @@ public struct PlaceholderStub: Codable, Equatable, Sendable {
     public static let stubType = "taildrive_placeholder"
     public static let fileExtension = "taildrive"
     public static let suffix = "." + fileExtension
+    public static let xattrName = "com.taildrive.placeholder"
     public static let maxStubBytes: Int64 = 16 * 1024
 
     public let version: Int
@@ -85,9 +87,21 @@ public struct PlaceholderStub: Codable, Equatable, Sendable {
               let fileType = attrs[.type] as? FileAttributeType,
               fileType == .typeRegular,
               let size = (attrs[.size] as? NSNumber)?.int64Value,
-              size > 0, size <= maxStubBytes,
-              let data = try? Data(contentsOf: url),
-              let stub = try? JSONDecoder().decode(PlaceholderStub.self, from: data),
+              size >= 0, size <= maxStubBytes else {
+            return nil
+        }
+
+        // Prefer 0-byte APFS xattr storage; fall back to v1 file-body JSON for seamless upgrades.
+        let data: Data
+        if let xattrData = FinderDecoration.readDataXattr(xattrName, at: url), !xattrData.isEmpty {
+            data = xattrData
+        } else if size > 0, let bodyData = try? Data(contentsOf: url) {
+            data = bodyData
+        } else {
+            return nil
+        }
+
+        guard let stub = try? JSONDecoder().decode(PlaceholderStub.self, from: data),
               stub.version == currentVersion,
               stub.type == stubType,
               isValidSha256(stub.sha256),
@@ -100,9 +114,21 @@ public struct PlaceholderStub: Codable, Equatable, Sendable {
         return stub
     }
 
+    /// Returns true if an existing `.taildrive` placeholder still uses legacy non-zero-byte
+    /// body storage or is missing the `"Online-only"` Finder tag.
+    public static func needsFormatOrTagUpgrade(at url: URL) -> Bool {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = (attrs[.size] as? NSNumber)?.int64Value else {
+            return false
+        }
+        if size > 0 { return true }
+        if FinderDecoration.readDataXattr(xattrName, at: url) == nil { return true }
+        return !FinderDecoration.hasOnlineOnlyTag(at: url)
+    }
+
     public static func write(_ stub: PlaceholderStub, to url: URL) throws {
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.outputFormatting = [.sortedKeys]
         let data = try encoder.encode(stub)
         let files = FileManager.default
         let parent = url.deletingLastPathComponent()
@@ -115,11 +141,21 @@ public struct PlaceholderStub: Codable, Equatable, Sendable {
         )
         defer { try? files.removeItem(at: work) }
         let staged = work.appendingPathComponent("stub.taildrive")
-        try data.write(to: staged, options: .atomic)
+        // Write a 0-byte file so APFS allocates ZERO data blocks on disk,
+        // and store the stub payload inside the extended attribute.
+        try Data().write(to: staged, options: .atomic)
+        try FinderDecoration.writeDataXattr(data, name: xattrName, at: staged)
         var rv = URLResourceValues()
         rv.hasHiddenExtension = true
         var mutableStaged = staged
         try? mutableStaged.setResourceValues(rv)
+        FinderDecoration.setOnlineOnlyTag(true, at: staged)
+        let sizeText = ByteCountFormatter.string(fromByteCount: Int64(stub.sizeBytes), countStyle: .file)
+        FinderDecoration.setFinderComment(
+            "Online-only in TailDrive (\(sizeText)) — double-click to download and open",
+            at: staged
+        )
+
         if files.fileExists(atPath: url.path) {
             if rename(staged.path, url.path) != 0 {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)

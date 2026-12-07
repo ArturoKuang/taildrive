@@ -674,6 +674,10 @@
   color: var(--accent-text);
 }
 
+.file-icon.folder.online-only {
+  color: var(--sync-cloud-fg);
+}
+
 .file-name-text {
   font-size: 13px;
   font-weight: 500;
@@ -1712,6 +1716,78 @@
   color: var(--text-secondary);
 }
 
+/* Compact Sync Summary & Filter Strip */
+.sync-strip {
+  padding: 6px 16px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-hairline);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.sync-filter-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.sync-filter-tab {
+  min-height: 28px;
+  padding: 0 9px;
+  border-radius: var(--radius-control);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.sync-filter-tab.active {
+  background: var(--bg-subtle);
+  border-color: var(--border-hairline);
+  color: var(--text-primary);
+}
+
+.sync-strip-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.sync-strip-cloud {
+  color: var(--sync-cloud-fg);
+  flex-shrink: 0;
+}
+
+.folder-sync-bar {
+  padding: 7px 16px;
+  background: var(--sync-cloud-bg);
+  border-bottom: 1px solid var(--sync-cloud-border);
+  color: var(--sync-cloud-fg);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.folder-sync-bar-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
 .shimmer-bar {
   display: block;
 }
@@ -1796,6 +1872,19 @@
   .sort-btn {
     min-height: 44px;
     min-width: 44px;
+  }
+
+  .sync-filter-tab {
+    min-height: 44px;
+    padding: 0 10px;
+  }
+
+  .sync-strip {
+    padding: 6px 12px;
+  }
+
+  .sync-strip-summary {
+    display: none;
   }
 }
 
@@ -1938,6 +2027,11 @@
   }
 
   .sync-segment:hover:not(:disabled):not(.active) {
+    color: var(--text-primary);
+  }
+
+  .sync-filter-tab:hover:not(.active) {
+    background: var(--bg-subtle);
     color: var(--text-primary);
   }
 }

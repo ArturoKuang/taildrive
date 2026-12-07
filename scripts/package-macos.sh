@@ -29,6 +29,7 @@ rm -rf "$app_bundle"
 mkdir -p "$app_bundle/Contents/MacOS" "$app_bundle/Contents/Resources"
 cp "$bin_path/TailDriveApp" "$app_bundle/Contents/MacOS/TailDriveApp"
 chmod 755 "$app_bundle/Contents/MacOS/TailDriveApp"
+swift "$repo_root/scripts/generate-placeholder-icon.swift" "$app_bundle/Contents/Resources/TailDrivePlaceholder.icns"
 
 cat > "$app_bundle/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -68,6 +69,8 @@ cat > "$app_bundle/Contents/Info.plist" <<EOF
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>
+			<key>CFBundleTypeIconFile</key>
+			<string>TailDrivePlaceholder</string>
 			<key>CFBundleTypeName</key>
 			<string>TailDrive Online-Only File</string>
 			<key>CFBundleTypeRole</key>
@@ -80,9 +83,44 @@ cat > "$app_bundle/Contents/Info.plist" <<EOF
 			</array>
 		</dict>
 	</array>
+	<key>NSServices</key>
+	<array>
+		<dict>
+			<key>NSMenuItem</key>
+			<dict>
+				<key>default</key>
+				<string>TailDrive: Make Online-Only</string>
+			</dict>
+			<key>NSMessage</key>
+			<string>makeOnlineOnly</string>
+			<key>NSPortName</key>
+			<string>TailDrive</string>
+			<key>NSSendFileTypes</key>
+			<array>
+				<string>public.item</string>
+			</array>
+		</dict>
+		<dict>
+			<key>NSMenuItem</key>
+			<dict>
+				<key>default</key>
+				<string>TailDrive: Make Available Offline</string>
+			</dict>
+			<key>NSMessage</key>
+			<string>makeAvailableOffline</string>
+			<key>NSPortName</key>
+			<string>TailDrive</string>
+			<key>NSSendFileTypes</key>
+			<array>
+				<string>public.item</string>
+			</array>
+		</dict>
+	</array>
 	<key>UTExportedTypeDeclarations</key>
 	<array>
 		<dict>
+			<key>UTTypeIconFile</key>
+			<string>TailDrivePlaceholder</string>
 			<key>UTTypeIdentifier</key>
 			<string>com.taildrive.placeholder</string>
 			<key>UTTypeDescription</key>
@@ -90,7 +128,7 @@ cat > "$app_bundle/Contents/Info.plist" <<EOF
 			<key>UTTypeConformsTo</key>
 			<array>
 				<string>public.data</string>
-				<string>public.json</string>
+				<string>public.item</string>
 			</array>
 			<key>UTTypeTagSpecification</key>
 			<dict>

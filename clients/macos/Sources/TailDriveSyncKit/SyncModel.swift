@@ -259,6 +259,47 @@ public final class SyncModel: ObservableObject {
         }
     }
 
+    public func setSyncModeForLocalURLs(_ urls: [URL], mode: SyncMode) {
+        guard let worker else {
+            syncError = "Configure your TailDrive server in Preferences first."
+            return
+        }
+        let drivePaths = Array(Set(urls.compactMap { worker.drivePath(forLocalURL: $0) })).sorted()
+        guard !drivePaths.isEmpty else {
+            syncError = "Select files or folders inside \(folder.path(percentEncoded: false))."
+            return
+        }
+        busyFolderPath = drivePaths.first
+        statusNotice = nil
+        syncError = nil
+        queue.async { [weak self] in
+            var updatedCount = 0
+            var lastError: Error?
+            for path in drivePaths {
+                do {
+                    _ = try worker.setSyncMode(path: path, mode: mode)
+                    updatedCount += 1
+                } catch {
+                    lastError = error
+                }
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.worker === worker else { return }
+                self.busyFolderPath = nil
+                if let lastError {
+                    self.record(lastError)
+                }
+                if updatedCount > 0 {
+                    let label = updatedCount == 1 ? (drivePaths.first ?? "Item") : "\(updatedCount) items"
+                    self.statusNotice = mode == .onlineOnly
+                        ? "\(label) set to Online-only — local copies are being replaced with 0 B placeholders."
+                        : "\(label) set to Available offline — downloading full copies."
+                    self.syncNow()
+                }
+            }
+        }
+    }
+
     public func openPlaceholderFiles(_ urls: [URL]) {
         guard let worker else {
             syncError = "Configure your TailDrive server in Preferences before opening online-only files."

@@ -11,6 +11,12 @@ mod sync_mode;
 
 use std::{future::Future, net::SocketAddr, sync::Arc};
 
+use axum::{
+    extract::Request,
+    http::{HeaderValue, header},
+    middleware::{self, Next},
+    response::Response,
+};
 use config::Config;
 use db::StartupResult;
 use drive::Drive;
@@ -65,7 +71,12 @@ impl App {
     pub fn router(&self) -> axum::Router {
         let router = api::router(self.clone());
         match &self.state.web_dir {
-            Some(dir) => router.fallback_service(ServeDir::new(dir)),
+            Some(dir) => {
+                let static_router = axum::Router::new()
+                    .fallback_service(ServeDir::new(dir))
+                    .layer(middleware::from_fn(static_cache_headers));
+                router.fallback_service(static_router)
+            }
             None => router,
         }
     }
@@ -85,4 +96,23 @@ impl App {
         self.state.drive.drain().await;
         result
     }
+}
+
+async fn static_cache_headers(request: Request, next: Next) -> Response {
+    let immutable = request.uri().path().starts_with("/assets/");
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    if immutable {
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=31536000, immutable"),
+        );
+    } else {
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-cache, no-store, must-revalidate"),
+        );
+        headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    }
+    response
 }

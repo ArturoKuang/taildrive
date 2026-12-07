@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import TailDriveFFI
 import TailDriveSyncKit
 
 @main
@@ -63,6 +64,12 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
     }
 
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.servicesProvider = self
+        NSUpdateDynamicServices()
+        registerBundleWithLaunchServicesIfNeeded()
+    }
+
     func application(_ application: NSApplication, open urls: [URL]) {
         let placeholders = urls.filter { $0.pathExtension.lowercased() == PlaceholderStub.fileExtension }
         guard !placeholders.isEmpty else { return }
@@ -70,6 +77,44 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate {
             model.openPlaceholderFiles(placeholders)
         } else {
             Self.pendingURLs.append(contentsOf: placeholders)
+        }
+    }
+
+    @objc func makeOnlineOnly(
+        _ pboard: NSPasteboard,
+        userData: String?,
+        error: AutoreleasingUnsafeMutablePointer<NSString?>
+    ) {
+        applySyncModeService(from: pboard, mode: .onlineOnly)
+    }
+
+    @objc func makeAvailableOffline(
+        _ pboard: NSPasteboard,
+        userData: String?,
+        error: AutoreleasingUnsafeMutablePointer<NSString?>
+    ) {
+        applySyncModeService(from: pboard, mode: .offline)
+    }
+
+    private func applySyncModeService(from pboard: NSPasteboard, mode: SyncMode) {
+        let urls = (pboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+        guard !urls.isEmpty, let model = Self.model else { return }
+        model.setSyncModeForLocalURLs(urls, mode: mode)
+    }
+
+    private func registerBundleWithLaunchServicesIfNeeded() {
+        let bundleURL = Bundle.main.bundleURL
+        guard bundleURL.pathExtension == "app" else { return }
+        let lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+        guard FileManager.default.isExecutableFile(atPath: lsregister) else { return }
+        DispatchQueue.global(qos: .background).async {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: lsregister)
+            process.arguments = ["-f", bundleURL.path]
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try? process.run()
+            process.waitUntilExit()
         }
     }
 }

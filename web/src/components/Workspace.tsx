@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
-import { Upload, X } from 'lucide-react';
+import { Cloud, Upload, X } from 'lucide-react';
 import { useUploadQueue, type QuotaBlockInfo } from '../hooks/useUploadQueue';
 import {
   createFolder, createShare, deleteFile, fetchFileContent, fileContentUrl,
@@ -41,6 +41,7 @@ export function Workspace({
   const [tab, setTab] = useState<NavTab>('drive');
   const [path, setPath] = useState('');
   const [search, setSearch] = useState('');
+  const [syncFilter, setSyncFilter] = useState<'all' | 'offline' | 'online_only'>('all');
   const [sort, setSort] = useState<Sort>({ field: 'name', direction: 'asc' });
   const [selection, setSelection] = useState<string | null>(fixture?.selectedPath ?? null);
   const [folders, setFolders] = useState<Map<string, FileItem[]>>(() =>
@@ -66,16 +67,45 @@ export function Workspace({
   const online = connection === 'connected';
   const writable = online;
   const cachedItems = folders.get(path);
+  const effectiveBytes = (item: FileItem) => (item.type === 'folder' ? (item.folder_bytes ?? 0) : item.size_bytes);
+  const syncCounts = useMemo(() => {
+    const list = cachedItems ?? [];
+    let onlineOnlyCount = 0;
+    let offlineCount = 0;
+    let onlineOnlyBytes = 0;
+    for (const item of list) {
+      if ((item.sync_mode ?? 'offline') === 'online_only') {
+        onlineOnlyCount += 1;
+        onlineOnlyBytes += effectiveBytes(item);
+      } else {
+        offlineCount += 1;
+      }
+    }
+    return { total: list.length, onlineOnlyCount, offlineCount, onlineOnlyBytes };
+  }, [cachedItems]);
+
+  const currentFolderItem = useMemo(() => {
+    if (!path) return null;
+    const parent = parentFolderPath(path);
+    return folders.get(parent)?.find((entry) => entry.path === path) ?? null;
+  }, [folders, path]);
+
   const items = useMemo(() => {
     const query = search.trim().toLocaleLowerCase();
-    return (cachedItems ?? []).filter((item) => item.name.toLocaleLowerCase().includes(query)).sort((a, b) => {
+    return (cachedItems ?? []).filter((item) => {
+      if (query && !item.name.toLocaleLowerCase().includes(query)) return false;
+      const mode = item.sync_mode ?? 'offline';
+      if (syncFilter === 'online_only' && mode !== 'online_only') return false;
+      if (syncFilter === 'offline' && mode !== 'offline') return false;
+      return true;
+    }).sort((a, b) => {
       if (sort.field === 'name' && a.type !== b.type) return a.type === 'folder' ? -1 : 1;
-      const order = sort.field === 'size' ? a.size_bytes - b.size_bytes
+      const order = sort.field === 'size' ? effectiveBytes(a) - effectiveBytes(b)
         : sort.field === 'modified' ? Date.parse(a.updated_at) - Date.parse(b.updated_at)
         : nameOrder.compare(a.name, b.name);
       return (sort.direction === 'asc' ? order : -order) || nameOrder.compare(a.name, b.name);
     });
-  }, [cachedItems, search, sort]);
+  }, [cachedItems, search, syncFilter, sort]);
   const selected = items.find((item) => item.path === selection);
 
   const refreshFolder = () => setFolderRefresh((value) => value + 1);
@@ -86,6 +116,7 @@ export function Workspace({
     setTab('drive');
     setPath('');
     setSearch('');
+    setSyncFilter('all');
     setFolders(fixture.loading ? new Map() : new Map([['', fixture.items]]));
     setSelection(fixture.selectedPath);
     setFolderError(fixture.error);
@@ -210,6 +241,7 @@ export function Workspace({
     if (folder === path) return;
     setPath(folder);
     setSearch('');
+    setSyncFilter('all');
     setSelection(null);
     setFolderError(null);
     setLoadingFolder(online);
@@ -519,6 +551,67 @@ export function Workspace({
                 }}
                 onDrop={drop}
               >
+                {currentFolderItem && (currentFolderItem.sync_mode ?? 'offline') === 'online_only' && (
+                  <div className="folder-sync-bar">
+                    <span className="folder-sync-bar-text">
+                      <Cloud size={14} aria-hidden="true" />
+                      <span>Online-only folder — synced Macs keep 0 B placeholders and download files when opened.</span>
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={!writable || busySyncPath === currentFolderItem.path}
+                      onClick={() => { void changeSyncMode(currentFolderItem, 'offline'); }}
+                    >
+                      Make available offline
+                    </button>
+                  </div>
+                )}
+                {syncCounts.total > 0 && (
+                  <div className="sync-strip">
+                    <div className="sync-filter-tabs" role="group" aria-label="Filter by sync mode">
+                      <button
+                        type="button"
+                        aria-pressed={syncFilter === 'all'}
+                        className={`sync-filter-tab${syncFilter === 'all' ? ' active' : ''}`}
+                        onClick={() => setSyncFilter('all')}
+                      >
+                        All <span className="tabular">({syncCounts.total})</span>
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={syncFilter === 'offline'}
+                        className={`sync-filter-tab${syncFilter === 'offline' ? ' active' : ''}`}
+                        onClick={() => setSyncFilter('offline')}
+                      >
+                        Offline <span className="tabular">({syncCounts.offlineCount})</span>
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={syncFilter === 'online_only'}
+                        data-filter-online-only
+                        className={`sync-filter-tab${syncFilter === 'online_only' ? ' active' : ''}`}
+                        onClick={() => setSyncFilter('online_only')}
+                      >
+                        Online-only <span className="tabular">({syncCounts.onlineOnlyCount})</span>
+                      </button>
+                    </div>
+                    <div className="sync-strip-summary tabular">
+                      {syncCounts.onlineOnlyCount > 0 ? (
+                        <>
+                          <Cloud size={13} aria-hidden="true" className="sync-strip-cloud" />
+                          <span>
+                            {syncCounts.onlineOnlyBytes > 0
+                              ? `${formatBytes(syncCounts.onlineOnlyBytes)} online-only (0 B local on Macs)`
+                              : `${syncCounts.onlineOnlyCount} online-only (0 B local on Macs)`}
+                          </span>
+                        </>
+                      ) : (
+                        <span>All items sync offline to Macs</span>
+                      )}
+                    </div>
+                  </div>
+                )}
                 <FileTable
                   items={items}
                   selectedPath={selected?.path ?? null}
@@ -527,7 +620,7 @@ export function Workspace({
                   loading={online && loadingFolder}
                   error={online ? folderError : null}
                   cached={cachedItems !== undefined}
-                  filtering={Boolean(search.trim())}
+                  filtering={Boolean(search.trim()) || syncFilter !== 'all'}
                   writable={writable}
                   online={online}
                   onSort={changeSort}

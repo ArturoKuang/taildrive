@@ -48,6 +48,10 @@ struct LocalMirror {
 
     init(root: URL) { self.root = root }
 
+    private static func isIgnoredSystemFile(_ name: String) -> Bool {
+        name == ".DS_Store" || name == "Icon\r"
+    }
+
     mutating func scan() throws -> [String: LocalEntry] {
         var entries: [String: LocalEntry] = [:]
         var nextHashes: [String: (FileStamp, String)] = [:]
@@ -57,7 +61,7 @@ struct LocalMirror {
             try requireDirectory(directory)
             for child in try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: []) {
                 let name = child.lastPathComponent
-                if name == ".DS_Store" { continue }
+                if Self.isIgnoredSystemFile(name) { continue }
 
                 var status = stat()
                 if lstat(child.path, &status) != 0 {
@@ -79,7 +83,7 @@ struct LocalMirror {
 
                 let stamp = FileStamp(status)
                 if let logicalName = PlaceholderStub.logicalName(fromPlaceholderName: name),
-                   stamp.size > 0, stamp.size <= PlaceholderStub.maxStubBytes,
+                   stamp.size >= 0, stamp.size <= PlaceholderStub.maxStubBytes,
                    let logicalPath = try? TailDriveFFI.normalizeDrivePath(
                        raw: parent.isEmpty ? logicalName : "\(parent)/\(logicalName)"
                    ) {
@@ -220,6 +224,8 @@ struct LocalMirror {
         } else if rename(staged.path, destination.path) != 0 {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
+        FinderDecoration.setOnlineOnlyTag(false, at: destination)
+        FinderDecoration.setFinderComment(nil, at: destination)
         removeStalePlaceholderIfPresent(at: destination, path: path)
     }
 
@@ -287,7 +293,7 @@ struct LocalMirror {
         try validate(url, expected: expected, path: path)
         if expected.kind == .folder {
             let children = try files.contentsOfDirectory(at: url, includingPropertiesForKeys: [])
-            for child in children where child.lastPathComponent != ".DS_Store" {
+            for child in children where !Self.isIgnoredSystemFile(child.lastPathComponent) {
                 throw SyncError.changed(path)
             }
         }

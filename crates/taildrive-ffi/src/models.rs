@@ -36,6 +36,8 @@ struct FileItem {
     updated_at: String,
     sync_mode: SyncMode,
     sync_mode_inherited: bool,
+    folder_bytes: Option<u64>,
+    folder_file_count: Option<u64>,
 }
 
 #[uniffi::remote(Record)]
