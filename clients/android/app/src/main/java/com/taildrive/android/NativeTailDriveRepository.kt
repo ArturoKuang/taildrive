@@ -5,6 +5,7 @@ import com.taildrive.ffi.FfiException
 import com.taildrive.ffi.FileItem
 import com.taildrive.ffi.FileType
 import com.taildrive.ffi.QuotaInfo
+import com.taildrive.ffi.SyncMode
 import com.taildrive.ffi.TailDriveFfiClient
 import com.taildrive.ffi.TransferObserver
 import java.io.File
@@ -88,6 +89,21 @@ private class NativeTailDriveRepository(
         }
     }
 
+    override suspend fun fetchThumbnail(path: String, size: Int): ByteArray = call {
+        fetchThumbnail(DrivePaths.normalize(path), size.coerceIn(64, 1600).toUInt())
+    }
+
+    override suspend fun createMediaTicket(path: String, ttlSeconds: Long): MediaTicket = call {
+        val res = createMediaTicket(DrivePaths.normalize(path), ttlSeconds.coerceIn(60L, 3600L).toULong())
+        MediaTicket(res.ticket, res.contentUrl, res.previewUrl, res.expiresAt)
+            .absolute(connection.url.toHttpUrl())
+    }
+
+    override suspend fun setSyncMode(path: String, onlineOnly: Boolean): DriveItem = call {
+        val mode = if (onlineOnly) SyncMode.ONLINE_ONLY else SyncMode.OFFLINE
+        setSyncMode(DrivePaths.normalize(path), mode).item.model()
+    }
+
     private suspend fun observer(callback: (TransferProgress) -> Unit): TransferObserver {
         val job = currentCoroutineContext()[Job]
         return object : TransferObserver {
@@ -124,8 +140,18 @@ private class NativeTailDriveRepository(
 }
 
 private fun FileItem.model() = DriveItem(
-    id, name, path, if (kind == FileType.FOLDER) "folder" else "file",
-    sizeBytes.toLong(), mime, sha256, updatedAt,
+    id = id,
+    name = name,
+    path = path,
+    type = if (kind == FileType.FOLDER) "folder" else "file",
+    sizeBytes = sizeBytes.toLong(),
+    mime = mime,
+    sha256 = sha256,
+    updatedAt = updatedAt,
+    syncMode = if (syncMode == SyncMode.ONLINE_ONLY) "online_only" else "offline",
+    syncModeInherited = syncModeInherited,
+    folderBytes = folderBytes?.toLong(),
+    folderFileCount = folderFileCount?.toLong(),
 )
 
 private fun QuotaInfo.model() = Quota(

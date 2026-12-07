@@ -105,6 +105,11 @@ export type PreviewKind = 'image' | 'video' | 'audio' | 'pdf' | 'text' | 'none';
 
 const IMAGE_EXTENSIONS = new Set([
   'png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp', 'ico', 'heic', 'heif', 'tif', 'tiff',
+  'dng', 'cr2', 'nef', 'arw',
+]);
+
+const SERVER_PREVIEW_IMAGE_EXTENSIONS = new Set([
+  'heic', 'heif', 'tif', 'tiff', 'dng', 'cr2', 'nef', 'arw',
 ]);
 
 const VIDEO_EXTENSIONS = new Set([
@@ -128,6 +133,12 @@ function fileExtension(name: string): string {
   const base = lower.split('/').pop() || lower;
   const dot = base.lastIndexOf('.');
   return dot === -1 ? '' : base.slice(dot + 1);
+}
+
+export function needsServerImagePreview(name: string, mime: string | null): boolean {
+  const m = (mime || '').toLowerCase();
+  if (m === 'image/heic' || m === 'image/heif' || m === 'image/tiff') return true;
+  return SERVER_PREVIEW_IMAGE_EXTENSIONS.has(fileExtension(name));
 }
 
 export function isVideoFile(name: string, mime: string | null): boolean {

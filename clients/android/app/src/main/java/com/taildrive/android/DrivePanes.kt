@@ -1,6 +1,8 @@
 package com.taildrive.android
 
+import android.graphics.Bitmap
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -11,6 +13,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -22,23 +25,33 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -55,14 +68,18 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
@@ -100,14 +117,21 @@ internal fun SetupPane(
         ) {
             Text("Connect to your drive", style = MaterialTheme.typography.titleLarge)
             Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = MaterialTheme.shapes.small) {
-                Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp).heightIn(min = 48.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp).heightIn(min = 48.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     StatusDot(network)
-                    Text(when (network) {
-                        NetworkState.Connected -> "Tailscale VPN active"
-                        NetworkState.Disconnected -> "Tailscale disconnected"
-                        NetworkState.Offline -> "No network connection"
-                    }, Modifier.weight(1f), style = MaterialTheme.typography.labelMedium)
+                    Text(
+                        when (network) {
+                            NetworkState.Connected -> "Tailscale VPN active"
+                            NetworkState.Disconnected -> "Tailscale disconnected"
+                            NetworkState.Offline -> "No network connection"
+                        },
+                        Modifier.weight(1f),
+                        style = MaterialTheme.typography.labelMedium,
+                    )
                     if (network != NetworkState.Connected) {
                         TextButton(onClick = openTailscale) { Text("Open Tailscale") }
                     }
@@ -187,67 +211,164 @@ internal fun SetupPane(
 @Composable
 internal fun FilesPane(
     state: BrowserState,
+    offlineIndex: OfflineIndex,
     online: Boolean,
     showSearch: Boolean,
     query: (String) -> Unit,
     sort: (FileSort) -> Unit,
-    open: (String) -> Unit,
-    inspect: (DriveItem) -> Unit,
+    filter: (FilesFilter) -> Unit,
+    openFolder: (String) -> Unit,
+    openFile: (DriveItem, List<DriveItem>) -> Unit,
+    openActions: (DriveItem) -> Unit,
+    clearOffline: () -> Unit,
     refresh: () -> Unit,
     upload: () -> Unit,
+    loadThumbnail: suspend (DriveItem, Int) -> Bitmap?,
 ) {
-    val visible = remember(state.files, state.query, state.sort) {
+    val sourceItems = remember(state.files, state.filter, offlineIndex) {
+        if (state.filter == FilesFilter.Offline) {
+            offlineIndex.entries.values.map { it.item }
+        } else {
+            state.files
+        }
+    }
+    val visible = remember(sourceItems, state.query, state.sort) {
         val order = when (state.sort) {
             FileSort.Name -> compareBy<DriveItem> { it.name.lowercase() }
             FileSort.Largest -> compareByDescending<DriveItem> { it.sizeBytes }.thenBy { it.name.lowercase() }
             FileSort.Modified -> compareByDescending<DriveItem> { it.updatedAt }.thenBy { it.name.lowercase() }
         }
-        state.files.filter { it.name.contains(state.query.trim(), ignoreCase = true) }
+        sourceItems.filter { it.name.contains(state.query.trim(), ignoreCase = true) }
             .sortedWith(compareByDescending<DriveItem> { it.isFolder }.then(order))
     }
+
     Column(Modifier.fillMaxSize()) {
         state.health?.let { QuotaHeader(it) }
         if (showSearch) {
             val focus = remember { FocusRequester() }
             OutlinedTextField(
-                value = state.query, onValueChange = query, placeholder = { Text("Search this folder") },
+                value = state.query, onValueChange = query, placeholder = { Text("Search files") },
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).focusRequester(focus),
                 singleLine = true, keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = { defaultKeyboardAction(ImeAction.Search) }),
             )
             LaunchedEffect(Unit) { focus.requestFocus() }
         }
-        Breadcrumbs(state.path, state.sort, open, sort)
-        state.folderError?.let { failure ->
+
+        // Dropbox-style All / Offline filter strip + Sort selector.
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            FilterChip(
+                selected = state.filter == FilesFilter.All,
+                onClick = { filter(FilesFilter.All) },
+                label = { Text("All") },
+            )
+            FilterChip(
+                selected = state.filter == FilesFilter.Offline,
+                onClick = { filter(FilesFilter.Offline) },
+                label = {
+                    val count = offlineIndex.entries.size
+                    Text(if (count > 0) "Offline ($count)" else "Offline")
+                },
+            )
+            Spacer(Modifier.weight(1f))
+            if (state.filter == FilesFilter.Offline && offlineIndex.entries.isNotEmpty()) {
+                Text(formatSize(offlineIndex.totalBytes), style = monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                TextButton(onClick = clearOffline) { Text("Clear") }
+            }
+        }
+
+        if (state.filter == FilesFilter.All) {
+            Breadcrumbs(state.path, state.sort, openFolder, sort)
+        } else {
+            HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
+        }
+
+        state.folderError?.takeIf { state.filter == FilesFilter.All }?.let { failure ->
             Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(failure, Modifier.weight(1f), color = MaterialTheme.colorScheme.error)
                 TextButton(onClick = refresh) { Text("Retry") }
             }
         }
-        PullToRefreshBox(isRefreshing = state.loading && state.files.isNotEmpty(),
-            onRefresh = refresh, modifier = Modifier.weight(1f)) {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 80.dp),
-            ) {
-                if (state.loading && state.files.isEmpty()) {
-                    items(6) { LoadingRow() }
-                } else if (visible.isEmpty() && state.folderError == null) {
-                    item {
-                        EmptyPane(when {
-                            !online && !state.hasFolderSnapshot -> "No cached files"
-                            state.query.isNotBlank() -> "No matching files"
-                            else -> "This folder is empty"
-                        }) {
-                            if (state.query.isBlank() && online) TextButton(onClick = upload) { Text("Upload first file") }
+
+        PullToRefreshBox(
+            isRefreshing = state.loading && state.files.isNotEmpty() && state.filter == FilesFilter.All,
+            onRefresh = refresh,
+            modifier = Modifier.weight(1f),
+        ) {
+            if (state.gridView && !(state.loading && state.files.isEmpty() && state.filter == FilesFilter.All)) {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(3),
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 84.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (visible.isEmpty() && state.folderError == null) {
+                        item(span = { GridItemSpan(3) }) {
+                            EmptyFolderContent(state, online, upload)
+                        }
+                    } else {
+                        items(visible, key = { it.id }) { item ->
+                            FileGridTile(
+                                item = item,
+                                isPinned = offlineIndex.isPinned(item),
+                                loadThumbnail = loadThumbnail,
+                                onClick = {
+                                    if (item.isFolder) openFolder(item.path)
+                                    else openFile(item, visible)
+                                },
+                                onMore = { openActions(item) },
+                            )
                         }
                     }
-                } else {
-                    items(visible, key = { it.id }) { item ->
-                        FileRow(item, open, inspect)
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 16.dp, end = 12.dp, bottom = 84.dp),
+                ) {
+                    if (state.loading && state.files.isEmpty() && state.filter == FilesFilter.All) {
+                        items(6) { LoadingRow() }
+                    } else if (visible.isEmpty() && state.folderError == null) {
+                        item { EmptyFolderContent(state, online, upload) }
+                    } else {
+                        items(visible, key = { it.id }) { item ->
+                            FileRow(
+                                item = item,
+                                isPinned = offlineIndex.isPinned(item),
+                                isPinning = item.path in state.pinningPaths,
+                                showPathSubtitle = state.filter == FilesFilter.Offline,
+                                loadThumbnail = loadThumbnail,
+                                onOpen = {
+                                    if (item.isFolder) openFolder(item.path)
+                                    else openFile(item, visible)
+                                },
+                                onMore = { openActions(item) },
+                            )
+                        }
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun EmptyFolderContent(state: BrowserState, online: Boolean, upload: () -> Unit) {
+    EmptyPane(
+        when {
+            state.filter == FilesFilter.Offline -> "No offline files yet — tap ⋮ on any file or folder to make it available offline."
+            !online && !state.hasFolderSnapshot -> "No cached files"
+            state.query.isNotBlank() -> "No matching files"
+            else -> "This folder is empty"
+        },
+    ) {
+        if (state.filter == FilesFilter.All && state.query.isBlank() && online) {
+            TextButton(onClick = upload) { Text("Upload first file") }
         }
     }
 }
@@ -264,11 +385,15 @@ private fun QuotaHeader(health: Health) {
     val closeToLimit = quota.status != "ok" || quota.fraction >= .80f
     val capacity = if (quota.remainingBytes <= 0) "Storage limit reached" else "Storage nearly full"
     Surface(color = MaterialTheme.colorScheme.surface) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(health.node, Modifier.weight(1f), style = MaterialTheme.typography.labelMedium,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    health.node, Modifier.weight(1f), style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
                 Text("${formatSize(quota.usedBytes)} / ${formatSize(quota.limitBytes)}", style = monospace)
             }
             LinearProgressIndicator(
@@ -276,8 +401,12 @@ private fun QuotaHeader(health: Health) {
                 trackColor = MaterialTheme.colorScheme.outlineVariant,
                 modifier = Modifier.fillMaxWidth().height(4.dp),
             )
-            if (closeToLimit) Text("$capacity · ${formatSize(quota.remainingBytes)} remaining",
-                style = MaterialTheme.typography.labelSmall, color = color)
+            if (closeToLimit) {
+                Text(
+                    "$capacity · ${formatSize(quota.remainingBytes)} remaining",
+                    style = MaterialTheme.typography.labelSmall, color = color,
+                )
+            }
         }
     }
     HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
@@ -289,17 +418,28 @@ private fun Breadcrumbs(path: String, selected: FileSort, open: (String) -> Unit
     val scroll = rememberScrollState()
     var openSort by remember { mutableStateOf(false) }
     LaunchedEffect(path, scroll.maxValue) { scroll.scrollTo(scroll.maxValue) }
-    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp).height(48.dp),
-        verticalAlignment = Alignment.CenterVertically) {
+    Row(
+        Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp).height(44.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Row(Modifier.weight(1f).horizontalScroll(scroll), verticalAlignment = Alignment.CenterVertically) {
-            Text("My Drive", Modifier.clickable(enabled = segments.isNotEmpty()) { open("") }.padding(vertical = 14.dp),
-                style = MaterialTheme.typography.labelMedium)
+            Text(
+                "My Drive",
+                Modifier.clickable(enabled = segments.isNotEmpty()) { open("") }.padding(vertical = 12.dp),
+                style = MaterialTheme.typography.labelMedium,
+            )
             segments.forEachIndexed { index, name ->
-                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(16.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text(name, Modifier.clickable(enabled = index != segments.lastIndex) {
-                    open(segments.take(index + 1).joinToString("/"))
-                }.padding(vertical = 14.dp), style = monospace, maxLines = 1)
+                Icon(
+                    Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(16.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    name,
+                    Modifier.clickable(enabled = index != segments.lastIndex) {
+                        open(segments.take(index + 1).joinToString("/"))
+                    }.padding(vertical = 12.dp),
+                    style = monospace, maxLines = 1,
+                )
             }
         }
         Box {
@@ -321,42 +461,204 @@ private fun Breadcrumbs(path: String, selected: FileSort, open: (String) -> Unit
 }
 
 @Composable
-private fun FileRow(item: DriveItem, open: (String) -> Unit, inspect: (DriveItem) -> Unit) {
+private fun ItemThumbnailBox(
+    item: DriveItem,
+    modifier: Modifier,
+    thumbPx: Int,
+    loadThumbnail: suspend (DriveItem, Int) -> Bitmap?,
+) {
+    val thumbnailable = remember(item.path, item.sha256, item.sizeBytes) { item.isThumbnailable() }
+    val bitmap by produceState<Bitmap?>(initialValue = null, key1 = item.path, key2 = item.sha256, key3 = thumbPx) {
+        value = if (thumbnailable) loadThumbnail(item, thumbPx) else null
+    }
+    val kind = remember(item) { item.mediaKind() }
+
+    Box(
+        modifier = modifier
+            .background(MaterialTheme.colorScheme.surfaceVariant),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (bitmap != null) {
+            Image(
+                bitmap = bitmap!!.asImageBitmap(),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+            if (kind == MediaKind.Video) {
+                Box(
+                    Modifier
+                        .size(26.dp)
+                        .background(Color(0xB30F172A), CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Default.PlayArrow, null, Modifier.size(16.dp), tint = Color.White)
+                }
+            }
+        } else {
+            val iconRes = when {
+                item.isFolder -> R.drawable.ic_folder
+                kind == MediaKind.Audio -> R.drawable.ic_audio
+                else -> R.drawable.ic_file
+            }
+            Icon(
+                painterResource(iconRes),
+                null,
+                Modifier.size(22.dp),
+                tint = if (item.isFolder) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun FileRow(
+    item: DriveItem,
+    isPinned: Boolean,
+    isPinning: Boolean,
+    showPathSubtitle: Boolean,
+    loadThumbnail: suspend (DriveItem, Int) -> Bitmap?,
+    onOpen: () -> Unit,
+    onMore: () -> Unit,
+) {
     Row(
-        Modifier.fillMaxWidth().height(56.dp).clickable {
-            if (item.isFolder) open(item.path) else inspect(item)
-        },
+        Modifier.fillMaxWidth().height(62.dp).clickable(onClick = onOpen),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(painterResource(if (item.isFolder) R.drawable.ic_folder else R.drawable.ic_file), null,
-            Modifier.size(20.dp), tint = if (item.isFolder) MaterialTheme.colorScheme.primary
-            else MaterialTheme.colorScheme.onSurfaceVariant)
-        Column(Modifier.padding(start = 12.dp, end = 8.dp).weight(1f)) {
-            Text(item.name, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
-            Text(formatDate(item.updatedAt), maxLines = 1, style = monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        ItemThumbnailBox(
+            item = item,
+            modifier = Modifier.size(44.dp).clip(RoundedCornerShape(8.dp)),
+            thumbPx = 128,
+            loadThumbnail = loadThumbnail,
+        )
+        Column(Modifier.padding(start = 12.dp, end = 6.dp).weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                Text(
+                    item.name,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (isPinning) {
+                    CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp)
+                } else if (isPinned) {
+                    Icon(
+                        painterResource(R.drawable.ic_offline_pin),
+                        "Available offline",
+                        Modifier.size(14.dp),
+                        tint = LocalDriveColors.current.online,
+                    )
+                } else if (item.isOnlineOnlyOnMac) {
+                    Icon(
+                        painterResource(R.drawable.ic_cloud),
+                        "Online-only on Macs",
+                        Modifier.size(14.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            val sub = if (showPathSubtitle) {
+                "${item.path.substringBeforeLast('/', "My Drive")} · ${formatSize(item.sizeBytes)}"
+            } else if (item.isFolder) {
+                val fb = item.folderBytes
+                if (fb != null && fb > 0) "${formatSize(fb)} · ${formatDate(item.updatedAt)}"
+                else formatDate(item.updatedAt)
+            } else {
+                "${formatSize(item.sizeBytes)} · ${formatDate(item.updatedAt)}"
+            }
+            Text(
+                sub,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                style = monospace,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
-        if (!item.isFolder) Text(formatSize(item.sizeBytes), style = monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        IconButton(onClick = { inspect(item) }) { Icon(Icons.Default.MoreVert, "Actions for ${item.name}", Modifier.size(18.dp)) }
-        if (item.isFolder) Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(16.dp),
-            tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        IconButton(onClick = onMore) {
+            Icon(Icons.Default.MoreVert, "Actions for ${item.name}", Modifier.size(18.dp))
+        }
     }
     HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
 }
 
 @Composable
+private fun FileGridTile(
+    item: DriveItem,
+    isPinned: Boolean,
+    loadThumbnail: suspend (DriveItem, Int) -> Bitmap?,
+    onClick: () -> Unit,
+    onMore: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(Dp.Hairline, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
+    ) {
+        Column {
+            Box(Modifier.fillMaxWidth().aspectRatio(1f)) {
+                ItemThumbnailBox(
+                    item = item,
+                    modifier = Modifier.fillMaxSize(),
+                    thumbPx = 256,
+                    loadThumbnail = loadThumbnail,
+                )
+                if (isPinned) {
+                    Box(
+                        Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(5.dp)
+                            .size(20.dp)
+                            .background(Color.White, CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            painterResource(R.drawable.ic_offline_pin),
+                            "Available offline",
+                            Modifier.size(16.dp),
+                            tint = LocalDriveColors.current.online,
+                        )
+                    }
+                }
+            }
+            Row(
+                Modifier.fillMaxWidth().padding(start = 7.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    item.name,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(onClick = onMore, modifier = Modifier.size(28.dp)) {
+                    Icon(Icons.Default.MoreVert, "Actions for ${item.name}", Modifier.size(15.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun LoadingRow() {
     val alpha by androidx.compose.animation.core.rememberInfiniteTransition(label = "Loading rows").animateFloat(
-        initialValue = 0.45f, targetValue = 0.85f, animationSpec = androidx.compose.animation.core.infiniteRepeatable(
-            androidx.compose.animation.core.tween(680), androidx.compose.animation.core.RepeatMode.Reverse),
+        initialValue = 0.45f, targetValue = 0.85f,
+        animationSpec = androidx.compose.animation.core.infiniteRepeatable(
+            androidx.compose.animation.core.tween(680), androidx.compose.animation.core.RepeatMode.Reverse,
+        ),
         label = "Loading row opacity",
     )
     val neutral = MaterialTheme.colorScheme.outlineVariant.copy(alpha = alpha)
-    Row(Modifier.fillMaxWidth().height(56.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(20.dp).background(neutral, RoundedCornerShape(4.dp)))
+    Row(
+        Modifier.fillMaxWidth().height(62.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(44.dp).background(neutral, RoundedCornerShape(8.dp)))
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Box(Modifier.width(132.dp).height(10.dp).background(neutral, RoundedCornerShape(3.dp)))
-            Box(Modifier.width(76.dp).height(7.dp).background(neutral, RoundedCornerShape(3.dp)))
+            Box(Modifier.width(148.dp).height(11.dp).background(neutral, RoundedCornerShape(3.dp)))
+            Box(Modifier.width(86.dp).height(8.dp).background(neutral, RoundedCornerShape(3.dp)))
         }
     }
     HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
@@ -379,30 +681,42 @@ internal fun BackupPane(
         Surface(
             color = MaterialTheme.colorScheme.surface,
             shape = MaterialTheme.shapes.medium,
-            border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         ) {
             Column(Modifier.fillMaxWidth()) {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp).heightIn(min = 56.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(painterResource(R.drawable.ic_backup), null, Modifier.size(22.dp),
-                        tint = MaterialTheme.colorScheme.primary)
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp).heightIn(min = 56.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        painterResource(R.drawable.ic_backup), null, Modifier.size(22.dp),
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
                     Column(Modifier.weight(1f)) {
                         Text("Camera auto-upload", style = MaterialTheme.typography.titleSmall)
                         Text("DCIM/Camera → Camera Uploads", style = monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    Switch(checked = backup.enabled, onCheckedChange = toggle,
-                        modifier = Modifier.semantics { contentDescription = "Camera auto-upload" })
+                    Switch(
+                        checked = backup.enabled, onCheckedChange = toggle,
+                        modifier = Modifier.semantics { contentDescription = "Camera auto-upload" },
+                    )
                 }
                 HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
                 Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Uploads new photos and videos over unmetered Wi-Fi with Tailscale.",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        "Uploads new photos and videos over unmetered Wi-Fi with Tailscale.",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     if (backup.enabled) {
-                        Text(when {
-                            !permitted -> "Photo and video access required"
-                            network != NetworkState.Connected -> "Waiting for Tailscale"
-                            else -> backup.message ?: "Scheduled"
-                        }, style = MaterialTheme.typography.labelMedium)
+                        Text(
+                            when {
+                                !permitted -> "Photo and video access required"
+                                network != NetworkState.Connected -> "Waiting for Tailscale"
+                                else -> backup.message ?: "Scheduled"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                        )
                         TextButton(onClick = run) { Text(if (permitted) "Back up now" else "Allow access") }
                     }
                 }
@@ -411,7 +725,7 @@ internal fun BackupPane(
         Surface(
             color = MaterialTheme.colorScheme.surface,
             shape = MaterialTheme.shapes.medium,
-            border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         ) {
             Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Free up device storage", style = MaterialTheme.typography.titleSmall)
@@ -430,12 +744,14 @@ internal fun BackupPane(
                         CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
                         Spacer(Modifier.width(8.dp))
                     }
-                    Text(when {
-                        freeUp.scanning -> "Scanning backed-up photos…"
-                        freeUp.deleting -> "Freeing space…"
-                        !permitted -> "Allow access to free up photos"
-                        else -> "Free up backed-up photos"
-                    })
+                    Text(
+                        when {
+                            freeUp.scanning -> "Scanning backed-up photos…"
+                            freeUp.deleting -> "Freeing space…"
+                            !permitted -> "Allow access to free up photos"
+                            else -> "Free up backed-up photos"
+                        },
+                    )
                 }
             }
         }
@@ -448,14 +764,20 @@ internal fun TransfersPane(entries: List<Transfer>, retry: (Transfer) -> Unit, d
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 16.dp)) {
         if (ordered.isEmpty()) item { EmptyPane("No transfers") {} }
         items(ordered, key = { it.id }) { entry ->
-            Column(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(
+                Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(painterResource(R.drawable.ic_transfers), null, Modifier.size(20.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Icon(
+                        painterResource(R.drawable.ic_transfers), null, Modifier.size(20.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     Column(Modifier.weight(1f).padding(start = 10.dp)) {
-                        Text(entry.path.substringAfterLast('/'), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            entry.path.substringAfterLast('/'), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.titleSmall,
+                        )
                         val verb = if (entry.kind == TransferKind.Upload) "Upload" else "Download"
                         val label = when (entry.phase) {
                             TransferPhase.Queued -> "Queued"
@@ -499,69 +821,193 @@ internal fun TransfersPane(entries: List<Transfer>, retry: (Transfer) -> Unit, d
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun FileInspector(
-    preview: PreviewState,
+internal fun FileActionSheet(
+    item: DriveItem,
+    isPinned: Boolean,
+    isPinning: Boolean,
     online: Boolean,
     dismiss: () -> Unit,
-    open: (String) -> Unit,
-    download: (DriveItem) -> Unit,
-    share: (DriveItem) -> Unit,
-    delete: (DriveItem) -> Unit,
+    onToggleOffline: (DriveItem) -> Unit,
+    onOpenWith: (DriveItem) -> Unit,
+    onDownload: (DriveItem) -> Unit,
+    onShare: (DriveItem) -> Unit,
+    onToggleMacSync: (DriveItem, Boolean) -> Unit,
+    onDetails: (DriveItem) -> Unit,
+    onDelete: (DriveItem) -> Unit,
 ) {
-    val item = preview.item
-    ModalBottomSheet(onDismissRequest = dismiss, containerColor = MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(topStart = 10.dp, topEnd = 10.dp)) {
+    ModalBottomSheet(
+        onDismissRequest = dismiss,
+        containerColor = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp),
+    ) {
         Column(
-            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 12.dp),
         ) {
-            Text(item.name, style = MaterialTheme.typography.titleLarge)
-            Text(item.path, style = monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(if (item.isFolder) "Folder · ${formatDate(item.updatedAt)}"
-                else "${formatSize(item.sizeBytes)} · ${formatDate(item.updatedAt)}",
-                style = monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            item.sha256?.let { hash ->
-                SelectionContainer { Text("SHA-256  $hash", style = monospace) }
-            }
-            if (preview.loading) {
-                LinearProgressIndicator(Modifier.fillMaxWidth().height(3.dp))
-            }
-            preview.message?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-            when (val content = preview.content) {
-                is PreviewContent.Text -> Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant, shape = MaterialTheme.shapes.small,
-                ) {
-                    Box(Modifier.fillMaxWidth().heightIn(max = 180.dp).verticalScroll(rememberScrollState()).padding(12.dp)) {
-                        SelectionContainer { Text(content.value, style = monospace) }
-                    }
+            Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                Text(item.name, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                val meta = if (item.isFolder) {
+                    val fb = item.folderBytes
+                    if (fb != null && fb > 0) "Folder · ${formatSize(fb)}" else "Folder"
+                } else {
+                    "${formatSize(item.sizeBytes)} · ${formatDate(item.updatedAt)}"
                 }
-                is PreviewContent.Image -> {
-                    Image(content.bitmap.asImageBitmap(), "Preview of ${item.name}",
-                        Modifier.fillMaxWidth().heightIn(max = 240.dp))
-                    content.caption?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-                }
-                null -> Unit
+                Text(meta, style = monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (item.isFolder) {
-                    TextButton(onClick = { dismiss(); open(item.path) }) { Text("Open folder") }
-                } else {
-                    TextButton(enabled = online, onClick = { download(item) }) { Text("Download") }
-                    TextButton(enabled = online, onClick = { share(item) }) { Text("Create share link") }
+
+            // Dropbox-style per-device Offline toggle right at the top.
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = !isPinning && (online || isPinned)) { onToggleOffline(item) }
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Icon(
+                    painterResource(R.drawable.ic_offline_pin),
+                    null,
+                    Modifier.size(22.dp),
+                    tint = if (isPinned) LocalDriveColors.current.online else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Column(Modifier.weight(1f)) {
+                    Text("Make available offline", style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        if (isPinning) "Downloading offline copy…"
+                        else if (isPinned) "Stored locally on this phone"
+                        else "Online-only on this phone",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
-                Spacer(Modifier.weight(1f))
-                TextButton(enabled = online, onClick = { delete(item) }) { Text("Delete", color =
-                    if (online) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant) }
+                if (isPinning) {
+                    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                } else {
+                    Switch(
+                        checked = isPinned,
+                        enabled = online || isPinned,
+                        onCheckedChange = { onToggleOffline(item) },
+                    )
+                }
             }
+
+            if (!item.isFolder) {
+                SheetActionRow(
+                    label = "Open with…",
+                    enabled = online || isPinned,
+                    icon = { Icon(painterResource(R.drawable.ic_open_in_new), null, Modifier.size(20.dp)) },
+                    onClick = { dismiss(); onOpenWith(item) },
+                )
+                SheetActionRow(
+                    label = "Save copy to device",
+                    enabled = online,
+                    icon = { Icon(painterResource(R.drawable.ic_download), null, Modifier.size(20.dp)) },
+                    onClick = { dismiss(); onDownload(item) },
+                )
+                SheetActionRow(
+                    label = "Copy share link",
+                    enabled = online,
+                    icon = { Icon(Icons.Default.Share, null, Modifier.size(20.dp)) },
+                    onClick = { onShare(item) },
+                )
+            }
+
+            SheetActionRow(
+                label = if (item.isOnlineOnlyOnMac) "Mac sync: Make available offline" else "Mac sync: Make online-only",
+                enabled = online,
+                icon = { Icon(painterResource(R.drawable.ic_cloud), null, Modifier.size(20.dp)) },
+                onClick = { dismiss(); onToggleMacSync(item, !item.isOnlineOnlyOnMac) },
+            )
+            SheetActionRow(
+                label = "File details",
+                enabled = true,
+                icon = { Icon(Icons.Default.Info, null, Modifier.size(20.dp)) },
+                onClick = { onDetails(item) },
+            )
+            HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
+            SheetActionRow(
+                label = "Delete",
+                enabled = online,
+                danger = true,
+                icon = {
+                    Icon(
+                        Icons.Default.Delete, null, Modifier.size(20.dp),
+                        tint = if (online) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                },
+                onClick = { dismiss(); onDelete(item) },
+            )
         }
     }
 }
 
 @Composable
+private fun SheetActionRow(
+    label: String,
+    enabled: Boolean,
+    danger: Boolean = false,
+    icon: @Composable () -> Unit,
+    onClick: () -> Unit,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        icon()
+        Text(
+            label,
+            style = MaterialTheme.typography.bodyLarge,
+            color = when {
+                !enabled -> MaterialTheme.colorScheme.onSurfaceVariant
+                danger -> MaterialTheme.colorScheme.error
+                else -> MaterialTheme.colorScheme.onSurface
+            },
+        )
+    }
+}
+
+@Composable
+internal fun FileDetailsDialog(item: DriveItem, isPinned: Boolean, dismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text(item.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Path", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(item.path, style = monospace)
+                Text(
+                    if (item.isFolder) "Folder · ${formatDate(item.updatedAt)}"
+                    else "${formatSize(item.sizeBytes)} · ${item.mime ?: "File"} · ${formatDate(item.updatedAt)}",
+                    style = monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    "This phone: ${if (isPinned) "Available offline" else "Online-only"}",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text(
+                    "Synced Macs: ${if (item.isOnlineOnlyOnMac) "Online-only" else "Available offline"}",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                item.sha256?.let { hash ->
+                    Text("SHA-256", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    SelectionContainer { Text(hash, style = monospace) }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = dismiss) { Text("Close") } },
+    )
+}
+
+@Composable
 private fun EmptyPane(title: String, action: @Composable () -> Unit) {
     Column(
-        Modifier.fillMaxWidth().padding(vertical = 48.dp),
+        Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 48.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {

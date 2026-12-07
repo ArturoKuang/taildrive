@@ -2,13 +2,9 @@ package com.taildrive.android
 
 import android.app.Application
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.pdf.PdfRenderer
 import android.net.Uri
-import android.os.ParcelFileDescriptor
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import java.io.DataInputStream
 import java.io.File
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
@@ -24,6 +20,7 @@ import kotlinx.coroutines.withContext
 
 internal enum class DriveTab(val title: String) { Files("Files"), Backup("Backup"), Transfers("Transfers") }
 internal enum class FileSort(val label: String) { Name("Name"), Largest("Largest"), Modified("Modified") }
+internal enum class FilesFilter(val label: String) { All("All"), Offline("Offline") }
 
 internal data class UpdateBannerState(
     val currentVersion: String? = null,
@@ -42,6 +39,11 @@ internal data class FreeUpState(
     val message: String? = null,
 )
 
+internal data class ViewerLaunch(
+    val items: List<DriveItem>,
+    val initialPath: String,
+)
+
 internal data class BrowserState(
     val initializing: Boolean = true,
     val editingConnection: Boolean = false,
@@ -54,28 +56,21 @@ internal data class BrowserState(
     val files: List<DriveItem> = emptyList(),
     val query: String = "",
     val sort: FileSort = FileSort.Name,
+    val filter: FilesFilter = FilesFilter.All,
+    val gridView: Boolean = false,
     val loading: Boolean = false,
     val hasFolderSnapshot: Boolean = false,
     val folderError: String? = null,
     val quotaAlert: String? = null,
-    val preview: PreviewState? = null,
+    val actionSheetItem: DriveItem? = null,
+    val detailItem: DriveItem? = null,
+    val viewer: ViewerLaunch? = null,
+    val pinningPaths: Set<String> = emptySet(),
     val share: ShareLink? = null,
     val update: UpdateBannerState = UpdateBannerState(),
     val freeUp: FreeUpState = FreeUpState(),
 ) {
     val showSetup: Boolean get() = !initializing && (connection == null || editingConnection)
-}
-
-internal data class PreviewState(
-    val item: DriveItem,
-    val loading: Boolean = false,
-    val content: PreviewContent? = null,
-    val message: String? = null,
-)
-
-internal sealed interface PreviewContent {
-    data class Text(val value: String) : PreviewContent
-    data class Image(val bitmap: Bitmap, val caption: String? = null) : PreviewContent
 }
 
 internal class DriveViewModel(application: Application) : AndroidViewModel(application) {
@@ -85,10 +80,12 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
     val network = drive.network.state
     val transfers = drive.transfers.entries
     val backups = drive.backup.states
+    val offlineIndices = drive.offline.indices
     private val notices = Channel<String>(Channel.BUFFERED)
     val messages = notices.receiveAsFlow()
+    private val openFileRequests = Channel<Pair<File, DriveItem>>(Channel.BUFFERED)
+    val openExternally = openFileRequests.receiveAsFlow()
     private var browserJob: Job? = null
-    private var previewJob: Job? = null
     private var connectingJob: Job? = null
     private var freeUpJob: Job? = null
 
@@ -96,6 +93,9 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
         viewModelScope.launch {
             try {
                 val existing = drive.activeConnection()
+                if (existing != null) {
+                    withContext(Dispatchers.IO) { drive.offline.load(existing.accountKey) }
+                }
                 mutable.update { it.copy(connection = existing, initializing = false) }
                 if (existing != null) {
                     resumeWork(existing)
@@ -148,7 +148,10 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                 }
                 val health = drive.repositories.open(connection).health()
                 val previous = state.value.connection
-                withContext(Dispatchers.IO) { drive.credentials.save(connection) }
+                withContext(Dispatchers.IO) {
+                    drive.credentials.save(connection)
+                    drive.offline.load(connection.accountKey)
+                }
                 if (previous != null && previous.accountKey != connection.accountKey) {
                     drive.stopBackup(previous.accountKey)
                 }
@@ -166,7 +169,9 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
     }
 
     fun editConnection(error: String? = null) {
-        dismissPreview()
+        closeViewer()
+        dismissActionSheet()
+        dismissDetails()
         freeUpJob?.cancel()
         mutable.update { it.copy(editingConnection = true, setupError = error, freeUp = FreeUpState()) }
     }
@@ -181,18 +186,40 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
         state.value.connection?.let { resumeWork(it) }
     }
 
-    fun tab(tab: DriveTab) {
-        mutable.update { it.copy(tab = tab) }
-    }
+    fun tab(tab: DriveTab) { mutable.update { it.copy(tab = tab) } }
+    fun query(query: String) { mutable.update { it.copy(query = query) } }
+    fun sort(sort: FileSort) { mutable.update { it.copy(sort = sort) } }
+    fun filter(filter: FilesFilter) { mutable.update { it.copy(filter = filter) } }
+    fun toggleGridView() { mutable.update { it.copy(gridView = !it.gridView) } }
 
     fun folder(path: String) {
-        mutable.update { it.copy(tab = DriveTab.Files, path = path, files = emptyList(),
-            query = "", hasFolderSnapshot = false) }
+        mutable.update {
+            it.copy(
+                tab = DriveTab.Files,
+                filter = FilesFilter.All,
+                path = path,
+                files = emptyList(),
+                query = "",
+                hasFolderSnapshot = false,
+            )
+        }
         refresh()
     }
 
-    fun query(query: String) { mutable.update { it.copy(query = query) } }
-    fun sort(sort: FileSort) { mutable.update { it.copy(sort = sort) } }
+    fun openViewer(item: DriveItem, siblings: List<DriveItem>) {
+        if (item.isFolder) {
+            folder(item.path)
+            return
+        }
+        val filesOnly = siblings.filterNot { it.isFolder }.ifEmpty { listOf(item) }
+        mutable.update { it.copy(actionSheetItem = null, viewer = ViewerLaunch(filesOnly, item.path)) }
+    }
+
+    fun closeViewer() { mutable.update { it.copy(viewer = null) } }
+    fun openActionSheet(item: DriveItem) { mutable.update { it.copy(actionSheetItem = item) } }
+    fun dismissActionSheet() { mutable.update { it.copy(actionSheetItem = null) } }
+    fun showDetails(item: DriveItem) { mutable.update { it.copy(actionSheetItem = null, detailItem = item) } }
+    fun dismissDetails() { mutable.update { it.copy(detailItem = null) } }
 
     fun refresh() {
         val connection = state.value.connection ?: return
@@ -228,6 +255,159 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
         }
     }
 
+    suspend fun loadThumbnailBitmap(item: DriveItem, size: Int): Bitmap? {
+        val connection = state.value.connection ?: return null
+        val offlineFile = drive.offline.localFile(connection.accountKey, item)
+        return drive.mediaCache.loadOrFetchBitmap(item, size, offlineFile) {
+            if (drive.network.current() != NetworkState.Connected) {
+                throw DriveFailure("ERR_NO_VPN", "Offline")
+            }
+            drive.repositories.open(connection).fetchThumbnail(item.path, size)
+        }
+    }
+
+    suspend fun resolveStreamUri(item: DriveItem): Uri {
+        val connection = requireConnection()
+        val offlineFile = withContext(Dispatchers.IO) {
+            drive.offline.localFile(connection.accountKey, item)
+                ?: drive.offline.localFileAnyVersion(connection.accountKey, item.path)
+        }
+        if (offlineFile != null) return Uri.fromFile(offlineFile)
+        if (drive.network.current() != NetworkState.Connected) {
+            throw DriveFailure("ERR_NO_VPN", "Connect Tailscale to stream this file.")
+        }
+        val ticket = drive.repositories.open(connection).createMediaTicket(item.path, 900L)
+        return Uri.parse(ticket.contentUrl)
+    }
+
+    suspend fun resolveLocalFile(item: DriveItem): File {
+        val connection = requireConnection()
+        val offlineFile = withContext(Dispatchers.IO) {
+            drive.offline.localFile(connection.accountKey, item)
+                ?: drive.offline.localFileAnyVersion(connection.accountKey, item.path)
+        }
+        return drive.mediaCache.getOrDownloadViewerFile(item, offlineFile) { temp ->
+            if (drive.network.current() != NetworkState.Connected) {
+                throw DriveFailure("ERR_NO_VPN", "Connect Tailscale to load this file.")
+            }
+            drive.repositories.open(connection).download(item.path, temp)
+        }
+    }
+
+    fun openWithExternalApp(item: DriveItem) {
+        if (item.isFolder) return
+        viewModelScope.launch {
+            try {
+                notices.trySend("Preparing ${item.name}…")
+                val file = resolveLocalFile(item)
+                openFileRequests.trySend(file to item)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                showFailure(failure)
+            }
+        }
+    }
+
+    fun toggleOfflinePin(item: DriveItem) {
+        val connection = state.value.connection ?: return
+        if (item.path in state.value.pinningPaths) return
+        val account = connection.accountKey
+        val currentlyPinned = drive.offline.load(account).isPinned(item)
+        if (currentlyPinned) {
+            viewModelScope.launch {
+                withContext(Dispatchers.IO) {
+                    if (item.isFolder) drive.offline.unpinFolder(account, item.path)
+                    else drive.offline.unpinFile(account, item.path)
+                }
+                notices.trySend("Removed ${item.name} from offline storage")
+            }
+            return
+        }
+        viewModelScope.launch {
+            mutable.update { it.copy(pinningPaths = it.pinningPaths + item.path) }
+            try {
+                if (drive.network.current() != NetworkState.Connected) {
+                    throw DriveFailure("ERR_NO_VPN", "Connect Tailscale to download offline copies.")
+                }
+                val repository = drive.repositories.open(connection)
+                if (item.isFolder) {
+                    val filesToPin = collectFolderFiles(repository, item.path)
+                    var saved = 0
+                    for (child in filesToPin) {
+                        downloadAndPinFile(repository, account, child)
+                        saved++
+                    }
+                    withContext(Dispatchers.IO) { drive.offline.markFolderPinned(account, item.path) }
+                    notices.trySend("Made ${item.name} available offline ($saved ${if (saved == 1) "file" else "files"})")
+                } else {
+                    downloadAndPinFile(repository, account, item)
+                    notices.trySend("${item.name} is now available offline")
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                showFailure(failure)
+            } finally {
+                mutable.update { it.copy(pinningPaths = it.pinningPaths - item.path) }
+            }
+        }
+    }
+
+    fun clearOfflineFiles() {
+        val account = state.value.connection?.accountKey ?: return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { drive.offline.clearAccount(account) }
+            notices.trySend("Cleared offline files on this device")
+        }
+    }
+
+    fun setMacSyncMode(item: DriveItem, onlineOnly: Boolean) = action { repository ->
+        val updated = repository.setSyncMode(item.path, onlineOnly)
+        mutable.update { st ->
+            st.copy(
+                files = st.files.map { if (it.path == updated.path) updated else it },
+                actionSheetItem = st.actionSheetItem?.let { if (it.path == updated.path) updated else it },
+                detailItem = st.detailItem?.let { if (it.path == updated.path) updated else it },
+            )
+        }
+        notices.trySend(
+            if (onlineOnly) "${item.name} set to Online-only on Macs"
+            else "${item.name} set to Available offline on Macs",
+        )
+    }
+
+    private suspend fun collectFolderFiles(repository: TailDriveRepository, rootPath: String): List<DriveItem> {
+        val out = mutableListOf<DriveItem>()
+        val queue = ArrayDeque<String>()
+        queue.add(rootPath)
+        while (queue.isNotEmpty()) {
+            val dir = queue.removeFirst()
+            for (child in repository.listAll(dir)) {
+                if (child.isFolder) queue.add(child.path)
+                else out.add(child)
+            }
+        }
+        return out
+    }
+
+    private suspend fun downloadAndPinFile(
+        repository: TailDriveRepository,
+        accountKey: String,
+        item: DriveItem,
+    ) {
+        withContext(Dispatchers.IO) {
+            if (drive.offline.localFile(accountKey, item) != null) return@withContext
+            val tmp = File.createTempFile("pin-", ".part", drive.context.cacheDir)
+            try {
+                repository.download(item.path, tmp)
+                drive.offline.installPinnedFile(accountKey, item, tmp)
+            } finally {
+                tmp.delete()
+            }
+        }
+    }
+
     fun addFolder(parent: String, name: String, onSuccess: () -> Unit) = action {
         it.createFolder(DrivePaths.child(parent, name))
         onSuccess()
@@ -235,16 +415,32 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
     }
 
     fun delete(item: DriveItem) = action {
+        val account = state.value.connection?.accountKey
         val quota = it.delete(item.path, recursive = item.isFolder)
-        mutable.update { state -> state.copy(health = state.health?.copy(quota = quota)) }
-        dismissPreview()
+        if (account != null) {
+            withContext(Dispatchers.IO) {
+                if (item.isFolder) drive.offline.unpinFolder(account, item.path)
+                else drive.offline.unpinFile(account, item.path)
+            }
+        }
+        mutable.update { state ->
+            state.copy(
+                health = state.health?.copy(quota = quota),
+                actionSheetItem = null,
+                detailItem = null,
+                viewer = state.viewer?.let { v ->
+                    val remaining = v.items.filterNot { entry -> entry.path == item.path }
+                    if (remaining.isEmpty()) null else v.copy(items = remaining)
+                },
+            )
+        }
         refresh()
         notices.trySend("Deleted ${item.name}")
     }
 
     fun share(item: DriveItem) = action { repository ->
         val link = repository.share(item.path)
-        mutable.update { it.copy(share = link) }
+        mutable.update { it.copy(actionSheetItem = null, share = link) }
     }
 
     fun dismissShare() { mutable.update { it.copy(share = null) } }
@@ -268,7 +464,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
             drive.transfers.add(connection, uri, item.path, item.mime, TransferKind.Download, item.sizeBytes)
         }
         drive.schedule(task)
-        dismissPreview()
+        dismissActionSheet()
         notices.trySend("Download queued")
     }
 
@@ -347,13 +543,8 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
         }
     }
 
-    fun dismissFreeUp() {
-        mutable.update { it.copy(freeUp = it.freeUp.copy(pending = null, deleting = false)) }
-    }
-
-    fun beginFreeUpDelete() {
-        mutable.update { it.copy(freeUp = it.freeUp.copy(deleting = true)) }
-    }
+    fun dismissFreeUp() { mutable.update { it.copy(freeUp = it.freeUp.copy(pending = null, deleting = false)) } }
+    fun beginFreeUpDelete() { mutable.update { it.copy(freeUp = it.freeUp.copy(deleting = true)) } }
 
     fun onFreeUpDeleteResult(approved: Boolean, batchCount: Int, batchBytes: Long) {
         val current = state.value.freeUp.pending
@@ -418,48 +609,6 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
         }
     }
 
-    fun preview(item: DriveItem) {
-        previewJob?.cancel()
-        mutable.update { it.copy(preview = PreviewState(item)) }
-        if (item.isFolder || item.previewType == null) return
-        if (network.value != NetworkState.Connected || item.sizeBytes > 24L * 1024 * 1024) {
-            mutable.update { state ->
-                state.copy(preview = state.preview?.copy(message = if (network.value == NetworkState.Connected) {
-                    "Download to view files larger than 24 MiB."
-                } else "Connect to TailDrive to preview this file."))
-            }
-            return
-        }
-        previewJob = viewModelScope.launch {
-            mutable.update { it.copy(preview = PreviewState(item, loading = true)) }
-            try {
-                val repository = drive.repositories.open(requireConnection())
-                val content = withContext(Dispatchers.IO) {
-                    val file = File.createTempFile("preview-", ".stage", drive.context.cacheDir)
-                    try {
-                        repository.download(item.path, file)
-                        readPreview(file, item)
-                    } finally {
-                        file.delete()
-                    }
-                }
-                mutable.update {
-                    it.copy(preview = PreviewState(item, content = content,
-                        message = if (content == null) "Preview unavailable for this file." else null))
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                mutable.update { it.copy(preview = PreviewState(item, message = failure.message ?: "Preview unavailable.")) }
-            }
-        }
-    }
-
-    fun dismissPreview() {
-        previewJob?.cancel()
-        mutable.update { it.copy(preview = null) }
-    }
-
     fun dismissQuota() { mutable.update { it.copy(quotaAlert = null) } }
     fun notify(message: String) { notices.trySend(message) }
 
@@ -489,7 +638,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                                 update = UpdateBannerState(
                                     currentVersion = result.current.version,
                                     upToDate = true,
-                                )
+                                ),
                             )
                         }
                     }
@@ -501,7 +650,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                                     availableVersion = result.release.version,
                                     downloadUrl = result.release.downloadUrl,
                                     notes = result.release.notes.ifBlank { null },
-                                )
+                                ),
                             )
                         }
                     }
@@ -514,7 +663,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                         update = it.update.copy(
                             checking = false,
                             error = failure.message ?: "Could not check for updates.",
-                        )
+                        ),
                     )
                 }
             }
@@ -566,47 +715,4 @@ internal fun formatSize(size: Long): String = when {
     size < 1024L * 1024 -> String.format(Locale.getDefault(), "%.1f KiB", size / 1024.0)
     size < 1024L * 1024 * 1024 -> String.format(Locale.getDefault(), "%.1f MiB", size / 1048576.0)
     else -> String.format(Locale.getDefault(), "%.2f GiB", size / 1073741824.0)
-}
-
-private enum class PreviewType { Text, Image, Pdf }
-
-private val DriveItem.previewType: PreviewType? get() = when {
-    mime?.startsWith("image/") == true -> PreviewType.Image
-    mime == "application/pdf" || name.endsWith(".pdf", ignoreCase = true) -> PreviewType.Pdf
-    mime?.startsWith("text/") == true || mime in setOf("application/json", "application/xml") ||
-        name.substringAfterLast('.', "").lowercase() in setOf("txt", "md", "json", "xml", "csv", "rs", "kt", "js", "py") ->
-        PreviewType.Text
-    else -> null
-}
-
-private fun readPreview(file: File, item: DriveItem): PreviewContent? = when (item.previewType) {
-    PreviewType.Text -> file.inputStream().use {
-        val prefix = ByteArray(minOf(file.length(), 32L * 1024).toInt())
-        DataInputStream(it).readFully(prefix)
-        val text = prefix.decodeToString()
-        PreviewContent.Text(text + if (file.length() > 32 * 1024) "\n…" else "")
-    }
-    PreviewType.Image -> {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(file.path, bounds)
-        val options = BitmapFactory.Options()
-        options.inSampleSize = 1
-        while (maxOf(bounds.outWidth, bounds.outHeight) / options.inSampleSize > 1600) {
-            options.inSampleSize *= 2
-        }
-        BitmapFactory.decodeFile(file.path, options)?.let { PreviewContent.Image(it) }
-    }
-    PreviewType.Pdf -> ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
-        PdfRenderer(descriptor).use { renderer ->
-            if (renderer.pageCount == 0) null else renderer.openPage(0).use { page ->
-                val scale = 1200.0 / maxOf(page.width, page.height)
-                val bitmap = Bitmap.createBitmap((page.width * scale).toInt().coerceAtLeast(1),
-                    (page.height * scale).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
-                bitmap.eraseColor(android.graphics.Color.WHITE)
-                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                PreviewContent.Image(bitmap, "Page 1 of ${renderer.pageCount}")
-            }
-        }
-    }
-    null -> null
 }

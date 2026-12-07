@@ -8,6 +8,7 @@ import type {
   InitUploadResponse,
   ListFilesResponse,
   ListSharesResponse,
+  MediaTicketResponse,
   SetSyncModeResponse,
   ShareItem,
   SyncMode,
@@ -134,19 +135,33 @@ export function hasStoredToken(): boolean {
   return getStoredToken() !== null;
 }
 
-export function getThumbnailUrl(path: string, size: 128 | 256 | 512 = 256): string {
+export function getThumbnailUrl(path: string, size: 128 | 256 | 512 | 1600 = 256): string {
   const params = new URLSearchParams({ path, size: String(size) });
   return `/v1/files/thumbnail?${params.toString()}`;
 }
 
-export function getContentUrl(path: string): string {
+export function getContentUrl(path: string, inline = false): string {
   const params = new URLSearchParams({ path });
+  if (inline) params.set('inline', 'true');
   return `/v1/files/content?${params.toString()}`;
+}
+
+export async function createMediaTicket(
+  path: string,
+  ttlSeconds = 900,
+  signal?: AbortSignal,
+): Promise<MediaTicketResponse> {
+  return requestJson<MediaTicketResponse>('/v1/files/media-ticket', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path, ttl_seconds: ttlSeconds }),
+    signal,
+  });
 }
 
 export async function fetchThumbnailBlob(
   path: string,
-  size: 128 | 256 | 512 = 256,
+  size: 128 | 256 | 512 | 1600 = 256,
   signal?: AbortSignal,
 ): Promise<Blob> {
   const res = await fetch(getThumbnailUrl(path, size), {

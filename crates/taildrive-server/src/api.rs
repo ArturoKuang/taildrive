@@ -39,6 +39,7 @@ pub(crate) fn router(app: App) -> Router {
         .route("/files", get(list_files).put(put_file).delete(delete_file))
         .route("/files/content", get(get_content))
         .route("/files/thumbnail", get(get_thumbnail))
+        .route("/files/media-ticket", post(crate::media_ticket::create_media_ticket))
         .route("/files/sync-mode", put(set_sync_mode))
         .route("/folders", post(create_folder))
         .route("/uploads", post(init_upload))
@@ -260,13 +261,22 @@ struct FileQuery {
     path: Option<String>,
     #[serde(default)]
     recursive: bool,
+    #[serde(default)]
+    inline: Option<String>,
 }
 
-fn file_query(query: Result<Query<FileQuery>, QueryRejection>) -> ApiResult<(DrivePath, bool)> {
+fn file_query(
+    query: Result<Query<FileQuery>, QueryRejection>,
+) -> ApiResult<(DrivePath, bool, bool)> {
     let Query(query) = query.map_err(|error| ApiError::bad(error.body_text()))?;
+    let inline = query
+        .inline
+        .as_deref()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     Ok((
         parse_path(query.path.as_deref().unwrap_or_default())?,
         query.recursive,
+        inline,
     ))
 }
 
@@ -276,7 +286,7 @@ async fn put_file(
     headers: HeaderMap,
     body: Body,
 ) -> ApiResult<Response> {
-    let (path, _) = file_query(query)?;
+    let (path, _, _) = file_query(query)?;
     let size = content_length(&headers)?.ok_or_else(|| {
         ApiError::new(
             StatusCode::LENGTH_REQUIRED,
@@ -309,9 +319,9 @@ async fn get_content(
     query: Result<Query<FileQuery>, QueryRejection>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let (path, _) = file_query(query)?;
+    let (path, _, inline) = file_query(query)?;
     let (entry, range, stream) = app.state.drive.open_file(path, &headers).await?;
-    content::download(entry, range, stream)
+    content::download(entry, range, stream, inline)
 }
 
 async fn delete_file(
@@ -319,7 +329,7 @@ async fn delete_file(
     query: Result<Query<FileQuery>, QueryRejection>,
     headers: HeaderMap,
 ) -> ApiResult<Json<taildrive_core::models::DeleteResponse>> {
-    let (path, recursive) = file_query(query)?;
+    let (path, recursive, _) = file_query(query)?;
     let sync_mode_aware = header_text(&headers, CLIENT_CAPABILITIES_HEADER)?.is_some_and(|raw| {
         raw.split(',')
             .any(|cap| cap.trim().eq_ignore_ascii_case(SYNC_MODE_CAPABILITY))
@@ -485,7 +495,7 @@ async fn get_share(
 ) -> ApiResult<Response> {
     let Path(token) = path.map_err(|error| ApiError::bad(error.body_text()))?;
     let (entry, range, stream) = app.state.drive.open_share(token, &headers).await?;
-    content::download(entry, range, stream)
+    content::download(entry, range, stream, false)
 }
 
 fn read_json<T>(payload: Result<Json<T>, JsonRejection>) -> ApiResult<T> {

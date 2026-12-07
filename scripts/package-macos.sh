@@ -91,6 +91,118 @@ cat > "$thumb_appex/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
+# Build and embed the Quick Look Preview Provider extension (Spacebar in Finder) for .taildrive placeholders.
+preview_appex="$app_bundle/Contents/PlugIns/TailDrivePreviewExtension.appex"
+mkdir -p "$preview_appex/Contents/MacOS"
+swiftc -O -parse-as-library \
+    -Xlinker -e -Xlinker _NSExtensionMain \
+    -framework AppKit -framework CoreGraphics -framework Foundation \
+    -framework ImageIO -framework QuickLookUI -framework UniformTypeIdentifiers \
+    "$repo_root/clients/macos/PreviewExtension/PreviewProvider.swift" \
+    -o "$preview_appex/Contents/MacOS/TailDrivePreviewExtension"
+chmod 755 "$preview_appex/Contents/MacOS/TailDrivePreviewExtension"
+
+cat > "$preview_appex/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>TailDrive Quick Look Preview</string>
+	<key>CFBundleExecutable</key>
+	<string>TailDrivePreviewExtension</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.taildrive.macos.preview</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>TailDrivePreviewExtension</string>
+	<key>CFBundlePackageType</key>
+	<string>XPC!</string>
+	<key>CFBundleShortVersionString</key>
+	<string>${base_version}</string>
+	<key>CFBundleSupportedPlatforms</key>
+	<array>
+		<string>MacOSX</string>
+	</array>
+	<key>CFBundleVersion</key>
+	<string>${build_number}</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>NSExtension</key>
+	<dict>
+		<key>NSExtensionAttributes</key>
+		<dict>
+			<key>QLIsDataBasedPreview</key>
+			<true/>
+			<key>QLSupportedContentTypes</key>
+			<array>
+				<string>com.taildrive.placeholder</string>
+			</array>
+		</dict>
+		<key>NSExtensionPointIdentifier</key>
+		<string>com.apple.quicklook.preview</string>
+		<key>NSExtensionPrincipalClass</key>
+		<string>TailDrivePreviewProvider</string>
+	</dict>
+</dict>
+</plist>
+EOF
+
+# Build and embed the Finder Sync Extension (Dropbox-style badges + top-level right-click menu).
+findersync_appex="$app_bundle/Contents/PlugIns/TailDriveFinderSync.appex"
+mkdir -p "$findersync_appex/Contents/MacOS"
+swiftc -O -parse-as-library \
+    -Xlinker -e -Xlinker _NSExtensionMain \
+    -framework AppKit -framework FinderSync -framework Foundation \
+    "$repo_root/clients/macos/FinderSyncExtension/FinderSync.swift" \
+    -o "$findersync_appex/Contents/MacOS/TailDriveFinderSync"
+chmod 755 "$findersync_appex/Contents/MacOS/TailDriveFinderSync"
+
+cat > "$findersync_appex/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>TailDrive Finder Integration</string>
+	<key>CFBundleExecutable</key>
+	<string>TailDriveFinderSync</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.taildrive.macos.findersync</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>TailDriveFinderSync</string>
+	<key>CFBundlePackageType</key>
+	<string>XPC!</string>
+	<key>CFBundleShortVersionString</key>
+	<string>${base_version}</string>
+	<key>CFBundleSupportedPlatforms</key>
+	<array>
+		<string>MacOSX</string>
+	</array>
+	<key>CFBundleVersion</key>
+	<string>${build_number}</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>NSExtension</key>
+	<dict>
+		<key>NSExtensionAttributes</key>
+		<dict/>
+		<key>NSExtensionPointIdentifier</key>
+		<string>com.apple.FinderSync</string>
+		<key>NSExtensionPrincipalClass</key>
+		<string>TailDriveFinderSync</string>
+	</dict>
+</dict>
+</plist>
+EOF
+
 thumb_entitlements=$(mktemp)
 trap 'rm -f "$thumb_entitlements"' EXIT
 cat > "$thumb_entitlements" <<'EOF'
@@ -139,6 +251,19 @@ cat > "$app_bundle/Contents/Info.plist" <<EOF
 	<string>${commit_sha}</string>
 	<key>TailDriveBuiltAt</key>
 	<string>${built_at}</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLName</key>
+			<string>com.taildrive.macos.action</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>taildrive</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>
@@ -217,6 +342,8 @@ cat > "$app_bundle/Contents/Info.plist" <<EOF
 EOF
 
 codesign --force --sign - --entitlements "$thumb_entitlements" "$thumb_appex"
+codesign --force --sign - --entitlements "$thumb_entitlements" "$preview_appex"
+codesign --force --sign - --entitlements "$thumb_entitlements" "$findersync_appex"
 codesign --force --sign - "$app_bundle"
 codesign --verify --deep --strict "$app_bundle"
 

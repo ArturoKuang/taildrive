@@ -42,24 +42,27 @@ struct Checkpoint: Codable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case files, folders, recent, hydratedPaths
+        case files, folders, recent, hydratedPaths, hydratedAt
     }
 
     var files: [String: Version] = [:]
     var folders: Set<String> = []
     var recent: [String] = []
     var hydratedPaths: Set<String> = []
+    var hydratedAt: [String: Date] = [:]
 
     init(
         files: [String: Version] = [:],
         folders: Set<String> = [],
         recent: [String] = [],
-        hydratedPaths: Set<String> = []
+        hydratedPaths: Set<String> = [],
+        hydratedAt: [String: Date] = [:]
     ) {
         self.files = files
         self.folders = folders
         self.recent = recent
         self.hydratedPaths = hydratedPaths
+        self.hydratedAt = hydratedAt
     }
 
     init(from decoder: Decoder) throws {
@@ -67,6 +70,7 @@ struct Checkpoint: Codable {
         files = try container.decodeIfPresent([String: Version].self, forKey: .files) ?? [:]
         recent = try container.decodeIfPresent([String].self, forKey: .recent) ?? []
         hydratedPaths = try container.decodeIfPresent(Set<String>.self, forKey: .hydratedPaths) ?? []
+        hydratedAt = try container.decodeIfPresent([String: Date].self, forKey: .hydratedAt) ?? [:]
         if let decodedFolders = try container.decodeIfPresent(Set<String>.self, forKey: .folders) {
             folders = decodedFolders
         } else {
@@ -99,11 +103,18 @@ struct Checkpoint: Codable {
         folders.remove(path)
         recent.removeAll { $0 == path }
         hydratedPaths.remove(path)
+        hydratedAt.removeValue(forKey: path)
     }
 
     mutating func clearHydrated(under prefix: String) {
+        if prefix.isEmpty {
+            hydratedPaths.removeAll()
+            hydratedAt.removeAll()
+            return
+        }
         let descendantPrefix = prefix + "/"
         hydratedPaths = hydratedPaths.filter { $0 != prefix && !$0.hasPrefix(descendantPrefix) }
+        hydratedAt = hydratedAt.filter { $0.key != prefix && !$0.key.hasPrefix(descendantPrefix) }
     }
 
     mutating func touch(_ path: String) {
@@ -175,9 +186,23 @@ final class SyncWorker: @unchecked Sendable {
     private let stateFile: URL
     private var checkpoint: Checkpoint
     private let previewCache = PreviewCache()
+    private let policyLock = NSLock()
+    private var autoEvictMaxBytes: UInt64
+    private let autoEvictMaxIdleAge: TimeInterval
+    private let autoEvictMinGraceAge: TimeInterval
     let control = SyncControl()
 
-    init(configuration: DriveConfiguration, client: TailDriveFfiClient, stateDirectory: URL? = nil) throws {
+    init(
+        configuration: DriveConfiguration,
+        client: TailDriveFfiClient,
+        stateDirectory: URL? = nil,
+        autoEvictMaxBytes: UInt64 = OnlineOnlyCacheLimit.gb1.rawValue,
+        autoEvictMaxIdleAge: TimeInterval = 7 * 24 * 60 * 60,
+        autoEvictMinGraceAge: TimeInterval = 10 * 60
+    ) throws {
+        self.autoEvictMaxBytes = autoEvictMaxBytes
+        self.autoEvictMaxIdleAge = autoEvictMaxIdleAge
+        self.autoEvictMinGraceAge = autoEvictMinGraceAge
         let files = FileManager.default
         let folder = configuration.folder.standardizedFileURL
         try files.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -372,12 +397,103 @@ final class SyncWorker: @unchecked Sendable {
         }
         if prunedHydrated != checkpoint.hydratedPaths {
             checkpoint.hydratedPaths = prunedHydrated
+            checkpoint.hydratedAt = checkpoint.hydratedAt.filter { prunedHydrated.contains($0.key) }
             try save()
         }
+
+        // Dropbox-style automatic space reclamation: revert idle, verified-synced temporary
+        // copies inside online-only folders back to 0-byte placeholders when over cache budget
+        // or past the idle expiry window.
+        try evictIdleHydratedCopiesIfNeeded(remote: remote, local: &local, deliver: deliver)
 
         for path in current.subtracting(planned) { deliver(.finished(path)) }
         emitSummaries(remote: remote, local: local, deliver: deliver)
         populateMissingThumbnails(remote: remote, local: local, deliver: deliver)
+    }
+
+    func setAutoEvictMaxBytes(_ bytes: UInt64) {
+        policyLock.withLock { autoEvictMaxBytes = bytes }
+    }
+
+    private func evictIdleHydratedCopiesIfNeeded(
+        remote: [String: FileItem],
+        local: inout [String: LocalEntry],
+        deliver: @escaping (SyncUpdate) -> Void
+    ) throws {
+        let maxBytes = policyLock.withLock { autoEvictMaxBytes }
+        guard maxBytes > 0 else { return }
+        let now = Date()
+
+        struct Candidate {
+            let path: String
+            let item: FileItem
+            let localEntry: LocalEntry
+            let lastTouched: Date
+            let bytes: UInt64
+        }
+
+        var candidates: [Candidate] = []
+        var totalHydratedBytes: UInt64 = 0
+
+        for path in checkpoint.hydratedPaths {
+            guard let item = remote[path],
+                  item.kind == .file,
+                  item.syncMode == .onlineOnly,
+                  let remoteHash = item.sha256,
+                  let localEntry = local[path],
+                  localEntry.kind == .file,
+                  localEntry.materialization == .full,
+                  localEntry.sha256 == remoteHash,
+                  let localURL = try? mirror.destination(for: path) else {
+                continue
+            }
+            let (sum, overflow) = totalHydratedBytes.addingReportingOverflow(localEntry.size)
+            totalHydratedBytes = overflow ? UInt64.max : sum
+            let attrs = try? FileManager.default.attributesOfItem(atPath: localURL.path)
+            let mtime = (attrs?[.modificationDate] as? Date) ?? .distantPast
+            let hydratedDate = checkpoint.hydratedAt[path] ?? .distantPast
+            let lastTouched = max(mtime, hydratedDate)
+            candidates.append(Candidate(
+                path: path,
+                item: item,
+                localEntry: localEntry,
+                lastTouched: lastTouched,
+                bytes: localEntry.size
+            ))
+        }
+
+        guard !candidates.isEmpty else { return }
+        candidates.sort { $0.lastTouched < $1.lastTouched }
+
+        let targetBytes = maxBytes * 3 / 4
+        let exceededBudget = totalHydratedBytes > maxBytes
+        var evictedAny = false
+        for candidate in candidates {
+            let age = now.timeIntervalSince(candidate.lastTouched)
+            guard age >= autoEvictMinGraceAge else { continue }
+            let overBudget = exceededBudget && totalHydratedBytes > targetBytes
+            let expired = age >= autoEvictMaxIdleAge
+            guard overBudget || expired else { continue }
+            do {
+                try mirror.writePlaceholder(for: candidate.item, server: serverURL, expected: candidate.localEntry)
+                local[candidate.path] = LocalEntry(
+                    kind: .file,
+                    size: candidate.item.sizeBytes,
+                    sha256: candidate.item.sha256,
+                    materialization: .placeholder
+                )
+                checkpoint.hydratedPaths.remove(candidate.path)
+                checkpoint.hydratedAt.removeValue(forKey: candidate.path)
+                totalHydratedBytes = totalHydratedBytes >= candidate.bytes ? totalHydratedBytes - candidate.bytes : 0
+                evictedAny = true
+                deliver(.finished(candidate.path))
+            } catch {
+                // Skip if file was concurrently modified or busy; never lose user edits.
+            }
+        }
+        if evictedAny {
+            try save()
+        }
     }
 
     /// Downloads an online-only file into the bounded read-only PreviewCache without modifying
@@ -448,7 +564,7 @@ final class SyncWorker: @unchecked Sendable {
                 }
                 guard control.permits() else { return }
                 do {
-                    let jpeg = try client.fetchThumbnail(path: entry.item.path, size: 256)
+                    let jpeg = try client.fetchThumbnail(path: entry.item.path, size: 512)
                     if !jpeg.isEmpty {
                         FinderDecoration.writeThumbnail(jpeg, sha256: entry.sha256, at: entry.stubURL)
                     }
@@ -503,6 +619,7 @@ final class SyncWorker: @unchecked Sendable {
         try downloadAndInstall(item: item, expected: expected, deliver: deliver)
         if item.syncMode == .onlineOnly {
             checkpoint.hydratedPaths.insert(path)
+            checkpoint.hydratedAt[path] = Date()
         }
         checkpoint.record(item)
         checkpoint.touch(path)
@@ -510,6 +627,15 @@ final class SyncWorker: @unchecked Sendable {
         deliver(.finished(path))
         deliver(.recent(checkpoint.recent))
         return target
+    }
+
+    func createShareLink(forDrivePath rawPath: String, expiresInSeconds: UInt64 = 7 * 24 * 60 * 60) throws -> URL {
+        let path = try TailDriveFFI.normalizeDrivePath(raw: rawPath)
+        let share = try client.createShare(path: path, expiresInSeconds: expiresInSeconds)
+        guard let resolved = URL(string: share.url, relativeTo: serverURL)?.absoluteURL else {
+            throw SyncError.message("Server returned an invalid share URL.")
+        }
+        return resolved
     }
 
     func setSyncMode(path: String, mode: SyncMode) throws -> SetSyncModeResponse {

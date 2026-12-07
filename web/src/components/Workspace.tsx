@@ -42,7 +42,6 @@ export function Workspace({
   const [tab, setTab] = useState<NavTab>('drive');
   const [path, setPath] = useState('');
   const [search, setSearch] = useState('');
-  const [syncFilter, setSyncFilter] = useState<'all' | 'offline' | 'online_only'>('all');
   const [viewMode, setViewMode] = useState<ViewMode>(() => {
     try {
       return localStorage.getItem('taildrive_view_mode') === 'grid' ? 'grid' : 'list';
@@ -53,6 +52,7 @@ export function Workspace({
   const [viewerPath, setViewerPath] = useState<string | null>(null);
   const [sort, setSort] = useState<Sort>({ field: 'name', direction: 'asc' });
   const [selection, setSelection] = useState<string | null>(fixture?.selectedPath ?? null);
+  const [inspectedPath, setInspectedPath] = useState<string | null>(fixture?.selectedPath ?? null);
   const [folders, setFolders] = useState<Map<string, FileItem[]>>(() =>
     fixture ? new Map([['', fixture.items]]) : new Map(),
   );
@@ -77,21 +77,6 @@ export function Workspace({
   const writable = online;
   const cachedItems = folders.get(path);
   const effectiveBytes = (item: FileItem) => (item.type === 'folder' ? (item.folder_bytes ?? 0) : item.size_bytes);
-  const syncCounts = useMemo(() => {
-    const list = cachedItems ?? [];
-    let onlineOnlyCount = 0;
-    let offlineCount = 0;
-    let onlineOnlyBytes = 0;
-    for (const item of list) {
-      if ((item.sync_mode ?? 'offline') === 'online_only') {
-        onlineOnlyCount += 1;
-        onlineOnlyBytes += effectiveBytes(item);
-      } else {
-        offlineCount += 1;
-      }
-    }
-    return { total: list.length, onlineOnlyCount, offlineCount, onlineOnlyBytes };
-  }, [cachedItems]);
 
   const currentFolderItem = useMemo(() => {
     if (!path) return null;
@@ -103,9 +88,6 @@ export function Workspace({
     const query = search.trim().toLocaleLowerCase();
     return (cachedItems ?? []).filter((item) => {
       if (query && !item.name.toLocaleLowerCase().includes(query)) return false;
-      const mode = item.sync_mode ?? 'offline';
-      if (syncFilter === 'online_only' && mode !== 'online_only') return false;
-      if (syncFilter === 'offline' && mode !== 'offline') return false;
       return true;
     }).sort((a, b) => {
       if (sort.field === 'name' && a.type !== b.type) return a.type === 'folder' ? -1 : 1;
@@ -114,8 +96,10 @@ export function Workspace({
         : nameOrder.compare(a.name, b.name);
       return (sort.direction === 'asc' ? order : -order) || nameOrder.compare(a.name, b.name);
     });
-  }, [cachedItems, search, syncFilter, sort]);
-  const selected = items.find((item) => item.path === selection);
+  }, [cachedItems, search, sort]);
+
+  const selected = items.find((item) => item.path === selection) ?? null;
+  const inspected = items.find((item) => item.path === inspectedPath) ?? null;
 
   const refreshFolder = () => setFolderRefresh((value) => value + 1);
   const refreshShares = () => setSharesRefresh((value) => value + 1);
@@ -125,9 +109,9 @@ export function Workspace({
     setTab('drive');
     setPath('');
     setSearch('');
-    setSyncFilter('all');
     setFolders(fixture.loading ? new Map() : new Map([['', fixture.items]]));
     setSelection(fixture.selectedPath);
+    setInspectedPath(fixture.selectedPath);
     setFolderError(fixture.error);
     setLoadingFolder(fixture.loading);
   }, [fixture]);
@@ -165,7 +149,7 @@ export function Workspace({
       if (!controller.signal.aborted) setLoadingShares(false);
     });
     return () => controller.abort();
-  }, [tab, online, sharesRefresh, onApiError]);
+  }, [fixture, tab, online, sharesRefresh, onApiError]);
 
   useEffect(() => {
     if (!notice) return;
@@ -205,7 +189,7 @@ export function Workspace({
     const parent = parentFolderPath(item.path);
     setFolders((current) => {
       const before = current.get(parent);
-      return before ? new Map(current).set(parent, [...before.filter(({ path }) => path !== item.path), item]) : current;
+      return before ? new Map(current).set(parent, [...before.filter(({ path: p }) => p !== item.path), item]) : current;
     });
     refreshFolder();
   }
@@ -240,7 +224,7 @@ export function Workspace({
       upsertItem(item);
     },
     onQuotaBlocked: showQuotaBlock,
-    onQueueConflict: (path) => setNotice({ text: `An upload for ${path} is already in the tray.`, tone: 'danger' }),
+    onQueueConflict: (conflictPath) => setNotice({ text: `An upload for ${conflictPath} is already in the tray.`, tone: 'danger' }),
     onChecksumMismatch: (name) => setNotice({ text: `Integrity mismatch for ${name}. The upload was discarded.`, tone: 'danger' }),
     onApiError,
   });
@@ -250,8 +234,8 @@ export function Workspace({
     if (folder === path) return;
     setPath(folder);
     setSearch('');
-    setSyncFilter('all');
     setSelection(null);
+    setInspectedPath(null);
     setViewerPath(null);
     setFolderError(null);
     setLoadingFolder(online);
@@ -267,8 +251,9 @@ export function Workspace({
   }
 
   function openItem(item: FileItem) {
-    if (item.type === 'folder') navigate(item.path);
-    else {
+    if (item.type === 'folder') {
+      navigate(item.path);
+    } else {
       setSelection(item.path);
       setViewerPath(item.path);
     }
@@ -281,6 +266,11 @@ export function Workspace({
     }
     setSelection(item.path);
     setViewerPath(item.path);
+  }
+
+  function inspectItem(item: FileItem) {
+    setSelection(item.path);
+    setInspectedPath(item.path);
   }
 
   function openNewFolder() {
@@ -329,7 +319,9 @@ export function Workspace({
         });
         setShares((current) => current?.filter((share) =>
           share.path !== item.path && !share.path.startsWith(`${item.path}/`)) ?? null);
-        setSelection(null);
+        if (selection === item.path) setSelection(null);
+        if (inspectedPath === item.path) setInspectedPath(null);
+        if (viewerPath === item.path) setViewerPath(null);
         refreshFolder();
         setNotice({ text: `Deleted ${item.name}`, tone: 'ok' });
       },
@@ -359,8 +351,8 @@ export function Workspace({
         </>
       ),
       submit: async (data) => {
-        const path = String(data.get('path') ?? '');
-        const share = await createShare({ path, expires_in_seconds: Number(data.get('expiry')) });
+        const targetPath = String(data.get('path') ?? '');
+        const share = await createShare({ path: targetPath, expires_in_seconds: Number(data.get('expiry')) });
         setShares((current) => [share, ...(current ?? [])]);
         refreshShares();
         return { url: new URL(share.url, window.location.origin).href };
@@ -403,8 +395,8 @@ export function Workspace({
         });
         setNotice({
           text: nextMode === 'online_only'
-            ? `${item.name} set to Online-only — synced Macs will replace local copies with placeholders.`
-            : `${item.name} set to Available offline — synced Macs will keep full local copies.`,
+            ? `${item.name} set to Online-only on Macs.`
+            : `${item.name} set to Available offline on Macs.`,
           tone: 'ok',
         });
         return;
@@ -417,7 +409,6 @@ export function Workspace({
         if (before) {
           next.set(parent, before.map((entry) => (entry.path === updated.path ? updated : entry)));
         }
-        // Invalidate cached descendant folder listings so inherited sync badges refresh.
         for (const key of next.keys()) {
           if (key === updated.path || key.startsWith(`${updated.path}/`)) next.delete(key);
         }
@@ -426,8 +417,8 @@ export function Workspace({
       const countText = item.type === 'folder' && affected_count > 1 ? ` (${affected_count.toLocaleString()} items)` : '';
       setNotice({
         text: nextMode === 'online_only'
-          ? `${item.name} set to Online-only${countText} — synced Macs will replace local copies with placeholders.`
-          : `${item.name} set to Available offline${countText} — synced Macs will keep full local copies.`,
+          ? `${item.name} set to Online-only on Macs${countText}.`
+          : `${item.name} set to Available offline on Macs${countText}.`,
         tone: 'ok',
       });
     } catch (error) {
@@ -491,13 +482,14 @@ export function Workspace({
 
   useEffect(() => {
     function keydown(event: KeyboardEvent) {
-      if (dialog || event.isComposing) return;
+      if (dialog || viewerPath || event.isComposing) return;
       if (event.key === 'Escape') {
         setMobileOpen(false);
         if (document.activeElement === searchInput.current) {
           setSearch('');
           searchInput.current?.blur();
         } else {
+          setInspectedPath(null);
           setSelection(null);
         }
         return;
@@ -566,7 +558,7 @@ export function Workspace({
           onTriggerUpload={() => fileInput.current?.click()}
         />
         <StatusBanner connection={connection} nodeName={health.node} retrying={probing} onRetry={onReconnect} />
-        <div className={`workspace-body${selected ? ' inspector-open' : ''}`}>
+        <div className={`workspace-body${inspected ? ' inspector-open' : ''}`}>
           {tab === 'drive' && (
             <>
               <main
@@ -582,108 +574,89 @@ export function Workspace({
                 }}
                 onDrop={drop}
               >
-                {currentFolderItem && (currentFolderItem.sync_mode ?? 'offline') === 'online_only' && (
-                  <div className="folder-sync-bar">
-                    <span className="folder-sync-bar-text">
-                      <Cloud size={14} aria-hidden="true" />
-                      <span>Online-only folder — synced Macs keep 0 B placeholders and download files when opened.</span>
-                    </span>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      disabled={!writable || busySyncPath === currentFolderItem.path}
-                      onClick={() => { void changeSyncMode(currentFolderItem, 'offline'); }}
-                    >
-                      Make available offline
-                    </button>
+                <div className="folder-toolbar">
+                  <div className="folder-toolbar-left">
+                    {currentFolderItem && (currentFolderItem.sync_mode ?? 'offline') === 'online_only' ? (
+                      <button
+                        type="button"
+                        className="folder-sync-chip"
+                        disabled={!writable || busySyncPath === currentFolderItem.path}
+                        title="Click to switch this folder to Available offline on Macs"
+                        onClick={() => { void changeSyncMode(currentFolderItem, 'offline'); }}
+                      >
+                        <Cloud size={13} aria-hidden="true" />
+                        <span>Online-only on Macs</span>
+                      </button>
+                    ) : (
+                      <span className="folder-count tabular">
+                        {loadingFolder && !cachedItems ? 'Loading…' : `${items.length} ${items.length === 1 ? 'item' : 'items'}`}
+                      </span>
+                    )}
                   </div>
-                )}
-                {syncCounts.total > 0 && (
-                  <div className="sync-strip">
-                    <div className="sync-filter-tabs" role="group" aria-label="Filter by sync mode">
+                  <div className="folder-toolbar-right">
+                    <label className="sort-select-wrap">
+                      <span className="sr-only">Sort files by</span>
+                      <select
+                        className="sort-select"
+                        aria-label="Sort files"
+                        value={`${sort.field}:${sort.direction}`}
+                        onChange={(event) => {
+                          const [field, direction] = event.target.value.split(':') as [SortField, 'asc' | 'desc'];
+                          setSort({ field, direction });
+                        }}
+                      >
+                        <option value="name:asc">Name (A–Z)</option>
+                        <option value="name:desc">Name (Z–A)</option>
+                        <option value="modified:desc">Modified (Newest)</option>
+                        <option value="modified:asc">Modified (Oldest)</option>
+                        <option value="size:desc">Size (Largest)</option>
+                        <option value="size:asc">Size (Smallest)</option>
+                      </select>
+                    </label>
+                    <div className="view-mode-toggle" role="group" aria-label="View mode">
                       <button
                         type="button"
-                        aria-pressed={syncFilter === 'all'}
-                        className={`sync-filter-tab${syncFilter === 'all' ? ' active' : ''}`}
-                        onClick={() => setSyncFilter('all')}
+                        className={`view-mode-btn${viewMode === 'list' ? ' active' : ''}`}
+                        aria-pressed={viewMode === 'list'}
+                        aria-label="List view"
+                        title="List view"
+                        onClick={() => changeViewMode('list')}
                       >
-                        All <span className="tabular">({syncCounts.total})</span>
+                        <List size={14} />
                       </button>
                       <button
                         type="button"
-                        aria-pressed={syncFilter === 'offline'}
-                        className={`sync-filter-tab${syncFilter === 'offline' ? ' active' : ''}`}
-                        onClick={() => setSyncFilter('offline')}
+                        className={`view-mode-btn${viewMode === 'grid' ? ' active' : ''}`}
+                        aria-pressed={viewMode === 'grid'}
+                        aria-label="Grid gallery view"
+                        title="Grid gallery view"
+                        data-view-grid
+                        onClick={() => changeViewMode('grid')}
                       >
-                        Offline <span className="tabular">({syncCounts.offlineCount})</span>
-                      </button>
-                      <button
-                        type="button"
-                        aria-pressed={syncFilter === 'online_only'}
-                        data-filter-online-only
-                        className={`sync-filter-tab${syncFilter === 'online_only' ? ' active' : ''}`}
-                        onClick={() => setSyncFilter('online_only')}
-                      >
-                        Online-only <span className="tabular">({syncCounts.onlineOnlyCount})</span>
+                        <LayoutGrid size={14} />
                       </button>
                     </div>
-                    <div className="sync-strip-right">
-                      <div className="sync-strip-summary tabular">
-                        {syncCounts.onlineOnlyCount > 0 ? (
-                          <>
-                            <Cloud size={13} aria-hidden="true" className="sync-strip-cloud" />
-                            <span>
-                              {syncCounts.onlineOnlyBytes > 0
-                                ? `${formatBytes(syncCounts.onlineOnlyBytes)} online-only (0 B local on Macs)`
-                                : `${syncCounts.onlineOnlyCount} online-only (0 B local on Macs)`}
-                            </span>
-                          </>
-                        ) : (
-                          <span>All items sync offline to Macs</span>
-                        )}
-                      </div>
-                      <div className="view-mode-toggle" role="group" aria-label="View mode">
-                        <button
-                          type="button"
-                          className={`view-mode-btn${viewMode === 'list' ? ' active' : ''}`}
-                          aria-pressed={viewMode === 'list'}
-                          aria-label="List view"
-                          title="List view"
-                          onClick={() => changeViewMode('list')}
-                        >
-                          <List size={14} />
-                        </button>
-                        <button
-                          type="button"
-                          className={`view-mode-btn${viewMode === 'grid' ? ' active' : ''}`}
-                          aria-pressed={viewMode === 'grid'}
-                          aria-label="Grid gallery view"
-                          title="Grid gallery view"
-                          data-view-grid
-                          onClick={() => changeViewMode('grid')}
-                        >
-                          <LayoutGrid size={14} />
-                        </button>
-                      </div>
-                    </div>
                   </div>
-                )}
+                </div>
+
                 <FileTable
                   items={items}
-                  selectedPath={selected?.path ?? null}
+                  selectedPath={selection}
                   busySyncPath={busySyncPath}
                   sort={sort}
                   viewMode={viewMode}
                   loading={online && loadingFolder}
                   error={online ? folderError : null}
                   cached={cachedItems !== undefined}
-                  filtering={Boolean(search.trim()) || syncFilter !== 'all'}
+                  filtering={Boolean(search.trim())}
                   writable={writable}
                   online={online}
                   onSort={changeSort}
                   onSelect={(item) => setSelection(item.path)}
+                  onInspect={inspectItem}
                   onOpen={openItem}
                   onView={viewItem}
+                  onShare={openCreateLink}
                   onToggleSyncMode={(item, nextMode) => { void changeSyncMode(item, nextMode); }}
                   onDownload={(item) => { void download(item); }}
                   onDelete={openDelete}
@@ -694,14 +667,14 @@ export function Workspace({
                   <div className="dropzone-overlay"><Upload size={24} /><span className="dropzone-overlay-title">Drop files to upload</span><span className="dropzone-overlay-sub">{path || 'My Drive'}</span></div>
                 )}
               </main>
-              {selected && (
+              {inspected && (
                 <Inspector
-                  key={selected.id}
-                  item={selected}
+                  key={inspected.id}
+                  item={inspected}
                   online={online}
                   writable={writable}
-                  syncBusy={busySyncPath === selected.path}
-                  onClose={() => setSelection(null)}
+                  syncBusy={busySyncPath === inspected.path}
+                  onClose={() => setInspectedPath(null)}
                   onOpen={openItem}
                   onView={viewItem}
                   onSetSyncMode={(item, mode) => { void changeSyncMode(item, mode); }}
@@ -721,6 +694,7 @@ export function Workspace({
                     siblings={items}
                     online={online}
                     writable={writable}
+                    syncBusy={busySyncPath === viewerItem.path}
                     onSelect={(next) => {
                       setSelection(next.path);
                       setViewerPath(next.path);
@@ -728,6 +702,9 @@ export function Workspace({
                     onClose={() => setViewerPath(null)}
                     onDownload={(target) => { void download(target); }}
                     onShare={openCreateLink}
+                    onDelete={openDelete}
+                    onSetSyncMode={(target, mode) => { void changeSyncMode(target, mode); }}
+                    onCopy={(value, label) => { void copy(value, label); }}
                     onApiError={onApiError}
                   />
                 );

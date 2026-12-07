@@ -73,8 +73,13 @@ internal data class DriveItem(
     val mime: String? = null,
     val sha256: String? = null,
     @SerialName("updated_at") val updatedAt: String,
+    @SerialName("sync_mode") val syncMode: String = "offline",
+    @SerialName("sync_mode_inherited") val syncModeInherited: Boolean = true,
+    @SerialName("folder_bytes") val folderBytes: Long? = null,
+    @SerialName("folder_file_count") val folderFileCount: Long? = null,
 ) {
     val isFolder: Boolean get() = type == "folder"
+    val isOnlineOnlyOnMac: Boolean get() = syncMode == "online_only"
 }
 
 @Serializable
@@ -90,6 +95,21 @@ internal data class UploadResult(val item: DriveItem, val quota: Quota)
 internal data class ShareLink(val url: String, @SerialName("expires_at") val expiresAt: String) {
     fun absolute(base: HttpUrl): ShareLink =
         copy(url = base.resolve(url)?.toString() ?: throw DriveFailure("ERR_INVALID_SHARE", "Invalid share link."))
+}
+
+@Serializable
+internal data class MediaTicket(
+    val ticket: String,
+    @SerialName("content_url") val contentUrl: String,
+    @SerialName("preview_url") val previewUrl: String,
+    @SerialName("expires_at") val expiresAt: String,
+) {
+    fun absolute(base: HttpUrl): MediaTicket = copy(
+        contentUrl = base.resolve(contentUrl)?.toString()
+            ?: throw DriveFailure("ERR_INVALID_RESPONSE", "Invalid media content URL."),
+        previewUrl = base.resolve(previewUrl)?.toString()
+            ?: throw DriveFailure("ERR_INVALID_RESPONSE", "Invalid media preview URL."),
+    )
 }
 
 @Serializable
@@ -145,6 +165,12 @@ internal interface TailDriveRepository {
     suspend fun share(path: String): ShareLink
     suspend fun upload(path: String, source: UploadSource, progress: (TransferProgress) -> Unit): UploadResult
     suspend fun download(path: String, destination: File, progress: (TransferProgress) -> Unit = {})
+    suspend fun fetchThumbnail(path: String, size: Int): ByteArray =
+        throw DriveFailure("ERR_UNSUPPORTED", "Thumbnails are unavailable.")
+    suspend fun createMediaTicket(path: String, ttlSeconds: Long = 900L): MediaTicket =
+        throw DriveFailure("ERR_UNSUPPORTED", "Media tickets are unavailable.")
+    suspend fun setSyncMode(path: String, onlineOnly: Boolean): DriveItem =
+        throw DriveFailure("ERR_UNSUPPORTED", "Sync mode updates are unavailable.")
 }
 
 internal suspend fun TailDriveRepository.listAll(path: String): List<DriveItem> = buildList {

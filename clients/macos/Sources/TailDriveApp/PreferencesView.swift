@@ -3,10 +3,50 @@ import SwiftUI
 import TailDriveFFI
 import TailDriveSyncKit
 
+@MainActor
+final class PreferencesWindowController: NSObject, NSWindowDelegate {
+    static let shared = PreferencesWindowController()
+
+    private var window: NSWindow?
+
+    func show(model: SyncModel, updater: AppUpdater) {
+        if let existing = window {
+            NSApp.activate(ignoringOtherApps: true)
+            existing.makeKeyAndOrderFront(nil)
+            return
+        }
+
+        let rootView = PreferencesView(model: model, updater: updater) { [weak self] in
+            self?.close()
+        }
+        let hosting = NSHostingController(rootView: rootView)
+        hosting.sizingOptions = [.preferredContentSize]
+        let win = NSWindow(contentViewController: hosting)
+        win.title = "TailDrive Preferences"
+        win.styleMask = [.titled, .closable, .miniaturizable]
+        win.isReleasedWhenClosed = false
+        win.delegate = self
+        win.center()
+        window = win
+
+        NSApp.activate(ignoringOtherApps: true)
+        win.makeKeyAndOrderFront(nil)
+    }
+
+    func close() {
+        window?.orderOut(nil)
+        window = nil
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        window = nil
+    }
+}
+
 struct PreferencesView: View {
     @ObservedObject var model: SyncModel
     @ObservedObject var updater: AppUpdater
-    @Environment(\.dismiss) private var dismiss
+    let onClose: () -> Void
     @State private var address = ""
     @State private var token = ""
     @State private var folder = DriveConfiguration.defaultFolder
@@ -33,7 +73,7 @@ struct PreferencesView: View {
                 Button("Save") {
                     error = nil
                     model.saveSettings(serverAddress: address, token: token, folder: folder) { message in
-                        if let message { error = message } else { dismiss() }
+                        if let message { error = message } else { onClose() }
                     }
                 }
                 .keyboardShortcut(.defaultAction)
@@ -71,7 +111,7 @@ struct PreferencesView: View {
                             }
                         }
                     }
-                    Text("Online-only folders store tiny placeholders on synced Macs and download files when opened.")
+                    Text("Online-only folders store 0 B placeholders in Finder. Press Spacebar for Quick Look previews or double-click to download and open in native macOS apps.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } header: {
@@ -79,6 +119,41 @@ struct PreferencesView: View {
                 }
                 Divider()
             }
+            Section {
+                Picker("Temporary local cache", selection: Binding(
+                    get: { model.onlineOnlyCacheLimit },
+                    set: { model.setOnlineOnlyCacheLimit($0) }
+                )) {
+                    ForEach(OnlineOnlyCacheLimit.allCases) { limit in
+                        Text(limit.label).tag(limit)
+                    }
+                }
+                LabeledContent("Space reclamation") {
+                    HStack(spacing: 8) {
+                        Spacer()
+                        Button("Free Up Temporary Copies") {
+                            model.freeAllTemporaryCopies()
+                        }
+                        .disabled(model.busyFolderPath != nil || model.connection != .online)
+                    }
+                }
+                LabeledContent("Finder badges & menu") {
+                    HStack(spacing: 8) {
+                        Spacer()
+                        Button("Open Extension Settings…") {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.ExtensionsPreferences") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                    }
+                }
+                Text("Files opened from online-only folders automatically return to 0 B placeholders once idle and synced.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } header: {
+                Text("Online-Only Storage").font(.headline)
+            }
+            Divider()
             Toggle("Automatically check for releases on main", isOn: $updater.autoCheckEnabled)
             LabeledContent("Current version") {
                 HStack(spacing: 8) {

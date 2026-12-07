@@ -226,6 +226,17 @@ impl TailDriveFfiClient {
             .runtime
             .block_on(self.client.fetch_thumbnail(path.as_str(), size))?)
     }
+
+    pub fn create_media_ticket(
+        &self,
+        path: String,
+        ttl_seconds: Option<u64>,
+    ) -> Result<MediaTicketResponse, FfiError> {
+        let path = parse_path(&path)?;
+        Ok(self
+            .runtime
+            .block_on(self.client.create_media_ticket(path.as_str(), ttl_seconds))?)
+    }
 }
 
 #[uniffi::export]

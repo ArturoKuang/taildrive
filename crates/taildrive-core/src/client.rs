@@ -336,6 +336,22 @@ impl TailDriveClient {
         .await?;
         Ok(response.bytes().await?.to_vec())
     }
+
+    pub async fn create_media_ticket(
+        &self,
+        path: &str,
+        ttl_seconds: Option<u64>,
+    ) -> Result<MediaTicketResponse, ClientError> {
+        let request = CreateMediaTicketRequest {
+            path: path.to_owned(),
+            ttl_seconds,
+        };
+        json(
+            self.request(Method::POST, &["v1", "files", "media-ticket"])
+                .json(&request),
+        )
+        .await
+    }
 }
 
 fn conditional(

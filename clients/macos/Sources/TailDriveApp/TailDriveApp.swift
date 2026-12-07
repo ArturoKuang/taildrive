@@ -30,6 +30,8 @@ struct TailDriveApp: App {
     }
 
     var body: some Scene {
+        // Keep MenuBarExtra as the sole SwiftUI scene so opening `.taildrive` files or
+        // `taildrive://` URLs from Finder can never trigger SwiftUI's automatic Window scene open.
         MenuBarExtra {
             DrivePopover(model: model, updater: updater)
         } label: {
@@ -37,12 +39,6 @@ struct TailDriveApp: App {
                 .accessibilityLabel(updater.state.availableRelease != nil ? "TailDrive (Update Available)" : "TailDrive")
         }
         .menuBarExtraStyle(.window)
-
-        Window("TailDrive Preferences", id: "preferences") {
-            PreferencesView(model: model, updater: updater)
-        }
-        .defaultPosition(.center)
-        .windowResizability(.contentSize)
     }
 }
 
@@ -56,7 +52,7 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate {
         if !pendingURLs.isEmpty {
             let queued = pendingURLs
             pendingURLs = []
-            OnlineOnlyViewerController.shared.openPlaceholders(queued, model: syncModel)
+            handleOpenedURLs(queued, model: syncModel)
         }
     }
 
@@ -67,16 +63,23 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.servicesProvider = self
         NSUpdateDynamicServices()
-        registerBundleWithLaunchServicesIfNeeded()
+        registerBundleAndExtensionsIfNeeded()
+    }
+
+    func applicationShouldOpenUntitledFile(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        false
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        let placeholders = urls.filter { $0.pathExtension.lowercased() == PlaceholderStub.fileExtension }
-        guard !placeholders.isEmpty else { return }
+        guard !urls.isEmpty else { return }
         if let model = Self.model {
-            OnlineOnlyViewerController.shared.openPlaceholders(placeholders, model: model)
+            Self.handleOpenedURLs(urls, model: model)
         } else {
-            Self.pendingURLs.append(contentsOf: placeholders)
+            Self.pendingURLs.append(contentsOf: urls)
         }
     }
 
@@ -102,7 +105,86 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate {
         model.setSyncModeForLocalURLs(urls, mode: mode)
     }
 
-    private func registerBundleWithLaunchServicesIfNeeded() {
+    private static func handleOpenedURLs(_ urls: [URL], model: SyncModel) {
+        for url in urls where url.scheme?.lowercased() == "taildrive" {
+            handleCustomSchemeURL(url, model: model)
+        }
+        let placeholders = urls.filter {
+            $0.isFileURL && $0.pathExtension.lowercased() == PlaceholderStub.fileExtension
+        }
+        for placeholderURL in placeholders {
+            hydrateAndOpenInNativeApp(placeholderURL, model: model)
+        }
+    }
+
+    /// Dropbox-style double-click open: downloads the online-only file in place inside `~/TailDrive`
+    /// (showing a minimal floating HUD only if download takes >180ms), replaces the 0-byte placeholder,
+    /// and opens the real file directly in its default macOS app (Preview, QuickTime, Word, etc.).
+    private static func hydrateAndOpenInNativeApp(_ placeholderURL: URL, model: SyncModel) {
+        guard let stub = PlaceholderStub.read(from: placeholderURL) else { return }
+        HydrationHUDController.shared.begin(stub: stub) {
+            model.cancelHydration(forPath: stub.path)
+        }
+        model.hydrateAndOpenPlaceholder(
+            stub: stub,
+            onProgress: { progress, speed in
+                HydrationHUDController.shared.update(progress: progress, bytesPerSecond: speed)
+            },
+            completion: { result in
+                switch result {
+                case .success(let localURL):
+                    HydrationHUDController.shared.finish()
+                    NSWorkspace.shared.open(localURL)
+                case .failure(let error):
+                    if error.message == "Download cancelled." {
+                        HydrationHUDController.shared.finish()
+                    } else {
+                        HydrationHUDController.shared.showError(error.message)
+                    }
+                }
+            }
+        )
+    }
+
+    private static func handleCustomSchemeURL(_ url: URL, model: SyncModel) {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let action = components.host?.lowercased() else {
+            return
+        }
+        let items = components.queryItems ?? []
+        let localURLs = items
+            .filter { $0.name == "local" }
+            .compactMap(\.value)
+            .map { URL(fileURLWithPath: $0) }
+
+        switch action {
+        case "set-sync-mode":
+            let modeRaw = items.first(where: { $0.name == "mode" })?.value
+            let mode: SyncMode = modeRaw == "online_only" ? .onlineOnly : .offline
+            guard !localURLs.isEmpty else { return }
+            model.setSyncModeForLocalURLs(localURLs, mode: mode)
+
+        case "copy-link":
+            guard let target = localURLs.first else { return }
+            model.createShareLinkForLocalURL(target) { result in
+                if case .success(let shareURL) = result {
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    pb.setString(shareURL.absoluteString, forType: .string)
+                }
+            }
+
+        case "open-web":
+            guard let target = localURLs.first,
+                  let webURL = model.webURLForLocalURL(target) else { return }
+            NSWorkspace.shared.open(webURL)
+
+        default:
+            break
+        }
+    }
+
+    private func registerBundleAndExtensionsIfNeeded() {
         let bundleURL = Bundle.main.bundleURL
         guard bundleURL.pathExtension == "app" else { return }
         let lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
@@ -116,12 +198,17 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate {
             try? process.run()
             process.waitUntilExit()
 
-            let appexURL = bundleURL
-                .appendingPathComponent("Contents/PlugIns/TailDriveThumbnailExtension.appex")
             let pluginkit = "/usr/bin/pluginkit"
-            if FileManager.default.fileExists(atPath: appexURL.path),
-               FileManager.default.isExecutableFile(atPath: pluginkit) {
-                for args in [["-a", appexURL.path], ["-e", "use", "-i", "com.taildrive.macos.thumbnail"]] {
+            guard FileManager.default.isExecutableFile(atPath: pluginkit) else { return }
+            let extensions: [(String, String)] = [
+                ("TailDriveThumbnailExtension.appex", "com.taildrive.macos.thumbnail"),
+                ("TailDrivePreviewExtension.appex", "com.taildrive.macos.preview"),
+                ("TailDriveFinderSync.appex", "com.taildrive.macos.findersync"),
+            ]
+            for (filename, bundleID) in extensions {
+                let appexURL = bundleURL.appendingPathComponent("Contents/PlugIns/\(filename)")
+                guard FileManager.default.fileExists(atPath: appexURL.path) else { continue }
+                for args in [["-a", appexURL.path], ["-e", "use", "-i", bundleID]] {
                     let pk = Process()
                     pk.executableURL = URL(fileURLWithPath: pluginkit)
                     pk.arguments = args
@@ -130,6 +217,30 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate {
                     try? pk.run()
                     pk.waitUntilExit()
                 }
+            }
+
+            // Reset Quick Look's on-disk thumbnail cache once per app build so upgraded
+            // thumbnail renderers take effect immediately in Finder without manual resets.
+            let buildKey = "TailDriveRegisteredExtensionBuild"
+            let currentBuild = [
+                Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "",
+                Bundle.main.object(forInfoDictionaryKey: "TailDriveCommitSHA") as? String ?? "",
+            ].joined(separator: ":")
+            let defaults = UserDefaults.standard
+            if !currentBuild.isEmpty, defaults.string(forKey: buildKey) != currentBuild {
+                let qlmanage = "/usr/bin/qlmanage"
+                if FileManager.default.isExecutableFile(atPath: qlmanage) {
+                    for args in [["-r"], ["-r", "cache"]] {
+                        let ql = Process()
+                        ql.executableURL = URL(fileURLWithPath: qlmanage)
+                        ql.arguments = args
+                        ql.standardOutput = FileHandle.nullDevice
+                        ql.standardError = FileHandle.nullDevice
+                        try? ql.run()
+                        ql.waitUntilExit()
+                    }
+                }
+                defaults.set(currentBuild, forKey: buildKey)
             }
         }
     }

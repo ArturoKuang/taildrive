@@ -28,7 +28,20 @@ pub(crate) async fn require_auth(
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(addr)| *addr);
-    let principal = authenticate(peer, request.headers(), &app.state.token_hashes)?;
+    let principal = match authenticate(peer, request.headers(), &app.state.token_hashes) {
+        Ok(principal) => principal,
+        Err(err) => {
+            if app
+                .state
+                .media_tickets
+                .verify_request(request.method(), request.uri())
+            {
+                Principal { tailnet_user: None }
+            } else {
+                return Err(err);
+            }
+        }
+    };
     request.extensions_mut().insert(principal);
     Ok(next.run(request).await)
 }

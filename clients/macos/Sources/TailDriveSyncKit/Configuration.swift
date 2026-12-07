@@ -1,6 +1,24 @@
 import Foundation
 import Security
 
+public enum OnlineOnlyCacheLimit: UInt64, CaseIterable, Identifiable, Sendable {
+    case mb500 = 524_288_000
+    case gb1 = 1_073_741_824
+    case gb5 = 5_368_709_120
+    case manual = 0
+
+    public var id: UInt64 { rawValue }
+
+    public var label: String {
+        switch self {
+        case .mb500: return "500 MB"
+        case .gb1: return "1 GB"
+        case .gb5: return "5 GB"
+        case .manual: return "Manual only"
+        }
+    }
+}
+
 public struct DriveConfiguration: Equatable, Sendable {
     public let server: URL
     public let folder: URL
@@ -47,6 +65,27 @@ struct SettingsStore {
     var paused: Bool {
         get { defaults.bool(forKey: prefix + "paused") }
         nonmutating set { defaults.set(newValue, forKey: prefix + "paused") }
+    }
+
+    var onlineOnlyCacheLimit: OnlineOnlyCacheLimit {
+        get {
+            guard defaults.object(forKey: prefix + "onlineOnlyCacheLimit") != nil else {
+                return .gb1
+            }
+            let raw = UInt64(max(0, defaults.integer(forKey: prefix + "onlineOnlyCacheLimit")))
+            if let value = OnlineOnlyCacheLimit(rawValue: raw) {
+                return value
+            }
+            // Also support 64-bit NSNumber storage for >2GB values on 32/64-bit safe decoding.
+            if let num = defaults.object(forKey: prefix + "onlineOnlyCacheLimit") as? NSNumber,
+               let value = OnlineOnlyCacheLimit(rawValue: num.uint64Value) {
+                return value
+            }
+            return .gb1
+        }
+        nonmutating set {
+            defaults.set(NSNumber(value: newValue.rawValue), forKey: prefix + "onlineOnlyCacheLimit")
+        }
     }
 
     func token(for server: URL) throws -> String {

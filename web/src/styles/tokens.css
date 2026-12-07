@@ -80,7 +80,21 @@
   --rail-width: 240px;
   --topbar-height: 52px;
   --inspector-width: 360px;
-  --row-height: 40px;
+  --row-height: 44px;
+  --viewer-backdrop: #0b0d12;
+  --viewer-bar: #12151c;
+  --viewer-stage: #0d1016;
+  --viewer-panel: #161922;
+  --viewer-border: rgba(255, 255, 255, 0.11);
+  --viewer-text: #f4f4f6;
+  --viewer-text-muted: #9ca3af;
+  --viewer-control-bg: rgba(255, 255, 255, 0.08);
+  --viewer-control-hover: rgba(255, 255, 255, 0.16);
+  --viewer-nav-bg: rgba(15, 23, 42, 0.68);
+  --viewer-nav-hover: rgba(15, 23, 42, 0.88);
+  --viewer-media-bg: #000000;
+  --viewer-badge-on-media: rgba(15, 23, 42, 0.74);
+  --viewer-white: #ffffff;
 }
 
 *,

@@ -55,10 +55,20 @@ if ! mv "$tmp_dir/extracted/TailDrive.app" "$target_app" 2>/dev/null; then
 fi
 rm -rf "$backup_app"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$target_app" >/dev/null 2>&1 || true
-if [ -d "$target_app/Contents/PlugIns/TailDriveThumbnailExtension.appex" ]; then
-    /usr/bin/pluginkit -a "$target_app/Contents/PlugIns/TailDriveThumbnailExtension.appex" >/dev/null 2>&1 || true
-    /usr/bin/pluginkit -e use -i com.taildrive.macos.thumbnail >/dev/null 2>&1 || true
-fi
+for ext_spec in \
+    "TailDriveThumbnailExtension.appex:com.taildrive.macos.thumbnail" \
+    "TailDrivePreviewExtension.appex:com.taildrive.macos.preview" \
+    "TailDriveFinderSync.appex:com.taildrive.macos.findersync"
+do
+    ext_name="${ext_spec%%:*}"
+    ext_id="${ext_spec##*:}"
+    if [ -d "$target_app/Contents/PlugIns/$ext_name" ]; then
+        /usr/bin/pluginkit -a "$target_app/Contents/PlugIns/$ext_name" >/dev/null 2>&1 || true
+        /usr/bin/pluginkit -e use -i "$ext_id" >/dev/null 2>&1 || true
+    fi
+done
+/usr/bin/qlmanage -r >/dev/null 2>&1 || true
+/usr/bin/qlmanage -r cache >/dev/null 2>&1 || true
 
 echo "Installed TailDrive ${version} -> ${target_app}"
 if [ "${TAILDRIVE_NO_LAUNCH:-0}" != "1" ]; then

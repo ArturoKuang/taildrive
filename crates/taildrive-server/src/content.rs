@@ -54,10 +54,37 @@ fn decimal(s: &str) -> Option<u64> {
     }))
 }
 
-fn filename_parameter(name: &str) -> String {
+fn is_safe_inline_mime(mime: &str) -> bool {
+    let normalized = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "image/jpeg"
+            | "image/png"
+            | "image/gif"
+            | "image/webp"
+            | "image/avif"
+            | "image/bmp"
+            | "image/x-icon"
+            | "application/pdf"
+            | "text/plain"
+    ) || normalized.starts_with("video/")
+        || normalized.starts_with("audio/")
+}
+
+fn content_disposition(name: &str, inline: bool, mime: &str) -> String {
     use std::fmt::Write as _;
 
-    let mut encoded = String::from("attachment; filename*=UTF-8''");
+    let kind = if inline && is_safe_inline_mime(mime) {
+        "inline"
+    } else {
+        "attachment"
+    };
+    let mut encoded = format!("{kind}; filename*=UTF-8''");
     for b in name.bytes() {
         if b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&b) {
             encoded.push(char::from(b));
@@ -72,20 +99,22 @@ pub(crate) fn download(
     entry: crate::db::Entry,
     range: Option<Range<u64>>,
     stream: ByteStream,
+    inline: bool,
 ) -> ApiResult<Response> {
     let item = entry.item;
+    let mime = item.mime.as_deref().unwrap_or("application/octet-stream");
     let mut response = Response::builder()
-        .header(
-            header::CONTENT_TYPE,
-            item.mime.as_deref().unwrap_or("application/octet-stream"),
-        )
+        .header(header::CONTENT_TYPE, mime)
         .header(header::ETAG, item.etag.as_deref().unwrap_or_default())
         .header(
             "x-content-sha256",
             item.sha256.as_deref().unwrap_or_default(),
         )
         .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CONTENT_DISPOSITION, filename_parameter(&item.name))
+        .header(
+            header::CONTENT_DISPOSITION,
+            content_disposition(&item.name, inline, mime),
+        )
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(
             header::CACHE_CONTROL,

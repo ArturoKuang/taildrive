@@ -37,11 +37,13 @@ public enum FinderDecoration {
         return thumbnailableExtensions.contains(ext)
     }
 
+    private static let thumbnailMarkerPrefix = "512:"
+
     public static func hasThumbnailState(forSha sha256: String, at url: URL) -> Bool {
         guard let marker = readStringXattr(thumbnailShaXattr, at: url) else { return false }
         let normalized = sha256.lowercased()
         if marker == "none:\(normalized)" { return true }
-        return marker == normalized && readDataXattr(thumbnailXattr, at: url) != nil
+        return marker == "\(thumbnailMarkerPrefix)\(normalized)" && readDataXattr(thumbnailXattr, at: url) != nil
     }
 
     public static func readThumbnail(at url: URL) -> Data? {
@@ -52,7 +54,7 @@ public enum FinderDecoration {
         let normalized = sha256.lowercased()
         guard !jpegData.isEmpty else { return }
         if (try? writeDataXattr(jpegData, name: thumbnailXattr, at: url)) != nil {
-            writeStringXattr(normalized, name: thumbnailShaXattr, at: url)
+            writeStringXattr("\(thumbnailMarkerPrefix)\(normalized)", name: thumbnailShaXattr, at: url)
         }
     }
 
@@ -62,11 +64,12 @@ public enum FinderDecoration {
 
     static func preserveThumbnail(from existingURL: URL, to stagedURL: URL, expectedSha: String) {
         let normalized = expectedSha.lowercased()
+        let expectedMarker = "\(thumbnailMarkerPrefix)\(normalized)"
         guard let marker = readStringXattr(thumbnailShaXattr, at: existingURL),
-              marker == normalized || marker == "none:\(normalized)" else {
+              marker == expectedMarker || marker == "none:\(normalized)" else {
             return
         }
-        if marker == normalized, let data = readDataXattr(thumbnailXattr, at: existingURL), !data.isEmpty {
+        if marker == expectedMarker, let data = readDataXattr(thumbnailXattr, at: existingURL), !data.isEmpty {
             try? writeDataXattr(data, name: thumbnailXattr, at: stagedURL)
         }
         writeStringXattr(marker, name: thumbnailShaXattr, at: stagedURL)

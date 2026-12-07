@@ -719,6 +719,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_taildrive_ffi_checksum_method_taildrivefficlient_create_folder(
     ): Int
+    external fun uniffi_taildrive_ffi_checksum_method_taildrivefficlient_create_media_ticket(
+    ): Int
     external fun uniffi_taildrive_ffi_checksum_method_taildrivefficlient_create_share(
     ): Int
     external fun uniffi_taildrive_ffi_checksum_method_taildrivefficlient_delete_path(
@@ -775,6 +777,8 @@ internal object UniffiLib {
     external fun uniffi_taildrive_ffi_fn_constructor_taildrivefficlient_new(`baseUrl`: RustBuffer.ByValue,`bearerToken`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
     ): Long
     external fun uniffi_taildrive_ffi_fn_method_taildrivefficlient_create_folder(`ptr`: Long,`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    ): RustBuffer.ByValue
+    external fun uniffi_taildrive_ffi_fn_method_taildrivefficlient_create_media_ticket(`ptr`: Long,`path`: RustBuffer.ByValue,`ttlSeconds`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
     external fun uniffi_taildrive_ffi_fn_method_taildrivefficlient_create_share(`ptr`: Long,`path`: RustBuffer.ByValue,`expiresInSeconds`: Long,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
@@ -972,6 +976,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_taildrive_ffi_checksum_method_taildrivefficlient_create_folder() and 0xFFFF) != 40067) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_taildrive_ffi_checksum_method_taildrivefficlient_create_media_ticket() and 0xFFFF) != 37503) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_taildrive_ffi_checksum_method_taildrivefficlient_create_share() and 0xFFFF) != 17519) {
@@ -1476,6 +1483,8 @@ public interface TailDriveFfiClientInterface {
 
     fun `createFolder`(`path`: kotlin.String): FileItem
 
+    fun `createMediaTicket`(`path`: kotlin.String, `ttlSeconds`: kotlin.ULong?): MediaTicketResponse
+
     fun `createShare`(`path`: kotlin.String, `expiresInSeconds`: kotlin.ULong): ShareItem
 
     fun `deletePath`(`path`: kotlin.String, `recursive`: kotlin.Boolean): DeleteResponse
@@ -1623,6 +1632,22 @@ open class TailDriveFfiClient: Disposable, AutoCloseable, TailDriveFfiClientInte
         it,
 
         FfiConverterString.lower(`path`),_status)
+}
+    }
+    )
+    }
+
+
+
+    @Throws(FfiException::class)override fun `createMediaTicket`(`path`: kotlin.String, `ttlSeconds`: kotlin.ULong?): MediaTicketResponse {
+            return FfiConverterTypeMediaTicketResponse.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_taildrive_ffi_fn_method_taildrivefficlient_create_media_ticket(
+        it,
+
+        FfiConverterString.lower(`path`),
+        FfiConverterOptionalULong.lower(`ttlSeconds`),_status)
 }
     }
     )
@@ -2163,6 +2188,54 @@ public object FfiConverterTypeListFilesResponse: FfiConverterRustBuffer<ListFile
             FfiConverterString.write(value.`path`, buf)
             FfiConverterSequenceTypeFileItem.write(value.`items`, buf)
             FfiConverterOptionalString.write(value.`nextCursor`, buf)
+    }
+}
+
+
+
+data class MediaTicketResponse (
+    var `ticket`: kotlin.String
+    ,
+    var `contentUrl`: kotlin.String
+    ,
+    var `previewUrl`: kotlin.String
+    ,
+    var `expiresAt`: kotlin.String
+
+){
+
+
+
+
+
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMediaTicketResponse: FfiConverterRustBuffer<MediaTicketResponse> {
+    override fun read(buf: ByteBuffer): MediaTicketResponse {
+        return MediaTicketResponse(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MediaTicketResponse) = (
+            FfiConverterString.allocationSize(value.`ticket`) +
+            FfiConverterString.allocationSize(value.`contentUrl`) +
+            FfiConverterString.allocationSize(value.`previewUrl`) +
+            FfiConverterString.allocationSize(value.`expiresAt`)
+    )
+
+    override fun write(value: MediaTicketResponse, buf: ByteBuffer) {
+            FfiConverterString.write(value.`ticket`, buf)
+            FfiConverterString.write(value.`contentUrl`, buf)
+            FfiConverterString.write(value.`previewUrl`, buf)
+            FfiConverterString.write(value.`expiresAt`, buf)
     }
 }
 

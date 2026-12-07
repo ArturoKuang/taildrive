@@ -5,6 +5,7 @@ mod content;
 mod db;
 mod drive;
 pub mod error;
+mod media_ticket;
 pub mod reader;
 pub mod storage;
 mod sync_mode;
@@ -39,6 +40,7 @@ struct AppState {
     releases_dir: Option<std::path::PathBuf>,
     reader: Arc<reader::Reader>,
     thumbnails: Arc<thumbnails::ThumbnailService>,
+    media_tickets: Arc<media_ticket::MediaTicketSigner>,
 }
 
 impl App {
@@ -54,6 +56,7 @@ impl App {
         let reader = reader::Reader::open(&config, storage.clone()).await?;
         let drive = Drive::new(&config, storage).await?;
         let thumbnails = Arc::new(thumbnails::ThumbnailService::new(&config.data_dir));
+        let media_tickets = Arc::new(media_ticket::MediaTicketSigner::new_random());
         Ok(Self {
             state: Arc::new(AppState {
                 drive,
@@ -68,6 +71,7 @@ impl App {
                 releases_dir: config.releases_dir,
                 reader,
                 thumbnails,
+                media_tickets,
             }),
         })
     }

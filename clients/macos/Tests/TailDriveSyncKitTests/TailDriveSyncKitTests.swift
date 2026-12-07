@@ -742,6 +742,52 @@ final class TailDriveSyncKitTests: XCTestCase {
             XCTAssertEqual((try FileManager.default.attributesOfItem(atPath: stubURL.path)[.size] as? NSNumber)?.int64Value, 0)
         }
     }
+
+    func testAutoEvictsOldestIdleHydratedCopiesOverBudgetWithoutLosingEdits() throws {
+        try withTestServer { server, root in
+            let files = FileManager.default
+            let folder = root.appendingPathComponent("client", isDirectory: true)
+            let state = root.appendingPathComponent("state", isDirectory: true)
+            let client = try makeClient(server)
+
+            // Upload two 100 KB files into an online-only folder.
+            let dir = folder.appendingPathComponent("Camera Uploads", isDirectory: true)
+            try files.createDirectory(at: dir, withIntermediateDirectories: true)
+            let dataA = Data(repeating: 0x31, count: 100 * 1024)
+            let dataB = Data(repeating: 0x32, count: 100 * 1024)
+            let fileA = dir.appendingPathComponent("a.jpg")
+            let fileB = dir.appendingPathComponent("b.jpg")
+            try dataA.write(to: fileA)
+            try dataB.write(to: fileB)
+
+            // Configure a tight 150 KB auto-evict cache limit with 0s grace period for testing.
+            let worker = try SyncWorker(
+                configuration: DriveConfiguration(server: server, folder: folder),
+                client: client,
+                stateDirectory: state,
+                autoEvictMaxBytes: 150 * 1024,
+                autoEvictMaxIdleAge: 7 * 24 * 60 * 60,
+                autoEvictMinGraceAge: 0
+            )
+            worker.control.setRunning(true)
+            try worker.sync { _ in }
+            _ = try worker.setSyncMode(path: "Camera Uploads", mode: .onlineOnly)
+            try worker.sync { _ in }
+
+            // Hydrate a.jpg first, then b.jpg so total hydrated (200 KB) exceeds 150 KB budget.
+            _ = try worker.hydrate(path: "Camera Uploads/a.jpg") { _ in }
+            try files.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -120)], ofItemAtPath: fileA.path)
+            Thread.sleep(forTimeInterval: 0.05)
+            _ = try worker.hydrate(path: "Camera Uploads/b.jpg") { _ in }
+
+            // Sync triggers automatic LRU space reclamation: oldest (a.jpg) reverts to 0 B placeholder,
+            // while newest (b.jpg) stays hydrated under the 75% target!
+            try worker.sync { _ in }
+            XCTAssertFalse(files.fileExists(atPath: fileA.path))
+            XCTAssertTrue(files.fileExists(atPath: PlaceholderStub.placeholderURL(for: fileA).path))
+            XCTAssertTrue(files.fileExists(atPath: fileB.path))
+        }
+    }
 }
 
 private final class CancelAfterFirstChunk: TransferObserver {

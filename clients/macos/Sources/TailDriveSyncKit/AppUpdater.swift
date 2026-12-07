@@ -451,10 +451,20 @@ public final class AppUpdater: ObservableObject {
 
         if [ "$LAUNCH" = "1" ]; then
             /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET" >/dev/null 2>&1 || true
-            if [ -d "$TARGET/Contents/PlugIns/TailDriveThumbnailExtension.appex" ]; then
-                /usr/bin/pluginkit -a "$TARGET/Contents/PlugIns/TailDriveThumbnailExtension.appex" >/dev/null 2>&1 || true
-                /usr/bin/pluginkit -e use -i com.taildrive.macos.thumbnail >/dev/null 2>&1 || true
-            fi
+            for ext_spec in \
+                "TailDriveThumbnailExtension.appex:com.taildrive.macos.thumbnail" \
+                "TailDrivePreviewExtension.appex:com.taildrive.macos.preview" \
+                "TailDriveFinderSync.appex:com.taildrive.macos.findersync"
+            do
+                ext_name="${ext_spec%%:*}"
+                ext_id="${ext_spec##*:}"
+                if [ -d "$TARGET/Contents/PlugIns/$ext_name" ]; then
+                    /usr/bin/pluginkit -a "$TARGET/Contents/PlugIns/$ext_name" >/dev/null 2>&1 || true
+                    /usr/bin/pluginkit -e use -i "$ext_id" >/dev/null 2>&1 || true
+                fi
+            done
+            /usr/bin/qlmanage -r >/dev/null 2>&1 || true
+            /usr/bin/qlmanage -r cache >/dev/null 2>&1 || true
             if ! /usr/bin/open -n "$TARGET"; then
                 rm -rf "$TARGET"
                 restore_backup
