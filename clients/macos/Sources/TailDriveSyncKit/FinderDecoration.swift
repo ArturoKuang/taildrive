@@ -55,6 +55,10 @@ public enum FinderDecoration {
         guard !jpegData.isEmpty else { return }
         if (try? writeDataXattr(jpegData, name: thumbnailXattr, at: url)) != nil {
             writeStringXattr("\(thumbnailMarkerPrefix)\(normalized)", name: thumbnailShaXattr, at: url)
+            // `setxattr` only updates ctime; macOS `com.apple.quicklook.ThumbnailsAgent` keys its
+            // cache by (inode, mtime, size), so bump mtime to invalidate any cached fallback/old
+            // thumbnail immediately.
+            _ = utimensat(AT_FDCWD, url.path, nil, 0)
         }
     }
 

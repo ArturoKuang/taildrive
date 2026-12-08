@@ -33,6 +33,8 @@ final class TailDriveThumbnailProvider: QLThumbnailProvider {
     ) {
         let url = request.fileURL
         let maxSize = request.maximumSize
+        let minSize = request.minimumSize
+        let requestScale = request.scale
         let stub = Self.readStub(at: url)
         let logicalName = stub?.name ?? Self.logicalName(from: url.lastPathComponent)
         let logicalExt = URL(fileURLWithPath: logicalName).pathExtension.lowercased()
@@ -42,15 +44,20 @@ final class TailDriveThumbnailProvider: QLThumbnailProvider {
         if let thumbData = Self.readXattr(Self.thumbnailXattr, at: url),
            let source = CGImageSourceCreateWithData(thumbData as CFData, nil),
            let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) {
-            let fitted = Self.aspectFitSize(
+            let fitted = Self.canvasSize(
                 imageWidth: CGFloat(cgImage.width),
                 imageHeight: CGFloat(cgImage.height),
-                bounding: maxSize
+                minimum: minSize,
+                maximum: maxSize
             )
-            let reply = QLThumbnailReply(contextSize: fitted) { ctx -> Bool in
+            // Use currentContextDrawing so QuickLookThumbnailing configures both the Retina CTM
+            // (`scale * w`, `scale * h`) and an AppKit `NSGraphicsContext` on the main thread.
+            let reply = QLThumbnailReply(contextSize: fitted) { () -> Bool in
+                guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
                 Self.drawMediaThumbnail(
                     in: ctx,
                     size: fitted,
+                    requestScale: requestScale,
                     image: cgImage,
                     isVideo: isVideo
                 )
@@ -62,11 +69,20 @@ final class TailDriveThumbnailProvider: QLThumbnailProvider {
 
         // Non-media file or thumbnail not yet populated: draw native file-type icon + cloud badge.
         let side = min(maxSize.width, maxSize.height)
-        let canvas = CGSize(width: side, height: side)
+        let canvas = CGSize(
+            width: max(1, max(side, min(minSize.width, maxSize.width)).rounded()),
+            height: max(1, max(side, min(minSize.height, maxSize.height)).rounded())
+        )
         let fileType = UTType(filenameExtension: logicalExt) ?? .data
         let icon = NSWorkspace.shared.icon(for: fileType)
-        let reply = QLThumbnailReply(contextSize: canvas) { ctx -> Bool in
-            Self.drawFallbackIcon(in: ctx, size: canvas, icon: icon)
+        let reply = QLThumbnailReply(contextSize: canvas) { () -> Bool in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            Self.drawFallbackIcon(
+                in: ctx,
+                size: canvas,
+                requestScale: requestScale,
+                icon: icon
+            )
             return true
         }
         handler(reply, nil)
@@ -75,18 +91,27 @@ final class TailDriveThumbnailProvider: QLThumbnailProvider {
     private static func drawMediaThumbnail(
         in ctx: CGContext,
         size: CGSize,
+        requestScale: CGFloat,
         image: CGImage,
         isVideo: Bool
     ) {
         ctx.saveGState()
         defer { ctx.restoreGState() }
-        normalizeScale(in: ctx, logicalSize: size)
+        normalizeScale(in: ctx, logicalSize: size, requestScale: requestScale)
 
         // Fill 100% edge-to-edge with no corner clipping so Finder's thumbnail framing never
-        // exposes a white backing card behind transparent corners.
+        // exposes a white backing card behind transparent corners or borders.
         let rect = CGRect(origin: .zero, size: size)
+        let drawRect = aspectFillRect(
+            imageWidth: CGFloat(image.width),
+            imageHeight: CGFloat(image.height),
+            in: rect
+        )
+        ctx.saveGState()
+        ctx.clip(to: rect)
         ctx.interpolationQuality = .high
-        ctx.draw(image, in: rect)
+        ctx.draw(image, in: drawRect)
+        ctx.restoreGState()
 
         if isVideo {
             drawVideoPlayBadge(in: ctx, size: size)
@@ -94,10 +119,15 @@ final class TailDriveThumbnailProvider: QLThumbnailProvider {
         drawCloudBadge(in: ctx, size: size)
     }
 
-    private static func drawFallbackIcon(in ctx: CGContext, size: CGSize, icon: NSImage) {
+    private static func drawFallbackIcon(
+        in ctx: CGContext,
+        size: CGSize,
+        requestScale: CGFloat,
+        icon: NSImage
+    ) {
         ctx.saveGState()
         defer { ctx.restoreGState() }
-        normalizeScale(in: ctx, logicalSize: size)
+        normalizeScale(in: ctx, logicalSize: size, requestScale: requestScale)
 
         let rect = CGRect(origin: .zero, size: size)
         let graphics = NSGraphicsContext(cgContext: ctx, flipped: false)
@@ -109,25 +139,45 @@ final class TailDriveThumbnailProvider: QLThumbnailProvider {
         drawCloudBadge(in: ctx, size: size)
     }
 
-    /// Normalizes the drawing transform so logical coordinates `(0, 0, logicalSize.width, logicalSize.height)`
-    /// always fill 100% of the backing `CGBitmapContext`.
-    ///
-    /// On macOS Retina displays (`request.scale == 2.0`), `QLThumbnailReply(contextSize:drawing:)`
-    /// creates a `(scale * w, scale * h)` bitmap context with an identity CTM (`1x`), which causes
-    /// unscaled point drawing to occupy only the bottom-left quarter of the thumbnail canvas.
-    private static func normalizeScale(in ctx: CGContext, logicalSize: CGSize) {
-        guard logicalSize.width > 0, logicalSize.height > 0, ctx.width > 0, ctx.height > 0 else {
-            return
+    /// Ensures logical coordinates `(0, 0, logicalSize.width, logicalSize.height)` always map
+    /// 100% edge-to-edge across the backing context — whether backed by a `CGBitmapContext`
+    /// (`ctx.width > 0`), an `IOSurface` context (`ctx.width == 0`, clip rect in pixel/user space),
+    /// or an unscaled identity CTM on Retina displays.
+    private static func normalizeScale(
+        in ctx: CGContext,
+        logicalSize: CGSize,
+        requestScale: CGFloat
+    ) {
+        guard logicalSize.width > 0, logicalSize.height > 0 else { return }
+
+        let scaleX: CGFloat
+        let scaleY: CGFloat
+        if ctx.width > 0, ctx.height > 0 {
+            let userSize = ctx.convertToUserSpace(
+                CGSize(width: CGFloat(ctx.width), height: CGFloat(ctx.height))
+            )
+            scaleX = abs(userSize.width) / logicalSize.width
+            scaleY = abs(userSize.height) / logicalSize.height
+        } else {
+            let clip = ctx.boundingBoxOfClipPath
+            if !clip.isNull, !clip.isInfinite, clip.width > 0, clip.height > 0 {
+                scaleX = clip.width / logicalSize.width
+                scaleY = clip.height / logicalSize.height
+            } else if requestScale > 0 {
+                let ctm = ctx.ctm
+                let currentX = hypot(ctm.a, ctm.b)
+                let currentY = hypot(ctm.c, ctm.d)
+                scaleX = currentX > 0.01 ? requestScale / currentX : requestScale
+                scaleY = currentY > 0.01 ? requestScale / currentY : requestScale
+            } else {
+                return
+            }
         }
-        let userSize = ctx.convertToUserSpace(
-            CGSize(width: CGFloat(ctx.width), height: CGFloat(ctx.height))
-        )
-        let scaleX = abs(userSize.width) / logicalSize.width
-        let scaleY = abs(userSize.height) / logicalSize.height
+
         guard scaleX.isFinite, scaleY.isFinite, scaleX > 0.01, scaleY > 0.01 else {
             return
         }
-        if abs(scaleX - 1.0) > 0.01 || abs(scaleY - 1.0) > 0.01 {
+        if abs(scaleX - 1.0) > 0.001 || abs(scaleY - 1.0) > 0.001 {
             ctx.scaleBy(x: scaleX, y: scaleY)
         }
     }
@@ -207,18 +257,42 @@ final class TailDriveThumbnailProvider: QLThumbnailProvider {
         ctx.restoreGState()
     }
 
-    private static func aspectFitSize(
+    private static func canvasSize(
         imageWidth: CGFloat,
         imageHeight: CGFloat,
-        bounding: CGSize
+        minimum: CGSize,
+        maximum: CGSize
     ) -> CGSize {
-        guard imageWidth > 0, imageHeight > 0, bounding.width > 0, bounding.height > 0 else {
-            return bounding
+        guard imageWidth > 0, imageHeight > 0, maximum.width > 0, maximum.height > 0 else {
+            return maximum
         }
-        let scale = min(bounding.width / imageWidth, bounding.height / imageHeight)
+        let scale = min(maximum.width / imageWidth, maximum.height / imageHeight)
+        let fitW = max(1, (imageWidth * scale).rounded())
+        let fitH = max(1, (imageHeight * scale).rounded())
+        let minW = min(max(0, minimum.width), maximum.width)
+        let minH = min(max(0, minimum.height), maximum.height)
         return CGSize(
-            width: max(1, (imageWidth * scale).rounded()),
-            height: max(1, (imageHeight * scale).rounded())
+            width: max(fitW, minW.rounded(.up)),
+            height: max(fitH, minH.rounded(.up))
+        )
+    }
+
+    private static func aspectFillRect(
+        imageWidth: CGFloat,
+        imageHeight: CGFloat,
+        in target: CGRect
+    ) -> CGRect {
+        guard imageWidth > 0, imageHeight > 0, target.width > 0, target.height > 0 else {
+            return target
+        }
+        let scale = max(target.width / imageWidth, target.height / imageHeight)
+        let width = imageWidth * scale
+        let height = imageHeight * scale
+        return CGRect(
+            x: target.midX - width / 2,
+            y: target.midY - height / 2,
+            width: width,
+            height: height
         )
     }
 

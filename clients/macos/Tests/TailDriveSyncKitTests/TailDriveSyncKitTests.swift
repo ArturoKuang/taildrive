@@ -732,9 +732,17 @@ final class TailDriveSyncKitTests: XCTestCase {
             XCTAssertFalse(FinderDecoration.hasThumbnailState(forSha: sha, at: stubURL))
 
             let fakeJpeg = Data([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])
+            // Backdate mtime to verify writeThumbnail bumps mtime so QuickLook ThumbnailsAgent
+            // invalidates any cached fallback icon or stale thumbnail.
+            let past = Date(timeIntervalSinceNow: -120)
+            try FileManager.default.setAttributes([.modificationDate: past], ofItemAtPath: stubURL.path)
             FinderDecoration.writeThumbnail(fakeJpeg, sha256: sha, at: stubURL)
             XCTAssertTrue(FinderDecoration.hasThumbnailState(forSha: sha, at: stubURL))
             XCTAssertEqual(FinderDecoration.readThumbnail(at: stubURL), fakeJpeg)
+            let updatedMtime = try XCTUnwrap(
+                FileManager.default.attributesOfItem(atPath: stubURL.path)[.modificationDate] as? Date
+            )
+            XCTAssertGreaterThan(updatedMtime.timeIntervalSince(past), 60)
 
             // Rewriting the stub with the same sha must preserve the thumbnail xattr.
             try PlaceholderStub.write(stub, to: stubURL)

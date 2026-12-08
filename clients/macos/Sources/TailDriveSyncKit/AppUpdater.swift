@@ -450,6 +450,9 @@ public final class AppUpdater: ObservableObject {
         fi
 
         if [ "$LAUNCH" = "1" ]; then
+            /usr/bin/pkill -x TailDriveThumbnailExtension >/dev/null 2>&1 || true
+            /usr/bin/pkill -x TailDrivePreviewExtension >/dev/null 2>&1 || true
+            /usr/bin/pkill -x TailDriveFinderSync >/dev/null 2>&1 || true
             /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET" >/dev/null 2>&1 || true
             for ext_spec in \
                 "TailDriveThumbnailExtension.appex:com.taildrive.macos.thumbnail" \
@@ -465,6 +468,8 @@ public final class AppUpdater: ObservableObject {
             done
             /usr/bin/qlmanage -r >/dev/null 2>&1 || true
             /usr/bin/qlmanage -r cache >/dev/null 2>&1 || true
+            /usr/bin/pkill -x TailDriveThumbnailExtension >/dev/null 2>&1 || true
+            /usr/bin/pkill -x com.apple.quicklook.ThumbnailsAgent >/dev/null 2>&1 || true
             if ! /usr/bin/open -n "$TARGET"; then
                 rm -rf "$TARGET"
                 restore_backup

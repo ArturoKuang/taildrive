@@ -54,6 +54,9 @@ if ! mv "$tmp_dir/extracted/TailDrive.app" "$target_app" 2>/dev/null; then
     /usr/bin/ditto "$tmp_dir/extracted/TailDrive.app" "$target_app"
 fi
 rm -rf "$backup_app"
+/usr/bin/pkill -x TailDriveThumbnailExtension >/dev/null 2>&1 || true
+/usr/bin/pkill -x TailDrivePreviewExtension >/dev/null 2>&1 || true
+/usr/bin/pkill -x TailDriveFinderSync >/dev/null 2>&1 || true
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$target_app" >/dev/null 2>&1 || true
 for ext_spec in \
     "TailDriveThumbnailExtension.appex:com.taildrive.macos.thumbnail" \
@@ -69,6 +72,8 @@ do
 done
 /usr/bin/qlmanage -r >/dev/null 2>&1 || true
 /usr/bin/qlmanage -r cache >/dev/null 2>&1 || true
+/usr/bin/pkill -x TailDriveThumbnailExtension >/dev/null 2>&1 || true
+/usr/bin/pkill -x com.apple.quicklook.ThumbnailsAgent >/dev/null 2>&1 || true
 
 echo "Installed TailDrive ${version} -> ${target_app}"
 if [ "${TAILDRIVE_NO_LAUNCH:-0}" != "1" ]; then

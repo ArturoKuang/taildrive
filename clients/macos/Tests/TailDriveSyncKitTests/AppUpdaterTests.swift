@@ -55,6 +55,24 @@ final class AppUpdaterTests: XCTestCase {
         }
     }
 
+    func testSwapScriptRecyclesExtensionsAndThumbnailsAgentOnLaunch() {
+        let target = URL(fileURLWithPath: "/tmp/TailDrive.app", isDirectory: true)
+        let staged = URL(fileURLWithPath: "/tmp/staged/TailDrive.app", isDirectory: true)
+        let backup = URL(fileURLWithPath: "/tmp/.TailDrive.app.backup", isDirectory: true)
+        let script = AppUpdater.buildSwapScript(
+            parentPid: 0,
+            targetApp: target,
+            stagedApp: staged,
+            backupApp: backup,
+            launchUpdated: true
+        )
+        XCTAssertTrue(script.contains("/usr/bin/pkill -x TailDriveThumbnailExtension"))
+        XCTAssertTrue(script.contains("/usr/bin/pkill -x TailDrivePreviewExtension"))
+        XCTAssertTrue(script.contains("/usr/bin/pkill -x TailDriveFinderSync"))
+        XCTAssertTrue(script.contains("/usr/bin/pkill -x com.apple.quicklook.ThumbnailsAgent"))
+        XCTAssertTrue(script.contains("/usr/bin/qlmanage -r cache"))
+    }
+
     private func makeDummyBundle(
         at appURL: URL,
         bundleId: String = "com.taildrive.macos",

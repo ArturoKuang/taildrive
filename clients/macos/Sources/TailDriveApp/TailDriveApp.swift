@@ -219,8 +219,9 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate {
                 }
             }
 
-            // Reset Quick Look's on-disk thumbnail cache once per app build so upgraded
-            // thumbnail renderers take effect immediately in Finder without manual resets.
+            // Reset Quick Look's on-disk thumbnail cache and recycle stale XPC extension workers
+            // once per app build so upgraded thumbnail renderers take effect immediately in Finder
+            // without keeping pre-upgrade extension binaries alive in ThumbnailsAgent.
             let buildKey = "TailDriveRegisteredExtensionBuild"
             let currentBuild = [
                 Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "",
@@ -228,6 +229,22 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate {
             ].joined(separator: ":")
             let defaults = UserDefaults.standard
             if !currentBuild.isEmpty, defaults.string(forKey: buildKey) != currentBuild {
+                let pkill = "/usr/bin/pkill"
+                if FileManager.default.isExecutableFile(atPath: pkill) {
+                    for procName in [
+                        "TailDriveThumbnailExtension",
+                        "TailDrivePreviewExtension",
+                        "TailDriveFinderSync",
+                    ] {
+                        let proc = Process()
+                        proc.executableURL = URL(fileURLWithPath: pkill)
+                        proc.arguments = ["-x", procName]
+                        proc.standardOutput = FileHandle.nullDevice
+                        proc.standardError = FileHandle.nullDevice
+                        try? proc.run()
+                        proc.waitUntilExit()
+                    }
+                }
                 let qlmanage = "/usr/bin/qlmanage"
                 if FileManager.default.isExecutableFile(atPath: qlmanage) {
                     for args in [["-r"], ["-r", "cache"]] {
@@ -238,6 +255,20 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate {
                         ql.standardError = FileHandle.nullDevice
                         try? ql.run()
                         ql.waitUntilExit()
+                    }
+                }
+                if FileManager.default.isExecutableFile(atPath: pkill) {
+                    for procName in [
+                        "TailDriveThumbnailExtension",
+                        "com.apple.quicklook.ThumbnailsAgent",
+                    ] {
+                        let proc = Process()
+                        proc.executableURL = URL(fileURLWithPath: pkill)
+                        proc.arguments = ["-x", procName]
+                        proc.standardOutput = FileHandle.nullDevice
+                        proc.standardError = FileHandle.nullDevice
+                        try? proc.run()
+                        proc.waitUntilExit()
                     }
                 }
                 defaults.set(currentBuild, forKey: buildKey)
