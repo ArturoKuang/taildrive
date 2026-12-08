@@ -3,12 +3,12 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
 use axum::http::{HeaderMap, StatusCode};
-use futures_util::{StreamExt, TryStreamExt, stream};
+use futures_util::{StreamExt, stream};
 use rusqlite::Connection;
 use serde_json::json;
 use taildrive_core::{
@@ -30,8 +30,11 @@ use crate::{
     stream_engine::{OpenOutcome, StreamEngine},
 };
 
+const MIN_PART_SIZE: u64 = 1024 * 1024;
 const PART_SIZE: u64 = 8 * 1024 * 1024;
+const MAX_PART_SIZE: u64 = 16 * 1024 * 1024;
 const UPLOAD_LOCKS: usize = 64;
+const GC_CONCURRENCY: usize = 8;
 
 pub(crate) struct Drive {
     pub(crate) db: Db,
@@ -45,12 +48,13 @@ pub(crate) struct Drive {
     reservations: RwLock<Vec<Weak<Reservation>>>,
     upload_locks: [Arc<RwLock<()>>; UPLOAD_LOCKS],
     garbage_lock: Mutex<()>,
+    has_garbage: AtomicBool,
     tasks: TaskTracker,
 }
 
 struct Reservation {
     quota: u64,
-    disk_remaining: AtomicU64,
+    disk_remaining: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
@@ -109,6 +113,7 @@ impl Drive {
             reservations: RwLock::new(Vec::new()),
             upload_locks: std::array::from_fn(|_| Arc::new(RwLock::new(()))),
             garbage_lock: Mutex::new(()),
+            has_garbage: AtomicBool::new(true),
             tasks,
         });
         drive.collect_garbage().await;
@@ -240,7 +245,7 @@ impl Drive {
         let reservation = self.reserve_file(&file, None).await?;
         let staged = self
             .spool
-            .stage(body, file.size, &file.sha256, &reservation.disk_remaining)
+            .stage(body, file.size, &file.sha256, &reservation.disk_remaining, true)
             .await?;
         self.commit_file(file, staged, reservation, None).await
     }
@@ -250,7 +255,11 @@ impl Drive {
         path: DrivePath,
         size: u64,
         mime: String,
+        requested_part_size: Option<u64>,
     ) -> ApiResult<InitUploadResponse> {
+        let part_size = requested_part_size
+            .map(|p| p.clamp(MIN_PART_SIZE, MAX_PART_SIZE))
+            .unwrap_or(PART_SIZE);
         let drive = self.clone();
         self.tasks
             .spawn(async move {
@@ -291,7 +300,7 @@ impl Drive {
                             path,
                             size,
                             mime,
-                            part_size: PART_SIZE,
+                            part_size,
                         };
                         db::insert_upload(&tx, &upload)?;
                         tx.commit()?;
@@ -339,13 +348,17 @@ impl Drive {
         let reservation = self.reserve_part(size).await?;
         let staged = self
             .spool
-            .stage(body, size, &hash, &reservation.disk_remaining)
+            .stage(body, size, &hash, &reservation.disk_remaining, false)
             .await?;
-        self.publish(staged, reservation, &hash, None, move |conn, key, _| {
-            let _session = session;
-            db::record_part(conn, &upload.id, number, key, size)
-        })
-        .await?;
+        let (retired, _) = self
+            .publish(staged, reservation, &hash, None, move |conn, key, _| {
+                let _session = session;
+                db::record_part(conn, &upload.id, number, key, size)
+            })
+            .await?;
+        if retired {
+            self.mark_and_collect_garbage().await;
+        }
         Ok(())
     }
 
@@ -372,22 +385,10 @@ impl Drive {
             if_match,
         };
         let reservation = self.reserve_file(&file, Some(&upload.id)).await?;
-        let storage = self.storage.clone();
-        let body = stream::iter(parts)
-            .map(Ok)
-            .and_then(move |part| {
-                let storage = storage.clone();
-                async move { storage.open(&part.key, 0..part.size).await }
-            })
-            .try_flatten();
+        let part_specs = parts.into_iter().map(|p| (p.key, p.size)).collect();
         let staged = self
             .spool
-            .stage(
-                Box::pin(body),
-                file.size,
-                &file.sha256,
-                &reservation.disk_remaining,
-            )
+            .assemble_parts(&self.storage, part_specs, file.size, &file.sha256, &reservation.disk_remaining)
             .await?;
         self.commit_file(file, staged, reservation, Some((upload.id, session)))
             .await
@@ -402,6 +403,7 @@ impl Drive {
     ) -> ApiResult<(UploadResponse, bool)> {
         let hash = file.sha256.clone();
         let invalidate = Some(file.path.to_string());
+        let had_upload = upload.is_some();
         let limit = self.quota_limit;
         let ((item, created, used), disk) = self
             .publish(staged, reservation, &hash, invalidate, move |conn, key, reserved| {
@@ -432,6 +434,9 @@ impl Drive {
                 Ok((item, created, projected))
             })
             .await?;
+        if !created || had_upload {
+            self.mark_and_collect_garbage().await;
+        }
         Ok((
             UploadResponse {
                 item,
@@ -486,9 +491,6 @@ impl Drive {
                 if let Some(cleanup) = guard.rollback() {
                     let _ = cleanup.await;
                 }
-                if result.is_ok() {
-                    drive.collect_garbage().await;
-                }
                 result
             })
             .await
@@ -513,7 +515,7 @@ impl Drive {
                         .await?;
                 }
                 drop(session);
-                drive.collect_garbage().await;
+                drive.mark_and_collect_garbage().await;
                 Ok(())
             })
             .await
@@ -547,7 +549,7 @@ impl Drive {
                         .await?;
                     drive.meta_cache.invalidate_tree(&path_string);
                 }
-                drive.collect_garbage().await;
+                drive.mark_and_collect_garbage().await;
                 let disk = drive.disk().await.unwrap_or(disk);
                 Ok(DeleteResponse {
                     deleted: true,
@@ -592,24 +594,40 @@ impl Drive {
         Ok(entry)
     }
 
+    async fn mark_and_collect_garbage(&self) {
+        self.has_garbage.store(true, Ordering::Release);
+        self.collect_garbage().await;
+    }
+
     async fn collect_garbage(&self) {
+        if !self.has_garbage.swap(false, Ordering::AcqRel) {
+            return;
+        }
         let _lock = self.garbage_lock.lock().await;
         let Ok(keys) = self.db.run(|conn| db::garbage(conn)).await else {
+            self.has_garbage.store(true, Ordering::Release);
             return;
         };
-        let mut removed = Vec::new();
-        for key in keys {
-            self.stream.invalidate(&key);
-            match self.storage.delete(&key).await {
-                Ok(()) | Err(StorageError::NotFound) => removed.push(key),
-                Err(error) => tracing::warn!(%key, %error, "could not remove retired blob"),
-            }
+        if keys.is_empty() {
+            return;
         }
+        let results: Vec<Option<String>> = stream::iter(keys)
+            .map(|key| async move {
+                self.stream.invalidate(&key);
+                match self.storage.delete(&key).await {
+                    Ok(()) | Err(StorageError::NotFound) => Some(key),
+                    Err(error) => { tracing::warn!(%key, %error, "could not remove retired blob"); None }
+                }
+            })
+            .buffer_unordered(GC_CONCURRENCY)
+            .collect()
+            .await;
+        if results.iter().any(Option::is_none) {
+            self.has_garbage.store(true, Ordering::Release);
+        }
+        let removed: Vec<String> = results.into_iter().flatten().collect();
         if !removed.is_empty() {
-            let _ = self
-                .db
-                .run(move |conn| db::forget_garbage(conn, removed))
-                .await;
+            let _ = self.db.run(move |conn| db::forget_garbage(conn, removed)).await;
         }
     }
 }
@@ -617,7 +635,7 @@ impl Drive {
 fn reserve(slots: &mut Vec<Weak<Reservation>>, quota: u64, disk: u64) -> Arc<Reservation> {
     let reservation = Arc::new(Reservation {
         quota,
-        disk_remaining: AtomicU64::new(disk),
+        disk_remaining: Arc::new(AtomicU64::new(disk)),
     });
     slots.push(Arc::downgrade(&reservation));
     reservation
@@ -654,6 +672,7 @@ impl BlobRollback {
                     .db
                     .run(move |conn| db::enqueue_garbage(conn, &key))
                     .await;
+                drive.has_garbage.store(true, Ordering::Release);
             }
         }))
     }

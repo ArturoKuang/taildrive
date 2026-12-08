@@ -69,6 +69,7 @@ export interface InitUploadRequest {
   path: string;
   size_bytes: number;
   mime: string | null;
+  part_size?: number;
 }
 
 export interface InitUploadResponse {

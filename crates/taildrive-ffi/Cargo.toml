@@ -23,7 +23,7 @@ futures-util.workspace = true
 mime_guess = "2.0.5"
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["fs", "io-util", "rt-multi-thread", "sync", "time"] }
 uniffi = "0.32.2"
 
 [target.'cfg(target_os = "android")'.dependencies]
@@ -31,8 +31,12 @@ jni = "0.22.4"
 rustls-platform-verifier = "0.7.1"
 
 [dev-dependencies]
+async-trait.workspace = true
 proptest.workspace = true
-tokio = { workspace = true, features = ["macros", "net"] }
+ring.workspace = true
+sha2.workspace = true
+taildrive-server = { path = "../taildrive-server" }
+tokio = { workspace = true, features = ["macros", "net", "sync", "time"] }
 
 [lints]
 workspace = true

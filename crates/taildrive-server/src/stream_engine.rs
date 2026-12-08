@@ -32,6 +32,9 @@ use crate::{
 
 const MAX_PREFETCH_CONCURRENCY: usize = 16;
 const FIRST_SLICE_BYTES: usize = 64 * 1024;
+/// Large non-container reads (>= 2 MiB) bypass 1 MiB SLRU block splitting when uncached so
+/// bulk file downloads run at direct `pread`/S3 wire speed without thrashing media blocks.
+const BULK_BYPASS_MIN_BYTES: u64 = 2 * 1024 * 1024;
 
 type SharedCache = Arc<Mutex<SlruState<Arc<InflightBlock>>>>;
 
@@ -60,6 +63,7 @@ pub(crate) struct StreamEngine {
     prefetch_sem: Arc<Semaphore>,
     tasks: TaskTracker,
     shutdown: Arc<AtomicBool>,
+    max_cache_bytes: usize,
     enabled: bool,
 }
 
@@ -76,6 +80,7 @@ impl StreamEngine {
             prefetch_sem: Arc::new(Semaphore::new(MAX_PREFETCH_CONCURRENCY)),
             tasks: TaskTracker::new(),
             shutdown: Arc::new(AtomicBool::new(false)),
+            max_cache_bytes,
             enabled: max_cache_bytes >= BLOCK_SIZE as usize,
         }
     }
@@ -127,8 +132,31 @@ impl StreamEngine {
         if !self.enabled || range.is_empty() || file_size == 0 {
             return self.storage.open(key, range).await;
         }
-        let key_arc: Arc<str> = Arc::from(key);
+        let range_len = range.end.saturating_sub(range.start);
         let first_block = range.start / BLOCK_SIZE;
+        let bulk_non_media = !hint.warm_tail && range_len >= BULK_BYPASS_MIN_BYTES;
+        let huge_bulk_stripe = file_size > self.max_cache_bytes as u64
+            && range_len >= 4 * 1024 * 1024
+            && first_block > 0;
+        if bulk_non_media || huge_bulk_stripe {
+            let bkey = BlockKey {
+                key: Arc::from(key),
+                block: first_block,
+            };
+            let in_cache = self
+                .state
+                .lock()
+                .map(|g| {
+                    g.hot.contains(&bkey)
+                        || g.window.contains(&bkey)
+                        || g.inflight.contains_key(&bkey)
+                })
+                .unwrap_or(false);
+            if !in_cache {
+                return self.storage.open(key, range).await;
+            }
+        }
+        let key_arc: Arc<str> = Arc::from(key);
         let last_req_block = (range.end - 1) / BLOCK_SIZE;
         let total_blocks = file_size.div_ceil(BLOCK_SIZE);
 

@@ -1,3 +1,4 @@
+mod download;
 mod models;
 mod sync;
 mod transfer;
@@ -101,8 +102,11 @@ impl TailDriveFfiClient {
     pub fn new(base_url: String, bearer_token: Option<String>) -> Result<Arc<Self>, FfiError> {
         let client =
             TailDriveClient::with_io_timeout(&base_url, bearer_token, Duration::from_secs(30))?;
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(4, 8))
+            .unwrap_or(4);
         let runtime = Builder::new_multi_thread()
-            .worker_threads(4)
+            .worker_threads(threads)
             .enable_all()
             .build()?;
         Ok(Arc::new(Self { client, runtime }))
@@ -185,7 +189,7 @@ impl TailDriveFfiClient {
         observer: Option<Box<dyn TransferObserver>>,
     ) -> Result<(), FfiError> {
         let remote = parse_path(&remote_path)?;
-        self.runtime.block_on(transfer::download(
+        self.runtime.block_on(download::download(
             &self.client,
             remote.as_str(),
             dest_local_path.as_ref(),
@@ -252,7 +256,7 @@ pub fn format_conflict_path(path: String, host: String, ts: String) -> Result<St
 #[uniffi::export]
 pub fn hash_file_sha256(local_path: String) -> Result<String, FfiError> {
     let mut file = File::open(local_path)?;
-    let mut buffer = vec![0; 64 * 1024];
+    let mut buffer = vec![0; 1024 * 1024];
     let mut sha256 = Sha256Hasher::new();
     loop {
         let read = file.read(&mut buffer)?;

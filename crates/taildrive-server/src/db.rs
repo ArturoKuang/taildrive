@@ -516,18 +516,18 @@ pub(crate) fn record_part(
     number: u64,
     key: &str,
     size: u64,
-) -> ApiResult<()> {
+) -> ApiResult<bool> {
     require_upload(conn, id)?;
-    conn.execute(
+    let retired = conn.execute(
         "INSERT INTO garbage SELECT object_key FROM upload_parts WHERE upload_id = ?1 AND part_num = ?2",
         params![id, number],
-    )?;
+    )? > 0;
     conn.execute(
         "INSERT INTO upload_parts (upload_id, part_num, object_key, size_bytes) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(upload_id, part_num) DO UPDATE SET object_key = excluded.object_key, size_bytes = excluded.size_bytes",
         params![id, number, key, size],
     )?;
-    Ok(())
+    Ok(retired)
 }
 
 pub(crate) fn remove_upload(conn: &Connection, id: &str) -> ApiResult<()> {

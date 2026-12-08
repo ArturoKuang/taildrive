@@ -108,6 +108,9 @@ pub struct InitUploadRequest {
     pub path: String,
     pub size_bytes: u64,
     pub mime: Option<String>,
+    /// Optional client-preferred part size in bytes (clamped by server to supported bounds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_size: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

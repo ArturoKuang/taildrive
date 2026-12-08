@@ -774,7 +774,7 @@ final class SyncWorker: @unchecked Sendable {
             guard control.permits() else { throw FfiError.Cancelled }
             var cursor: String?
             repeat {
-                let page = try client.listFiles(path: folder, cursor: cursor, limit: 100)
+                let page = try client.listFiles(path: folder, cursor: cursor, limit: 1000)
                 for item in page.items where item.name != ".DS_Store" {
                     items[item.path] = item
                     if item.kind == .folder { folders.append(item.path) }
@@ -916,7 +916,7 @@ final class SyncWorker: @unchecked Sendable {
         let folder = path.lastIndex(of: "/").map { String(path[..<$0]) } ?? ""
         var cursor: String?
         repeat {
-            let page = try client.listFiles(path: folder, cursor: cursor, limit: 100)
+            let page = try client.listFiles(path: folder, cursor: cursor, limit: 1000)
             if let item = page.items.first(where: { $0.path == path }) { return item }
             cursor = page.nextCursor
         } while cursor != nil

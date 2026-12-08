@@ -392,7 +392,7 @@ async fn init_upload(
     let upload = app
         .state
         .drive
-        .init_upload(path, payload.size_bytes, mime)
+        .init_upload(path, payload.size_bytes, mime, payload.part_size)
         .await?;
     Ok((StatusCode::CREATED, Json(upload)))
 }

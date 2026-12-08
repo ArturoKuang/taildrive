@@ -176,7 +176,7 @@ export async function sha256Blob(blob: Blob): Promise<string> {
   return sha256Buffer(buffer);
 }
 
-const HASH_CHUNK_BYTES = 2 * 1024 * 1024;
+const HASH_CHUNK_BYTES = 4 * 1024 * 1024;
 const SUBTLE_FAST_PATH_LIMIT = 8 * 1024 * 1024;
 
 export async function hashFile(

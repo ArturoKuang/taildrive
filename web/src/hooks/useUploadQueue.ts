@@ -10,11 +10,19 @@ import {
   putUploadPartXhr,
 } from '../lib/api';
 import { joinDrivePath, parentFolderPath } from '../lib/format';
-import { hashFile, sha256Blob } from '../lib/sha256';
+import { Sha256, hashFile, sha256Buffer } from '../lib/sha256';
 import type { FileItem, QuotaInfo } from '../types/api';
 
 const SINGLE_SHOT_THRESHOLD = 8 * 1024 * 1024;
+const PART_UPLOAD_CONCURRENCY = 4;
+const MAX_CONCURRENT_FILES = 4;
 const BACKOFF_MS = [1000, 2000, 4000];
+
+function preferredPartSize(sizeBytes: number): number {
+  if (sizeBytes <= 32 * 1024 * 1024) return 4 * 1024 * 1024;
+  if (sizeBytes <= 128 * 1024 * 1024) return 8 * 1024 * 1024;
+  return 16 * 1024 * 1024;
+}
 
 export type UploadPhase =
   | 'queued'
@@ -29,6 +37,7 @@ export type UploadPhase =
 interface Checkpoint {
   id: string;
   partSize: number;
+  confirmedParts: number[];
   confirmedBytes: number;
 }
 
@@ -108,6 +117,7 @@ export function useUploadQueue(options: UseUploadQueueOptions) {
   const [tasks, setTasks] = useState<UploadTask[]>([]);
   const tasksRef = useRef<UploadTask[]>([]);
   const controllers = useRef(new Map<string, AbortController>());
+  const pendingQueue = useRef<string[]>([]);
   const optionsRef = useRef(options);
   optionsRef.current = options;
 
@@ -127,6 +137,17 @@ export function useUploadQueue(options: UseUploadQueueOptions) {
     replaceTasks(tasksRef.current.map((task) => task.id === id ? { ...task, ...patch } : task));
   }
 
+  function drainPendingQueue() {
+    while (controllers.current.size < MAX_CONCURRENT_FILES && pendingQueue.current.length > 0) {
+      const nextId = pendingQueue.current.shift();
+      if (!nextId) break;
+      const task = tasksRef.current.find((entry) => entry.id === nextId);
+      if (task && task.phase === 'queued') {
+        void runTask(task);
+      }
+    }
+  }
+
   async function runTask(task: UploadTask, rehash = false) {
     const { id, file, sizeBytes, targetPath } = task;
     if (controllers.current.has(id)) return;
@@ -142,8 +163,14 @@ export function useUploadQueue(options: UseUploadQueueOptions) {
 
     try {
       let sha256 = rehash ? null : task.sha256;
-      if (!sha256) {
-        if (checkpoint) checkpoint = { ...checkpoint, confirmedBytes: 0 };
+      if (rehash && checkpoint) {
+        checkpoint = { ...checkpoint, confirmedParts: [], confirmedBytes: 0 };
+      }
+
+      // Single-shot files (<= 8 MiB) use hardware Web Crypto SHA-256 fast-path upfront.
+      // Multipart files (> 8 MiB) pipeline full-file hashing with 4-way parallel part uploads
+      // so bytes hit the wire immediately with zero serial pre-hash stall and a single disk pass.
+      if (sizeBytes <= SINGLE_SHOT_THRESHOLD && !sha256) {
         updateTask(id, { phase: 'hashing', uploadedBytes: 0, progress: 0, errorMessage: null, checkpoint });
         sha256 = await hashFile(file, (ratio) => updateTask(id, { progress: ratio * 0.15 }), signal);
         updateTask(id, { sha256, progress: 0.15 });
@@ -156,8 +183,10 @@ export function useUploadQueue(options: UseUploadQueueOptions) {
           updateTask(id, { phase: 'uploading', errorMessage: null });
 
           if (sizeBytes <= SINGLE_SHOT_THRESHOLD) {
+            const digest = sha256 ?? await hashFile(file, undefined, signal);
+            sha256 = digest;
             finish(await putSingleFileXhr({
-              path: targetPath, file, sha256, signal,
+              path: targetPath, file, sha256: digest, signal,
               onProgress: (loaded) => updateTask(id, {
                 uploadedBytes: loaded,
                 progress: 0.15 + (sizeBytes ? loaded / sizeBytes : 1) * 0.85,
@@ -167,34 +196,137 @@ export function useUploadQueue(options: UseUploadQueueOptions) {
           }
 
           if (!checkpoint) {
-            const init = await initResumableUpload({ path: targetPath, size_bytes: sizeBytes, mime: file.type || null });
-            checkpoint = { id: init.upload_id, partSize: init.part_size, confirmedBytes: 0 };
-            updateTask(id, { checkpoint, uploadedBytes: 0, progress: 0.15 });
+            const init = await initResumableUpload({
+              path: targetPath,
+              size_bytes: sizeBytes,
+              mime: file.type || null,
+              part_size: preferredPartSize(sizeBytes),
+            });
+            checkpoint = { id: init.upload_id, partSize: init.part_size, confirmedParts: [], confirmedBytes: 0 };
+            updateTask(id, { checkpoint, uploadedBytes: 0, progress: 0.02 });
           }
 
           const { partSize, id: uploadId } = checkpoint;
           if (!Number.isSafeInteger(partSize) || partSize <= 0) throw new Error('Server supplied an invalid part size.');
-          while (checkpoint.confirmedBytes < sizeBytes) {
-            signal.throwIfAborted();
-            const start = checkpoint.confirmedBytes;
-            const end = Math.min(start + partSize, sizeBytes);
-            const blob = file.slice(start, end);
-            const partHash = await sha256Blob(blob);
-            await putUploadPartXhr({
-              uploadId, partNum: start / partSize + 1, blob, sha256: partHash, signal,
-              onProgress: (loaded) => updateTask(id, {
-                uploadedBytes: start + loaded,
-                progress: 0.15 + ((start + loaded) / sizeBytes) * 0.8,
-              }),
+
+          const totalParts = Math.ceil(sizeBytes / partSize);
+          const confirmedSet = new Set<number>(checkpoint.confirmedParts);
+          const inFlightLoaded = new Map<number, number>();
+          let confirmedBytes = checkpoint.confirmedBytes;
+
+          const reportParallelProgress = () => {
+            let liveBytes = confirmedBytes;
+            for (const loaded of inFlightLoaded.values()) liveBytes += loaded;
+            const clamped = Math.min(liveBytes, sizeBytes);
+            updateTask(id, {
+              uploadedBytes: clamped,
+              progress: Math.min(0.95, 0.02 + (clamped / sizeBytes) * 0.93),
             });
-            checkpoint = { ...checkpoint, confirmedBytes: end };
-            updateTask(id, { checkpoint, uploadedBytes: end, progress: 0.15 + (end / sizeBytes) * 0.8 });
+          };
+
+          // Single sequential read + incremental full-file SHA-256 overlapped with 4-way
+          // parallel part uploads (each part hashed via hardware SubtleCrypto where available).
+          const needFullHash = !sha256;
+          const fullHasher = needFullHash ? new Sha256() : null;
+          let nextPartNum = 1;
+          let firstError: unknown = null;
+          const attemptController = new AbortController();
+          const onParentAbort = () => attemptController.abort();
+          signal.addEventListener('abort', onParentAbort, { once: true });
+
+          // Serialized reader step ensures fullHasher always sees parts in strict 1..N order
+          // while up to PART_UPLOAD_CONCURRENCY workers upload parts simultaneously.
+          let readGate: Promise<void> = Promise.resolve();
+          const takeNextPart = async (): Promise<{ partNum: number; buffer: ArrayBuffer; skipUpload: boolean } | null> => {
+            let release!: () => void;
+            const prev = readGate;
+            readGate = new Promise<void>((resolve) => { release = resolve; });
+            await prev;
+            try {
+              while (nextPartNum <= totalParts) {
+                if (firstError !== null || attemptController.signal.aborted) return null;
+                const partNum = nextPartNum++;
+                const alreadyConfirmed = confirmedSet.has(partNum);
+                if (alreadyConfirmed && !fullHasher) continue;
+                const start = (partNum - 1) * partSize;
+                const end = Math.min(start + partSize, sizeBytes);
+                const buffer = await file.slice(start, end).arrayBuffer();
+                if (fullHasher) {
+                  fullHasher.update(new Uint8Array(buffer));
+                }
+                if (alreadyConfirmed) continue;
+                return { partNum, buffer, skipUpload: false };
+              }
+              return null;
+            } finally {
+              release();
+            }
+          };
+
+          const workerCount = Math.min(PART_UPLOAD_CONCURRENCY, totalParts);
+          try {
+            await Promise.all(
+              Array.from({ length: workerCount }, async () => {
+                while (firstError === null && !attemptController.signal.aborted) {
+                  const next = await takeNextPart();
+                  if (!next || next.skipUpload) return;
+                  const { partNum, buffer } = next;
+                  const partLen = buffer.byteLength;
+                  try {
+                    const partHash = await sha256Buffer(buffer);
+                    if (attemptController.signal.aborted) return;
+                    const blob = new Blob([buffer]);
+                    await putUploadPartXhr({
+                      uploadId,
+                      partNum,
+                      blob,
+                      sha256: partHash,
+                      signal: attemptController.signal,
+                      onProgress: (loaded) => {
+                        inFlightLoaded.set(partNum, loaded);
+                        reportParallelProgress();
+                      },
+                    });
+                    inFlightLoaded.delete(partNum);
+                    confirmedSet.add(partNum);
+                    confirmedBytes += partLen;
+                    if (checkpoint) {
+                      checkpoint = {
+                        ...checkpoint,
+                        confirmedParts: Array.from(confirmedSet),
+                        confirmedBytes,
+                      };
+                      updateTask(id, { checkpoint });
+                    }
+                    reportParallelProgress();
+                  } catch (err) {
+                    inFlightLoaded.delete(partNum);
+                    if (firstError === null) {
+                      firstError = err;
+                      attemptController.abort();
+                    }
+                    return;
+                  }
+                }
+              }),
+            );
+          } finally {
+            signal.removeEventListener('abort', onParentAbort);
           }
 
+          if (firstError !== null) {
+            throw firstError;
+          }
           signal.throwIfAborted();
+
+          if (fullHasher) {
+            sha256 = fullHasher.digestHex();
+            updateTask(id, { sha256 });
+          }
+
           completing = true;
           updateTask(id, { phase: 'completing', progress: 0.96 });
-          finish(await completeResumableUpload(uploadId, sha256));
+          finish(await completeResumableUpload(uploadId, sha256!));
           return;
         } catch (error) {
           signal.throwIfAborted();
@@ -237,7 +369,7 @@ export function useUploadQueue(options: UseUploadQueueOptions) {
             checkpoint = null;
             updateTask(id, { checkpoint });
             // A completion may have committed before its response was lost.
-            if (completing) {
+            if (completing && sha256) {
               try {
                 const items = await listAllFilesInFolder(parentFolderPath(targetPath), signal);
                 const item = items.find((entry) => entry.path === targetPath && entry.sha256 === sha256 && entry.size_bytes === sizeBytes);
@@ -276,6 +408,7 @@ export function useUploadQueue(options: UseUploadQueueOptions) {
       });
     } finally {
       controllers.current.delete(id);
+      drainPendingQueue();
     }
   }
 
@@ -319,12 +452,14 @@ export function useUploadQueue(options: UseUploadQueueOptions) {
 
     if (toStart.length === 0) return;
     replaceTasks([...toStart, ...tasksRef.current]);
-    for (const task of toStart) void runTask(task);
+    for (const task of toStart) pendingQueue.current.push(task.id);
+    drainPendingQueue();
   }
 
   async function dismissTask(id: string) {
     const task = tasksRef.current.find((entry) => entry.id === id);
     if (!task || controllers.current.has(id)) return;
+    pendingQueue.current = pendingQueue.current.filter((queuedId) => queuedId !== id);
     if (task.checkpoint) {
       const controller = new AbortController();
       controllers.current.set(id, controller);
@@ -339,6 +474,7 @@ export function useUploadQueue(options: UseUploadQueueOptions) {
       }
     }
     replaceTasks(tasksRef.current.filter((entry) => entry.id !== id));
+    drainPendingQueue();
   }
 
   return {
@@ -348,7 +484,15 @@ export function useUploadQueue(options: UseUploadQueueOptions) {
       const task = tasksRef.current.find((entry) => entry.id === id);
       if (task?.phase === 'failed' || task?.phase === 'mismatch') void runTask(task, rehash);
     },
-    cancelTask: (id: string) => controllers.current.get(id)?.abort(),
+    cancelTask: (id: string) => {
+      pendingQueue.current = pendingQueue.current.filter((queuedId) => queuedId !== id);
+      const ctrl = controllers.current.get(id);
+      if (ctrl) {
+        ctrl.abort();
+      } else {
+        replaceTasks(tasksRef.current.filter((entry) => entry.id !== id));
+      }
+    },
     dismissTask: (id: string) => { void dismissTask(id); },
     clearFinished: () => replaceTasks(tasksRef.current.filter((entry) => entry.phase !== 'done')),
   };

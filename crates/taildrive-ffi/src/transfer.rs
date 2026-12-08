@@ -1,5 +1,5 @@
 use std::{
-    io,
+    io::{self, Read},
     path::Path,
     sync::{
         Arc,
@@ -8,26 +8,24 @@ use std::{
 };
 
 use bytes::Bytes;
-use futures_util::{StreamExt, stream};
+use futures_util::stream;
 use taildrive_core::{
-    client::{ClientError, TailDriveClient, UploadBody},
+    client::{ClientError, TailDriveClient, UploadBody, retry},
     hash::{Sha256Hasher, sha256_hex},
     models::{InitUploadRequest, InitUploadResponse, UploadResponse},
 };
-use tokio::{
-    fs::File,
-    io::{AsyncReadExt, AsyncWriteExt, BufWriter},
-};
+use tokio::sync::{Mutex, mpsc};
 
 use crate::{FfiError, UploadResult};
 
-const SINGLE_UPLOAD_LIMIT: u64 = 8 * 1024 * 1024;
-const PROGRESS_CHUNK: usize = 64 * 1024;
-const DOWNLOAD_WRITE_BUF: usize = 512 * 1024;
-/// Files at or above 4 MiB use 4-way work-stealing parallel HTTP Range striping (`If-Range` guarded).
-const PARALLEL_DOWNLOAD_MIN_BYTES: u64 = 4 * 1024 * 1024;
-const PARALLEL_STRIPE_BYTES: u64 = 2 * 1024 * 1024;
-const PARALLEL_WORKERS: usize = 4;
+/// Files at or below 4 MiB upload in a single `PUT /v1/files` (1 RTT, zero session overhead).
+const SINGLE_UPLOAD_LIMIT: u64 = 4 * 1024 * 1024;
+/// Maximum server-assigned part size accepted from `/v1/uploads`.
+const MAX_ACCEPTED_PART_SIZE: u64 = 32 * 1024 * 1024;
+/// Streaming chunk size when reporting upload progress (256 KiB amortizes poll/syscall overhead).
+const PROGRESS_CHUNK: usize = 256 * 1024;
+/// Concurrent TCP upload workers for multipart uploads (saturates Wi-Fi, Tailscale, LAN, and NVMe).
+const UPLOAD_CONCURRENCY: usize = 8;
 
 /// Return false to cancel. During upload, bytes represent body data sent;
 /// completion still depends on the server verifying and committing the file.
@@ -38,55 +36,124 @@ pub trait TransferObserver: Send + Sync {
     fn progress(&self, bytes: u64, total: u64) -> bool;
 }
 
-fn report(observer: Option<&dyn TransferObserver>, bytes: u64, total: u64) -> Result<(), FfiError> {
+pub(crate) fn report(
+    observer: Option<&dyn TransferObserver>,
+    bytes: u64,
+    total: u64,
+) -> Result<(), FfiError> {
     if observer.is_some_and(|observer| !observer.progress(bytes, total)) {
         return Err(FfiError::Cancelled);
     }
     Ok(())
 }
 
-struct UploadProgress {
+/// Choose an optimal part size from first principles so files >= 4 MiB expose enough parallel
+/// parts to saturate multiple TCP flows while keeping metadata/SQLite overhead low on huge files.
+fn preferred_part_size(size: u64) -> u64 {
+    if size <= 32 * 1024 * 1024 {
+        4 * 1024 * 1024
+    } else if size <= 128 * 1024 * 1024 {
+        8 * 1024 * 1024
+    } else {
+        16 * 1024 * 1024
+    }
+}
+
+struct UploadTracker {
     observer: Option<Arc<dyn TransferObserver>>,
     total: u64,
+    sent: Arc<AtomicU64>,
     cancelled: Arc<AtomicBool>,
 }
 
-impl UploadProgress {
-    fn report(&self, sent: u64) -> Result<(), FfiError> {
-        report(self.observer.as_deref(), sent, self.total)
+impl UploadTracker {
+    fn new(observer: Option<Arc<dyn TransferObserver>>, total: u64) -> Self {
+        Self {
+            observer,
+            total,
+            sent: Arc::new(AtomicU64::new(0)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
     }
 
-    fn body(&self, bytes: Vec<u8>, offset: u64) -> UploadBody {
+    fn report_exact(&self, bytes: u64) -> Result<(), FfiError> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(FfiError::Cancelled);
+        }
+        if let Err(err) = report(self.observer.as_deref(), bytes.min(self.total), self.total) {
+            self.cancelled.store(true, Ordering::Relaxed);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn build_body(&self, bytes: Bytes, digest: String) -> (UploadBody, Arc<AtomicU64>) {
+        let attempt_sent = Arc::new(AtomicU64::new(0));
         let Some(observer) = self.observer.clone() else {
-            return UploadBody::from_bytes(bytes.into());
+            return (
+                UploadBody {
+                    content_length: bytes.len() as u64,
+                    sha256: digest,
+                    body: bytes.into(),
+                },
+                attempt_sent,
+            );
         };
         if bytes.is_empty() {
-            return UploadBody::from_bytes(Bytes::new());
+            return (
+                UploadBody {
+                    content_length: 0,
+                    sha256: digest,
+                    body: Bytes::new().into(),
+                },
+                attempt_sent,
+            );
         }
+        let size = bytes.len() as u64;
+        let sent_global = self.sent.clone();
+        let attempt_counter = attempt_sent.clone();
         let cancelled = self.cancelled.clone();
         let total = self.total;
-        let size = bytes.len() as u64;
-        let digest = sha256_hex(&bytes);
-        let chunks = stream::unfold((Bytes::from(bytes), offset), move |(mut bytes, sent)| {
-            let next = if bytes.is_empty() {
+        let chunks = stream::unfold(bytes, move |mut remaining| {
+            let next = if remaining.is_empty() {
                 None
-            } else if observer.progress(sent, total) {
-                let chunk = bytes.split_to(bytes.len().min(PROGRESS_CHUNK));
-                let next_offset = sent + chunk.len() as u64;
-                Some((Ok(chunk), (bytes, next_offset)))
-            } else {
-                cancelled.store(true, Ordering::Relaxed);
+            } else if cancelled.load(Ordering::Relaxed) {
                 Some((
                     Err(io::Error::from(io::ErrorKind::Interrupted)),
-                    (Bytes::new(), sent),
+                    Bytes::new(),
                 ))
+            } else {
+                let chunk = remaining.split_to(remaining.len().min(PROGRESS_CHUNK));
+                let len = chunk.len() as u64;
+                attempt_counter.fetch_add(len, Ordering::Relaxed);
+                let done = sent_global.fetch_add(len, Ordering::Relaxed) + len;
+                if observer.progress(done.min(total), total) {
+                    Some((Ok(chunk), remaining))
+                } else {
+                    cancelled.store(true, Ordering::Relaxed);
+                    Some((
+                        Err(io::Error::from(io::ErrorKind::Interrupted)),
+                        Bytes::new(),
+                    ))
+                }
             };
             std::future::ready(next)
         });
-        UploadBody::streaming(size, digest, chunks)
+        (UploadBody::streaming(size, digest, chunks), attempt_sent)
     }
 
-    fn result<T>(&self, response: Result<T, ClientError>) -> Result<T, FfiError> {
+    fn rollback_attempt(&self, attempt_sent: &AtomicU64) {
+        let prev = attempt_sent.swap(0, Ordering::Relaxed);
+        if prev > 0 {
+            let _ = self
+                .sent
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    Some(cur.saturating_sub(prev))
+                });
+        }
+    }
+
+    fn map_result<T>(&self, response: Result<T, ClientError>) -> Result<T, FfiError> {
         if self.cancelled.load(Ordering::Relaxed) {
             return Err(FfiError::Cancelled);
         }
@@ -101,518 +168,237 @@ pub(crate) async fn upload(
     if_match: Option<&str>,
     observer: Option<Arc<dyn TransferObserver>>,
 ) -> Result<UploadResult, FfiError> {
-    let mut file = File::open(local).await?;
-    let metadata = file.metadata().await?;
-    if !metadata.is_file() {
-        return Err(FfiError::Io {
-            message: "upload source must be a regular file".into(),
-        });
-    }
-    let size = metadata.len();
-    let progress = UploadProgress {
-        observer,
-        total: size,
-        cancelled: Arc::new(AtomicBool::new(false)),
-    };
+    let path_buf = local.to_path_buf();
+    let (std_file, size) = tokio::task::spawn_blocking(move || -> Result<(std::fs::File, u64), FfiError> {
+        let file = std::fs::File::open(&path_buf)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(FfiError::Io {
+                message: "upload source must be a regular file".into(),
+            });
+        }
+        Ok((file, meta.len()))
+    })
+    .await
+    .map_err(|e| FfiError::Io {
+        message: e.to_string(),
+    })??;
+
+    let tracker = Arc::new(UploadTracker::new(observer, size));
     let mime = mime_guess::from_path(remote).first_raw();
-    progress.report(0)?;
+    tracker.report_exact(0)?;
+
     let response = if size <= SINGLE_UPLOAD_LIMIT {
-        let mut bytes = vec![0; size as usize];
-        file.read_exact(&mut bytes).await?;
-        progress.report(0)?;
-        let body = progress.body(bytes, 0);
-        progress.result(client.put_file(remote, body, mime, if_match).await)?
+        let (bytes, digest) =
+            tokio::task::spawn_blocking(move || -> io::Result<(Bytes, String)> {
+                let mut file = std_file;
+                let mut buf = vec![0_u8; size as usize];
+                file.read_exact(&mut buf)?;
+                let digest = sha256_hex(&buf);
+                Ok((Bytes::from(buf), digest))
+            })
+            .await
+            .map_err(|e| FfiError::Io {
+                message: e.to_string(),
+            })??;
+        tracker.report_exact(0)?;
+        let (body, _) = tracker.build_body(bytes, digest);
+        tracker.map_result(client.put_file(remote, body, mime, if_match).await)?
     } else {
         let session = client
             .init_upload(&InitUploadRequest {
                 path: remote.to_owned(),
                 size_bytes: size,
                 mime: mime.map(str::to_owned),
+                part_size: Some(preferred_part_size(size)),
             })
             .await?;
-        let result = upload_parts(client, &session, file, if_match, &progress).await;
+        let result = upload_parts_parallel(client, &session, std_file, if_match, &tracker).await;
         if result.is_err() {
             let _ = client.abort_upload(&session.upload_id).await;
         }
         result?
     };
-    let _ = progress.report(size);
+    let _ = tracker.report_exact(size);
     Ok(UploadResult {
         item: response.item,
         quota: response.quota,
     })
 }
 
-async fn upload_parts(
+/// Pipelined parallel multipart uploader:
+/// - 1 sequential blocking reader reads the file ONCE, computing the full-file SHA-256 on the fly
+///   while feeding a bounded channel of `part_size` buffers.
+/// - Up to `UPLOAD_CONCURRENCY` (6) concurrent workers compute per-part SHA-256 in parallel and
+///   upload parts over independent HTTP/1.1 TCP connections with automatic per-part retry.
+async fn upload_parts_parallel(
     client: &TailDriveClient,
     session: &InitUploadResponse,
-    mut file: File,
+    std_file: std::fs::File,
     if_match: Option<&str>,
-    progress: &UploadProgress,
+    tracker: &Arc<UploadTracker>,
 ) -> Result<UploadResponse, FfiError> {
-    if !(1..=SINGLE_UPLOAD_LIMIT).contains(&session.part_size) {
+    if !(1..=MAX_ACCEPTED_PART_SIZE).contains(&session.part_size) {
         return Err(FfiError::Integrity {
             message: "server returned an unsupported upload part size".into(),
         });
     }
 
-    let mut sha256 = Sha256Hasher::new();
-    let mut sent = 0;
-    let size = progress.total;
-    for part in 1..=size.div_ceil(session.part_size) {
-        progress.report(sent)?;
-        let mut bytes = vec![0; (size - sent).min(session.part_size) as usize];
-        file.read_exact(&mut bytes).await?;
-        sha256.update(&bytes);
-        let count = bytes.len() as u64;
-        let body = progress.body(bytes, sent);
-        progress.result(client.put_part(&session.upload_id, part, body).await)?;
-        sent += count;
-    }
-    progress.report(sent)?;
-    Ok(client
-        .complete_upload(&session.upload_id, &sha256.finish(), if_match)
-        .await?)
-}
+    let total = tracker.total;
+    let part_size = session.part_size;
+    let part_count = total.div_ceil(part_size);
+    let worker_count = UPLOAD_CONCURRENCY.min(part_count as usize).max(1);
 
-pub(crate) async fn download(
-    client: &TailDriveClient,
-    remote: &str,
-    dest: &Path,
-    observer: Option<Arc<dyn TransferObserver>>,
-) -> Result<(), FfiError> {
-    report(observer.as_deref(), 0, 0)?;
+    // Bounded channel strictly caps in-flight memory to `worker_count * part_size`.
+    let (tx, rx) = mpsc::channel::<(u64, Bytes)>(worker_count);
+    let shared_rx = Arc::new(Mutex::new(rx));
+    let aborted = Arc::new(AtomicBool::new(false));
 
-    #[cfg(unix)]
-    if let Some(meta) = probe_parallel_meta(client, remote).await? {
-        match download_parallel_striped(client, remote, dest, &meta, observer.clone()).await {
-            Ok(()) => return Ok(()),
-            Err(ParallelOutcome::Mutated) => {
-                // File changed mid-download (If-Range triggered); fall through to atomic single-stream.
+    // Decouple sequential disk reading from full-file SHA-256 hashing so all upload workers
+    // receive parts at NVMe speed (~5 GB/s) while the full-file hash overlaps on its own thread.
+    let (hash_tx, hash_rx) = std::sync::mpsc::sync_channel::<Bytes>(worker_count);
+    let full_hash_handle = tokio::task::spawn_blocking(move || -> String {
+        let mut full_hash = Sha256Hasher::new();
+        while let Ok(buf) = hash_rx.recv() {
+            full_hash.update(&buf);
+        }
+        full_hash.finish()
+    });
+
+    // Sequential disk reader producer (single sequential SSD pass).
+    let reader_cancelled = tracker.cancelled.clone();
+    let reader_aborted = aborted.clone();
+    let reader_handle = tokio::task::spawn_blocking(move || -> Result<(), FfiError> {
+        let mut file = std_file;
+        let mut offset = 0_u64;
+        for part_num in 1..=part_count {
+            if reader_cancelled.load(Ordering::Relaxed) {
+                return Err(FfiError::Cancelled);
             }
-            Err(ParallelOutcome::Error(err)) => return Err(err),
+            if reader_aborted.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let len = (total - offset).min(part_size) as usize;
+            let mut buf = vec![0_u8; len];
+            file.read_exact(&mut buf)?;
+            offset += len as u64;
+            let bytes = Bytes::from(buf);
+            if tx.blocking_send((part_num, bytes.clone())).is_err() {
+                return Ok(());
+            }
+            if hash_tx.send(bytes).is_err() {
+                return Ok(());
+            }
         }
-    }
+        Ok(())
+    });
 
-    download_single_stream(client, remote, dest, observer.as_deref()).await
-}
-
-async fn download_single_stream(
-    client: &TailDriveClient,
-    remote: &str,
-    dest: &Path,
-    observer: Option<&dyn TransferObserver>,
-) -> Result<(), FfiError> {
-    let response = client.download(remote, None).await?;
-    let expected_hash = response
-        .headers()
-        .get("x-content-sha256")
-        .and_then(|header| header.to_str().ok())
-        .ok_or_else(|| FfiError::Integrity {
-            message: "download has no SHA-256 checksum".into(),
-        })?
-        .to_owned();
-    let total = response.content_length().unwrap_or(0);
-    let dir = dest
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let (file, temp_path) = tempfile::NamedTempFile::new_in(dir)?.into_parts();
-    let mut writer = BufWriter::with_capacity(DOWNLOAD_WRITE_BUF, File::from_std(file));
-    let mut stream = response.bytes_stream();
-    let mut sha256 = Sha256Hasher::new();
-    let mut received = 0;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(ClientError::from)?;
-        writer.write_all(&chunk).await?;
-        sha256.update(&chunk);
-        received += chunk.len() as u64;
-        report(observer, received, total)?;
-    }
-    if sha256.finish() != expected_hash {
-        return Err(FfiError::Integrity {
-            message: "download SHA-256 does not match the server checksum".into(),
-        });
-    }
-    writer.flush().await?;
-    writer.into_inner().sync_all().await?;
-    report(observer, received, total)?;
-    temp_path.persist(dest).map_err(|error| error.error)?;
-    Ok(())
-}
-
-#[cfg(unix)]
-struct ParallelMeta {
-    size: u64,
-    etag: String,
-    sha256: String,
-}
-
-#[cfg(unix)]
-enum ParallelOutcome {
-    Mutated,
-    Error(FfiError),
-}
-
-#[cfg(unix)]
-async fn probe_parallel_meta(
-    client: &TailDriveClient,
-    remote: &str,
-) -> Result<Option<ParallelMeta>, FfiError> {
-    let head = match client.head_file(remote).await {
-        Ok(resp) => resp,
-        Err(ClientError::Api { status, .. } | ClientError::UnexpectedStatus(status))
-            if status.as_u16() == 405 =>
-        {
-            return Ok(None);
-        }
-        Err(err) => return Err(err.into()),
-    };
-    // reqwest::Response::content_length() returns body size (0 for HEAD), so parse the header directly.
-    let size = head
-        .headers()
-        .get("content-length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0);
-    if size < PARALLEL_DOWNLOAD_MIN_BYTES {
-        return Ok(None);
-    }
-    let accepts_ranges = head
-        .headers()
-        .get("accept-ranges")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
-    let etag = head
-        .headers()
-        .get("etag")
-        .and_then(|v| v.to_str().ok())
-        .filter(|v| !v.is_empty())
-        .map(str::to_owned);
-    let sha256 = head
-        .headers()
-        .get("x-content-sha256")
-        .and_then(|v| v.to_str().ok())
-        .filter(|v| !v.is_empty())
-        .map(str::to_owned);
-    match (accepts_ranges, etag, sha256) {
-        (true, Some(etag), Some(sha256)) => Ok(Some(ParallelMeta { size, etag, sha256 })),
-        _ => Ok(None),
-    }
-}
-
-#[cfg(unix)]
-async fn download_parallel_striped(
-    client: &TailDriveClient,
-    remote: &str,
-    dest: &Path,
-    meta: &ParallelMeta,
-    observer: Option<Arc<dyn TransferObserver>>,
-) -> Result<(), ParallelOutcome> {
-    use std::os::unix::fs::FileExt;
-
-    let dir = dest
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let (std_file, temp_path) = tempfile::NamedTempFile::new_in(dir)
-        .map_err(|e| ParallelOutcome::Error(e.into()))?
-        .into_parts();
-    std_file
-        .set_len(meta.size)
-        .map_err(|e| ParallelOutcome::Error(e.into()))?;
-    let shared_file = Arc::new(std_file);
-
-    let next_offset = Arc::new(AtomicU64::new(0));
-    let received = Arc::new(AtomicU64::new(0));
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let mutated = Arc::new(AtomicBool::new(false));
-    let worker_count = PARALLEL_WORKERS.min(meta.size.div_ceil(PARALLEL_STRIPE_BYTES) as usize);
-
-    let mut handles = Vec::with_capacity(worker_count);
+    let mut worker_handles = Vec::with_capacity(worker_count);
     for _ in 0..worker_count {
         let client = client.clone();
-        let remote = remote.to_owned();
-        let etag = meta.etag.clone();
-        let total = meta.size;
-        let file = shared_file.clone();
-        let next_offset = next_offset.clone();
-        let received = received.clone();
-        let cancelled = cancelled.clone();
-        let mutated = mutated.clone();
-        let observer = observer.clone();
+        let upload_id = session.upload_id.clone();
+        let rx = shared_rx.clone();
+        let tracker = tracker.clone();
+        let aborted = aborted.clone();
 
-        handles.push(tokio::spawn(async move {
+        worker_handles.push(tokio::spawn(async move {
             loop {
-                if cancelled.load(Ordering::Relaxed) {
+                if tracker.cancelled.load(Ordering::Relaxed) {
                     return Err(FfiError::Cancelled);
                 }
-                if mutated.load(Ordering::Relaxed) {
+                if aborted.load(Ordering::Relaxed) {
                     return Ok(());
                 }
-                let start = next_offset.fetch_add(PARALLEL_STRIPE_BYTES, Ordering::Relaxed);
-                if start >= total {
+                let next_part = {
+                    let mut guard = rx.lock().await;
+                    guard.recv().await
+                };
+                let Some((part_num, bytes)) = next_part else {
                     return Ok(());
-                }
-                let end = start.saturating_add(PARALLEL_STRIPE_BYTES).min(total);
-                let expected_len = (end - start) as usize;
-                let range_hdr = format!("bytes={start}-{}", end - 1);
-                let resp = client.download_if_range(&remote, &range_hdr, &etag).await?;
-                if resp.status().as_u16() != 206 {
-                    mutated.store(true, Ordering::Relaxed);
-                    return Ok(());
-                }
-                let mut buf = Vec::with_capacity(expected_len);
-                let mut stream = resp.bytes_stream();
-                while let Some(chunk) = stream.next().await {
-                    let chunk = chunk.map_err(ClientError::from)?;
-                    buf.extend_from_slice(&chunk);
-                    let done = received.fetch_add(chunk.len() as u64, Ordering::Relaxed)
-                        + chunk.len() as u64;
-                    if observer
-                        .as_deref()
-                        .is_some_and(|obs| !obs.progress(done.min(total), total))
-                    {
-                        cancelled.store(true, Ordering::Relaxed);
-                        return Err(FfiError::Cancelled);
+                };
+                // Compute per-part SHA-256 on the blocking pool in parallel across cores.
+                let hash_bytes = bytes.clone();
+                let part_digest =
+                    tokio::task::spawn_blocking(move || sha256_hex(&hash_bytes))
+                        .await
+                        .map_err(|e| FfiError::Io {
+                            message: e.to_string(),
+                        })?;
+
+                let upload_res = retry(|| {
+                    let client = client.clone();
+                    let upload_id = upload_id.clone();
+                    let bytes = bytes.clone();
+                    let digest = part_digest.clone();
+                    let tracker = tracker.clone();
+                    async move {
+                        if tracker.cancelled.load(Ordering::Relaxed) {
+                            return Err(ClientError::InvalidBaseUrl);
+                        }
+                        let (body, attempt_sent) = tracker.build_body(bytes, digest);
+                        let res = client.put_part(&upload_id, part_num, body).await;
+                        if res.is_err() {
+                            tracker.rollback_attempt(&attempt_sent);
+                        }
+                        res
                     }
+                })
+                .await;
+
+                if let Err(err) = tracker.map_result(upload_res) {
+                    aborted.store(true, Ordering::Relaxed);
+                    return Err(err);
                 }
-                if buf.len() != expected_len {
-                    return Err(FfiError::Integrity {
-                        message: "partial download stripe length mismatch".into(),
+            }
+        }));
+    }
+
+    let mut first_err: Option<FfiError> = None;
+    for handle in worker_handles {
+        match handle.await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                aborted.store(true, Ordering::Relaxed);
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+            Err(join_err) => {
+                aborted.store(true, Ordering::Relaxed);
+                if first_err.is_none() {
+                    first_err = Some(FfiError::Io {
+                        message: join_err.to_string(),
                     });
                 }
-                let write_file = file.clone();
-                tokio::task::spawn_blocking(move || -> io::Result<()> {
-                    let mut written = 0usize;
-                    while written < buf.len() {
-                        let n = write_file.write_at(&buf[written..], start + written as u64)?;
-                        if n == 0 {
-                            return Err(io::Error::new(
-                                io::ErrorKind::WriteZero,
-                                "failed to write download stripe",
-                            ));
-                        }
-                        written += n;
-                    }
-                    Ok(())
-                })
-                .await
-                .map_err(|e| FfiError::Io {
-                    message: e.to_string(),
-                })??;
             }
-        }));
-    }
-
-    for handle in handles {
-        let res = handle.await.map_err(|e| {
-            ParallelOutcome::Error(FfiError::Io {
-                message: e.to_string(),
-            })
-        })?;
-        res.map_err(ParallelOutcome::Error)?;
-    }
-    if mutated.load(Ordering::Relaxed) {
-        return Err(ParallelOutcome::Mutated);
-    }
-
-    // Verify full-file SHA-256 and fsync before atomic persist.
-    let hash_file = shared_file.clone();
-    let total = meta.size;
-    let actual_hash = tokio::task::spawn_blocking(move || -> io::Result<String> {
-        let mut hasher = Sha256Hasher::new();
-        let mut buf = vec![0_u8; 1024 * 1024];
-        let mut offset = 0_u64;
-        while offset < total {
-            let want = ((total - offset) as usize).min(buf.len());
-            let n = hash_file.read_at(&mut buf[..want], offset)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-            offset += n as u64;
         }
-        hash_file.sync_all()?;
-        Ok(hasher.finish())
-    })
-    .await
-    .map_err(|e| {
-        ParallelOutcome::Error(FfiError::Io {
-            message: e.to_string(),
-        })
-    })?
-    .map_err(|e| ParallelOutcome::Error(e.into()))?;
-
-    if actual_hash != meta.sha256 {
-        return Err(ParallelOutcome::Error(FfiError::Integrity {
-            message: "download SHA-256 does not match the server checksum".into(),
-        }));
     }
-    drop(shared_file);
-    report(observer.as_deref(), meta.size, meta.size).map_err(ParallelOutcome::Error)?;
-    temp_path
-        .persist(dest)
-        .map_err(|error| ParallelOutcome::Error(error.error.into()))?;
-    Ok(())
-}
+    // Drop receiver before joining reader so reader cannot block on a full channel.
+    drop(shared_rx);
 
-#[cfg(test)]
-mod tests {
-    #[cfg(unix)]
-    use std::sync::atomic::AtomicUsize;
-
-    #[cfg(unix)]
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpListener,
+    match reader_handle.await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return Err(first_err.unwrap_or(err)),
+        Err(join_err) => {
+            return Err(first_err.unwrap_or(FfiError::Io {
+                message: join_err.to_string(),
+            }));
+        }
+    }
+    let full_sha256 = match full_hash_handle.await {
+        Ok(hash) => hash,
+        Err(join_err) => {
+            return Err(first_err.unwrap_or(FfiError::Io {
+                message: join_err.to_string(),
+            }));
+        }
     };
-
-    #[cfg(unix)]
-    use super::*;
-
-    #[cfg(unix)]
-    struct CountObserver {
-        last_bytes: AtomicU64,
-        cancel_after: Option<u64>,
+    if let Some(err) = first_err {
+        return Err(err);
     }
 
-    #[cfg(unix)]
-    impl TransferObserver for CountObserver {
-        fn progress(&self, bytes: u64, _total: u64) -> bool {
-            self.last_bytes.fetch_max(bytes, Ordering::SeqCst);
-            self.cancel_after.is_none_or(|cap| bytes < cap)
-        }
-    }
-
-    #[cfg(unix)]
-    async fn spawn_range_server(
-        payload: Arc<Vec<u8>>,
-        fallback_payload: Option<Arc<Vec<u8>>>,
-    ) -> (String, Arc<AtomicUsize>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let range_hits = Arc::new(AtomicUsize::new(0));
-        let hits = range_hits.clone();
-
-        tokio::spawn(async move {
-            let sha = sha256_hex(payload.as_slice());
-            let etag = format!("\"{sha}\"");
-            while let Ok((mut sock, _)) = listener.accept().await {
-                let payload = payload.clone();
-                let fallback = fallback_payload.clone();
-                let sha = sha.clone();
-                let etag = etag.clone();
-                let hits = hits.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let Ok(n) = sock.read(&mut buf).await else {
-                        return;
-                    };
-                    if n == 0 {
-                        return;
-                    }
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let first_line = req.lines().next().unwrap_or("");
-                    if first_line.starts_with("HEAD ") {
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nX-Content-SHA256: {sha}\r\nConnection: close\r\n\r\n",
-                            payload.len()
-                        );
-                        let _ = sock.write_all(resp.as_bytes()).await;
-                        return;
-                    }
-                    let range_line = req
-                        .lines()
-                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
-                        .and_then(|l| l.split_once(':'))
-                        .map(|(_, v)| v.trim().to_owned());
-
-                    if let Some(range) = range_line {
-                        let hit = hits.fetch_add(1, Ordering::SeqCst);
-                        if let Some(fb) = fallback
-                            && hit >= 1
-                        {
-                            let fb_sha = sha256_hex(fb.as_slice());
-                            let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"{fb_sha}\"\r\nX-Content-SHA256: {fb_sha}\r\nConnection: close\r\n\r\n",
-                                fb.len()
-                            );
-                            let _ = sock.write_all(resp.as_bytes()).await;
-                            let _ = sock.write_all(&fb).await;
-                            return;
-                        }
-                        let bounds = range.strip_prefix("bytes=").unwrap();
-                        let (s, e) = bounds.split_once('-').unwrap();
-                        let start: usize = s.parse().unwrap();
-                        let end: usize = e.parse().unwrap();
-                        let slice = &payload[start..=end];
-                        let resp = format!(
-                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nETag: {etag}\r\nX-Content-SHA256: {sha}\r\nConnection: close\r\n\r\n",
-                            slice.len(),
-                            payload.len()
-                        );
-                        let _ = sock.write_all(resp.as_bytes()).await;
-                        let _ = sock.write_all(slice).await;
-                    } else {
-                        let body = fallback.unwrap_or(payload);
-                        let body_sha = sha256_hex(body.as_slice());
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"{body_sha}\"\r\nX-Content-SHA256: {body_sha}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        );
-                        let _ = sock.write_all(resp.as_bytes()).await;
-                        let _ = sock.write_all(&body).await;
-                    }
-                });
-            }
-        });
-
-        (format!("http://{addr}"), range_hits)
-    }
-
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn parallel_striped_download_verifies_hash_and_falls_back_on_mutation() {
-        let size = 5 * 1024 * 1024 + 137;
-        let payload: Vec<u8> = (0..size).map(|i| ((i * 31) % 251) as u8).collect();
-        let (base, hits) = spawn_range_server(Arc::new(payload.clone()), None).await;
-        let client = TailDriveClient::new(&base, None).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("movie.mp4");
-        let obs = Arc::new(CountObserver {
-            last_bytes: AtomicU64::new(0),
-            cancel_after: None,
-        });
-
-        download(&client, "movie.mp4", &dest, Some(obs.clone()))
-            .await
-            .unwrap();
-        assert!(hits.load(Ordering::SeqCst) >= 3);
-        assert_eq!(obs.last_bytes.load(Ordering::SeqCst), size as u64);
-        assert_eq!(std::fs::read(&dest).unwrap(), payload);
-
-        // Mid-download mutation (If-Range returns 200) cleanly falls back to atomic single-stream.
-        let v2 = b"new-short-version-after-overwrite".to_vec();
-        let (base2, _) =
-            spawn_range_server(Arc::new(payload.clone()), Some(Arc::new(v2.clone()))).await;
-        let client2 = TailDriveClient::new(&base2, None).unwrap();
-        let dest2 = dir.path().join("mutated.mp4");
-        download(&client2, "mutated.mp4", &dest2, None)
-            .await
-            .unwrap();
-        assert_eq!(std::fs::read(&dest2).unwrap(), v2);
-
-        // Observer cancellation terminates parallel download cleanly.
-        let cancel_obs = Arc::new(CountObserver {
-            last_bytes: AtomicU64::new(0),
-            cancel_after: Some(64 * 1024),
-        });
-        let dest3 = dir.path().join("cancelled.mp4");
-        let err = download(&client, "movie.mp4", &dest3, Some(cancel_obs))
-            .await
-            .unwrap_err();
-        assert!(matches!(err, FfiError::Cancelled));
-        assert!(!dest3.exists());
-    }
+    tracker.report_exact(total)?;
+    Ok(client
+        .complete_upload(&session.upload_id, &full_sha256, if_match)
+        .await?)
 }

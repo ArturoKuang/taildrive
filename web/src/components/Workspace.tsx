@@ -2,8 +2,8 @@ import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import { Cloud, LayoutGrid, List, Upload, X } from 'lucide-react';
 import { useUploadQueue, type QuotaBlockInfo } from '../hooks/useUploadQueue';
 import {
-  createFolder, createShare, deleteFile, fetchFileContent, fileContentUrl,
-  listAllFilesInFolder, listShares, revokeShare, setSyncMode,
+  createFolder, createShare, createStreamTicket, deleteFile, fetchFileContent, fileContentUrl,
+  getContentUrl, listAllFilesInFolder, listShares, revokeShare, setSyncMode,
 } from '../lib/api';
 import { copyTextToClipboard, formatBytes, formatGigabytes, joinDrivePath, parentFolderPath } from '../lib/format';
 import type { UiFixtureSnapshot } from '../lib/uiFixture';
@@ -431,16 +431,32 @@ export function Workspace({
   async function download(item: FileItem) {
     if (!online) return;
     try {
-      const url = hasToken
-        ? URL.createObjectURL((await fetchFileContent(item.path)).blob)
-        : fileContentUrl(item.path);
+      let url: string;
+      let revokeAfter = false;
+      if (hasToken) {
+        try {
+          // Stream-ticket download delegates directly to the browser's native C++ download
+          // manager with zero JS RAM buffering and instant start even for multi-GB files.
+          const { ticket } = await createStreamTicket(item.path);
+          url = getContentUrl(item.path, {
+            version: item.sha256,
+            disposition: 'attachment',
+            ticket,
+          });
+        } catch {
+          url = URL.createObjectURL((await fetchFileContent(item.path)).blob);
+          revokeAfter = true;
+        }
+      } else {
+        url = getContentUrl(item.path, { version: item.sha256, disposition: 'attachment' }) || fileContentUrl(item.path);
+      }
       const link = document.createElement('a');
       link.href = url;
       link.download = item.name;
       document.body.append(link);
       link.click();
       link.remove();
-      if (hasToken) window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
+      if (revokeAfter) window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
     } catch (error) {
       reportError(error);
     }

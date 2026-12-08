@@ -748,6 +748,7 @@ async fn drive_stateful_interleaved_phases_and_concurrent_waves() {
                         path: path.to_owned(),
                         size_bytes: size as u64,
                         mime: Some("application/octet-stream".to_owned()),
+                        part_size: None,
                     };
                     match client.init_upload(&req).await {
                         Ok(init) => {
@@ -1012,6 +1013,7 @@ async fn drive_stateful_interleaved_phases_and_concurrent_waves() {
                             path: format!("b/wave_{t}.bin"),
                             size_bytes: data.len() as u64,
                             mime: None,
+                            part_size: None,
                         };
                         if let Ok(init) = client.init_upload(&req).await {
                             let _ = client
@@ -1208,6 +1210,7 @@ async fn drive_if_match_cas_and_raw_local_fs_quota_waves() {
                         path: format!("hot/side_{wave}_{i}.bin"),
                         size_bytes: data.len() as u64,
                         mime: None,
+                        part_size: None,
                     };
                     if let Ok(init) = client.init_upload(&req).await {
                         if client
@@ -1283,6 +1286,7 @@ async fn drive_if_match_cas_and_raw_local_fs_quota_waves() {
             path: format!("hot/race_{wave}.bin"),
             size_bytes: 180,
             mime: None,
+            part_size: None,
         };
         if let Ok(init) = client.init_upload(&init_req).await {
             let uid = init.upload_id;

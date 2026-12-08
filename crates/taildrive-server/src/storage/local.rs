@@ -3,7 +3,10 @@ use std::{
     io,
     ops::Range,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use async_trait::async_trait;
@@ -13,13 +16,14 @@ use tokio::{fs, sync::mpsc, task::spawn_blocking};
 
 use super::{ByteStream, StorageBackend, StorageError};
 
-/// Ranges at or below 1 MiB are read in a single `pread` syscall directly into a zero-copy `Bytes`.
-const SINGLE_SHOT_MAX: usize = 1024 * 1024;
+/// Ranges at or below 4 MiB are read in a single `pread` syscall directly into a zero-copy `Bytes`.
+/// Covers StreamEngine 1 MiB blocks AND 2-4 MiB parallel download stripes in one syscall.
+const SINGLE_SHOT_MAX: usize = 4 * 1024 * 1024;
 /// First chunk of a large uncached stream is small to minimize TTFB and fill TCP IW immediately.
 const INITIAL_STREAM_CHUNK: usize = 64 * 1024;
-/// Steady-state read size amortizes syscalls by 256x vs 4 KiB default buffers.
-const MAX_STREAM_CHUNK: usize = 1024 * 1024;
-/// Bounded read-ahead pipeline depth (at most 8 MiB in flight per uncached large stream).
+/// Steady-state read size amortizes syscalls by 512x vs 4 KiB default buffers.
+const MAX_STREAM_CHUNK: usize = 2 * 1024 * 1024;
+/// Bounded read-ahead pipeline depth (at most 16 MiB in flight per uncached large stream).
 const PIPELINE_DEPTH: usize = 8;
 /// Maximum open read-only file descriptors cached for lock-free `pread` across Range requests.
 const MAX_CACHED_FDS: usize = 128;
@@ -84,6 +88,7 @@ impl FdCache {
 pub struct LocalFsStorage {
     root: PathBuf,
     fds: Arc<Mutex<FdCache>>,
+    created_buckets: Arc<[AtomicBool; 256]>,
 }
 
 impl LocalFsStorage {
@@ -94,11 +99,21 @@ impl LocalFsStorage {
         Ok(Self {
             root,
             fds: Arc::new(Mutex::new(FdCache::new())),
+            created_buckets: Arc::new(std::array::from_fn(|_| AtomicBool::new(false))),
         })
     }
 
     fn blob(&self, key: &str) -> PathBuf {
         self.root.join("blobs").join(key)
+    }
+
+    fn hex_bucket_index(key: &str) -> Option<usize> {
+        let bytes = key.as_bytes();
+        if bytes.len() >= 3 && bytes[2] == b'/' {
+            u8::from_str_radix(&key[..2], 16).ok().map(usize::from)
+        } else {
+            None
+        }
     }
 
     async fn open_cached(&self, key: &str) -> Result<(Arc<std::fs::File>, u64), StorageError> {
@@ -133,9 +148,30 @@ impl StorageBackend for LocalFsStorage {
 
     async fn publish(&self, key: &str, staged: &Path) -> Result<(), StorageError> {
         let dest = self.blob(key);
-        let parent = dest.parent().expect("blob directory");
-        fs::create_dir_all(parent).await?;
-        fs::rename(staged, &dest).await?;
+        let staged = staged.to_path_buf();
+        let bucket = Self::hex_bucket_index(key);
+        let dir_cached = bucket
+            .map(|idx| self.created_buckets[idx].load(Ordering::Acquire))
+            .unwrap_or(false);
+        let buckets = self.created_buckets.clone();
+        spawn_blocking(move || -> io::Result<()> {
+            if dir_cached {
+                match std::fs::rename(&staged, &dest) {
+                    Ok(()) => return Ok(()),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::rename(&staged, &dest)?;
+            if let Some(idx) = bucket {
+                buckets[idx].store(true, Ordering::Release);
+            }
+            Ok(())
+        })
+        .await??;
         Ok(())
     }
 
@@ -201,6 +237,10 @@ impl StorageBackend for LocalFsStorage {
 
     async fn disk_free_bytes(&self) -> Result<Option<u64>, StorageError> {
         free_on_disk(self.root.clone()).await.map(Some)
+    }
+
+    fn local_blob_path(&self, key: &str) -> Option<PathBuf> {
+        Some(self.blob(key))
     }
 }
 

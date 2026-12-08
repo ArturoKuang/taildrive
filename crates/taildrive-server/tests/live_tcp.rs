@@ -782,6 +782,7 @@ async fn resumable_upload_persists_parts_enforces_quota_and_allows_retry() {
         path: "resumable/payload.bin".to_owned(),
         size_bytes: total,
         mime: None,
+        part_size: None,
     };
     let upload = client.init_upload(&init).await.unwrap();
     assert_eq!(client.init_upload(&init).await.unwrap(), upload);
@@ -887,6 +888,7 @@ async fn resumable_upload_persists_parts_enforces_quota_and_allows_retry() {
             path: "abort".to_owned(),
             size_bytes: 1,
             mime: None,
+            part_size: None,
         })
         .await
         .unwrap();

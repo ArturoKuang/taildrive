@@ -11,9 +11,9 @@ use super::{ByteStream, StorageBackend, StorageError};
 
 /// Threshold above which direct uncached S3 opens switch to parallel chunked OpenDAL reads.
 const S3_PARALLEL_READ_THRESHOLD: u64 = 2 * 1024 * 1024;
-const S3_PARALLEL_CHUNK_BYTES: usize = 1024 * 1024;
-const S3_PARALLEL_CONCURRENCY: usize = 4;
-const S3_PUBLISH_READ_BUF: usize = 1024 * 1024;
+const S3_PARALLEL_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+const S3_PARALLEL_CONCURRENCY: usize = 8;
+const S3_PUBLISH_READ_BUF: usize = 2 * 1024 * 1024;
 const S3_PUBLISH_PART_BYTES: usize = 8 * 1024 * 1024;
 
 pub struct S3Config {
@@ -68,7 +68,7 @@ fn build_tuned_http_client(endpoint: Option<&str>) -> Result<reqwest::Client, re
         .http1_only()
         .tcp_nodelay(true)
         .pool_idle_timeout(Duration::from_secs(60))
-        .pool_max_idle_per_host(32)
+        .pool_max_idle_per_host(64)
         .connect_timeout(Duration::from_secs(5))
         .read_timeout(Duration::from_secs(30));
     if is_loopback_endpoint(endpoint) {
