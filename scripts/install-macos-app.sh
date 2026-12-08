@@ -54,9 +54,10 @@ if ! mv "$tmp_dir/extracted/TailDrive.app" "$target_app" 2>/dev/null; then
     /usr/bin/ditto "$tmp_dir/extracted/TailDrive.app" "$target_app"
 fi
 rm -rf "$backup_app"
-/usr/bin/pkill -x TailDriveThumbnailExtension >/dev/null 2>&1 || true
-/usr/bin/pkill -x TailDrivePreviewExtension >/dev/null 2>&1 || true
-/usr/bin/pkill -x TailDriveFinderSync >/dev/null 2>&1 || true
+current_uid=$(id -u)
+/usr/bin/pkill -u "$current_uid" -x TailDriveThumbnailExtension >/dev/null 2>&1 || true
+/usr/bin/pkill -u "$current_uid" -x TailDrivePreviewExtension >/dev/null 2>&1 || true
+/usr/bin/pkill -u "$current_uid" -x TailDriveFinderSync >/dev/null 2>&1 || true
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$target_app" >/dev/null 2>&1 || true
 for ext_spec in \
     "TailDriveThumbnailExtension.appex:com.taildrive.macos.thumbnail" \
@@ -65,15 +66,24 @@ for ext_spec in \
 do
     ext_name="${ext_spec%%:*}"
     ext_id="${ext_spec##*:}"
-    if [ -d "$target_app/Contents/PlugIns/$ext_name" ]; then
-        /usr/bin/pluginkit -a "$target_app/Contents/PlugIns/$ext_name" >/dev/null 2>&1 || true
+    ext_path="$target_app/Contents/PlugIns/$ext_name"
+    if [ -d "$ext_path" ]; then
+        /usr/bin/pluginkit -m -v -A -D -i "$ext_id" 2>/dev/null \
+            | awk -F'\t' '$NF ~ /^\// {print $NF}' \
+            | while IFS= read -r stale_path; do
+                if [ -n "$stale_path" ] && [ "$stale_path" != "$ext_path" ]; then
+                    /usr/bin/pluginkit -r "$stale_path" >/dev/null 2>&1 || true
+                fi
+            done
+        /usr/bin/pluginkit -a "$ext_path" >/dev/null 2>&1 || true
         /usr/bin/pluginkit -e use -i "$ext_id" >/dev/null 2>&1 || true
     fi
 done
 /usr/bin/qlmanage -r >/dev/null 2>&1 || true
 /usr/bin/qlmanage -r cache >/dev/null 2>&1 || true
-/usr/bin/pkill -x TailDriveThumbnailExtension >/dev/null 2>&1 || true
-/usr/bin/pkill -x com.apple.quicklook.ThumbnailsAgent >/dev/null 2>&1 || true
+/usr/bin/pkill -u "$current_uid" -x TailDriveThumbnailExtension >/dev/null 2>&1 || true
+/usr/bin/pkill -u "$current_uid" -x com.apple.quicklook.ThumbnailsAgent >/dev/null 2>&1 || true
+/usr/bin/pkill -u "$current_uid" -x iconservicesagent >/dev/null 2>&1 || true
 
 echo "Installed TailDrive ${version} -> ${target_app}"
 if [ "${TAILDRIVE_NO_LAUNCH:-0}" != "1" ]; then

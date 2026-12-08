@@ -751,6 +751,33 @@ final class TailDriveSyncKitTests: XCTestCase {
         }
     }
 
+    func testInvalidatePlaceholderThumbnailsTouchesOnlyPlaceholders() throws {
+        try withTemporaryDirectory { root in
+            let sub = root.appendingPathComponent("s23/DCIM", isDirectory: true)
+            try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+            let stubA = sub.appendingPathComponent("DSC08451.jpg.taildrive")
+            let regular = sub.appendingPathComponent("notes.md")
+            try Data().write(to: stubA)
+            try Data("hello".utf8).write(to: regular)
+
+            let past = Date(timeIntervalSinceNow: -180)
+            try FileManager.default.setAttributes([.modificationDate: past], ofItemAtPath: stubA.path)
+            try FileManager.default.setAttributes([.modificationDate: past], ofItemAtPath: regular.path)
+
+            let count = FinderDecoration.invalidatePlaceholderThumbnails(under: root)
+            XCTAssertEqual(count, 1)
+
+            let stubMtime = try XCTUnwrap(
+                FileManager.default.attributesOfItem(atPath: stubA.path)[.modificationDate] as? Date
+            )
+            let regularMtime = try XCTUnwrap(
+                FileManager.default.attributesOfItem(atPath: regular.path)[.modificationDate] as? Date
+            )
+            XCTAssertGreaterThan(stubMtime.timeIntervalSince(past), 120)
+            XCTAssertLessThan(abs(regularMtime.timeIntervalSince(past)), 2)
+        }
+    }
+
     func testAutoEvictsOldestIdleHydratedCopiesOverBudgetWithoutLosingEdits() throws {
         try withTestServer { server, root in
             let files = FileManager.default

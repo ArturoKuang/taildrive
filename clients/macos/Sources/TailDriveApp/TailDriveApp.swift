@@ -189,90 +189,116 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate {
         guard bundleURL.pathExtension == "app" else { return }
         let lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
         guard FileManager.default.isExecutableFile(atPath: lsregister) else { return }
+        let syncFolder = Self.model?.configuration?.folder
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("TailDrive", isDirectory: true)
+
         DispatchQueue.global(qos: .background).async {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: lsregister)
-            process.arguments = ["-f", bundleURL.path]
-            process.standardOutput = FileHandle.nullDevice
-            process.standardError = FileHandle.nullDevice
-            try? process.run()
-            process.waitUntilExit()
-
-            let pluginkit = "/usr/bin/pluginkit"
-            guard FileManager.default.isExecutableFile(atPath: pluginkit) else { return }
-            let extensions: [(String, String)] = [
-                ("TailDriveThumbnailExtension.appex", "com.taildrive.macos.thumbnail"),
-                ("TailDrivePreviewExtension.appex", "com.taildrive.macos.preview"),
-                ("TailDriveFinderSync.appex", "com.taildrive.macos.findersync"),
-            ]
-            for (filename, bundleID) in extensions {
-                let appexURL = bundleURL.appendingPathComponent("Contents/PlugIns/\(filename)")
-                guard FileManager.default.fileExists(atPath: appexURL.path) else { continue }
-                for args in [["-a", appexURL.path], ["-e", "use", "-i", bundleID]] {
-                    let pk = Process()
-                    pk.executableURL = URL(fileURLWithPath: pluginkit)
-                    pk.arguments = args
-                    pk.standardOutput = FileHandle.nullDevice
-                    pk.standardError = FileHandle.nullDevice
-                    try? pk.run()
-                    pk.waitUntilExit()
-                }
-            }
-
-            // Reset Quick Look's on-disk thumbnail cache and recycle stale XPC extension workers
-            // once per app build so upgraded thumbnail renderers take effect immediately in Finder
-            // without keeping pre-upgrade extension binaries alive in ThumbnailsAgent.
             let buildKey = "TailDriveRegisteredExtensionBuild"
             let currentBuild = [
                 Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "",
                 Bundle.main.object(forInfoDictionaryKey: "TailDriveCommitSHA") as? String ?? "",
             ].joined(separator: ":")
             let defaults = UserDefaults.standard
-            if !currentBuild.isEmpty, defaults.string(forKey: buildKey) != currentBuild {
-                let pkill = "/usr/bin/pkill"
-                if FileManager.default.isExecutableFile(atPath: pkill) {
-                    for procName in [
-                        "TailDriveThumbnailExtension",
-                        "TailDrivePreviewExtension",
-                        "TailDriveFinderSync",
-                    ] {
-                        let proc = Process()
-                        proc.executableURL = URL(fileURLWithPath: pkill)
-                        proc.arguments = ["-x", procName]
-                        proc.standardOutput = FileHandle.nullDevice
-                        proc.standardError = FileHandle.nullDevice
-                        try? proc.run()
-                        proc.waitUntilExit()
-                    }
+            let buildChanged = !currentBuild.isEmpty && defaults.string(forKey: buildKey) != currentBuild
+            let pkill = "/usr/bin/pkill"
+            let pluginkit = "/usr/bin/pluginkit"
+            let uid = String(getuid())
+
+            let extensions: [(String, String)] = [
+                ("TailDriveThumbnailExtension.appex", "com.taildrive.macos.thumbnail"),
+                ("TailDrivePreviewExtension.appex", "com.taildrive.macos.preview"),
+                ("TailDriveFinderSync.appex", "com.taildrive.macos.findersync"),
+            ]
+
+            // 1. On upgrade, stop stale pre-upgrade XPC workers BEFORE re-registering so
+            //    FinderSync stays enabled afterward and ThumbnailsAgent cannot reuse old binaries.
+            if buildChanged, FileManager.default.isExecutableFile(atPath: pkill) {
+                for procName in [
+                    "TailDriveThumbnailExtension",
+                    "TailDrivePreviewExtension",
+                    "TailDriveFinderSync",
+                ] {
+                    Self.runQuietly(pkill, ["-u", uid, "-x", procName])
                 }
+            }
+
+            // 2. Register the running app bundle with LaunchServices.
+            Self.runQuietly(lsregister, ["-f", bundleURL.path])
+
+            // 3. Remove any stale duplicate extension registrations (e.g., an older TailDrive.app
+            //    in /Applications or ~/Downloads) and register/enable the running bundle's copies.
+            if FileManager.default.isExecutableFile(atPath: pluginkit) {
+                for (filename, bundleID) in extensions {
+                    let appexURL = bundleURL
+                        .appendingPathComponent("Contents/PlugIns/\(filename)")
+                        .standardizedFileURL
+                    guard FileManager.default.fileExists(atPath: appexURL.path) else { continue }
+                    for registeredPath in Self.registeredPluginPaths(for: bundleID, pluginkit: pluginkit) {
+                        let standardized = URL(fileURLWithPath: registeredPath).standardizedFileURL
+                        if standardized != appexURL {
+                            Self.runQuietly(pluginkit, ["-r", registeredPath])
+                        }
+                    }
+                    Self.runQuietly(pluginkit, ["-a", appexURL.path])
+                    Self.runQuietly(pluginkit, ["-e", "use", "-i", bundleID])
+                }
+            }
+
+            // 4. Once per build upgrade, clear Quick Look & IconServices caches and touch existing
+            //    `.taildrive` placeholders so Finder drops its in-memory thumbnail cache even in
+            //    already-open windows.
+            if buildChanged {
                 let qlmanage = "/usr/bin/qlmanage"
                 if FileManager.default.isExecutableFile(atPath: qlmanage) {
-                    for args in [["-r"], ["-r", "cache"]] {
-                        let ql = Process()
-                        ql.executableURL = URL(fileURLWithPath: qlmanage)
-                        ql.arguments = args
-                        ql.standardOutput = FileHandle.nullDevice
-                        ql.standardError = FileHandle.nullDevice
-                        try? ql.run()
-                        ql.waitUntilExit()
-                    }
+                    Self.runQuietly(qlmanage, ["-r"])
+                    Self.runQuietly(qlmanage, ["-r", "cache"])
                 }
                 if FileManager.default.isExecutableFile(atPath: pkill) {
                     for procName in [
                         "TailDriveThumbnailExtension",
                         "com.apple.quicklook.ThumbnailsAgent",
+                        "iconservicesagent",
                     ] {
-                        let proc = Process()
-                        proc.executableURL = URL(fileURLWithPath: pkill)
-                        proc.arguments = ["-x", procName]
-                        proc.standardOutput = FileHandle.nullDevice
-                        proc.standardError = FileHandle.nullDevice
-                        try? proc.run()
-                        proc.waitUntilExit()
+                        Self.runQuietly(pkill, ["-u", uid, "-x", procName])
                     }
                 }
+                _ = FinderDecoration.invalidatePlaceholderThumbnails(under: syncFolder)
                 defaults.set(currentBuild, forKey: buildKey)
             }
         }
+    }
+
+    private nonisolated static func runQuietly(_ executable: String, _ args: [String]) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: executable)
+        proc.arguments = args
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try? proc.run()
+        proc.waitUntilExit()
+    }
+
+    private nonisolated static func registeredPluginPaths(for bundleID: String, pluginkit: String) -> [String] {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: pluginkit)
+        proc.arguments = ["-m", "-v", "-A", "-D", "-i", bundleID]
+        let stdout = Pipe()
+        proc.standardOutput = stdout
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+        } catch {
+            return []
+        }
+        let data = stdout.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        guard let output = String(data: data, encoding: .utf8) else { return [] }
+        return output
+            .split(whereSeparator: \.isNewline)
+            .compactMap { line -> String? in
+                guard let lastField = line.split(separator: "\t").last else { return nil }
+                let path = lastField.trimmingCharacters(in: .whitespaces)
+                return path.hasPrefix("/") ? path : nil
+            }
     }
 }

@@ -55,11 +55,45 @@ public enum FinderDecoration {
         guard !jpegData.isEmpty else { return }
         if (try? writeDataXattr(jpegData, name: thumbnailXattr, at: url)) != nil {
             writeStringXattr("\(thumbnailMarkerPrefix)\(normalized)", name: thumbnailShaXattr, at: url)
-            // `setxattr` only updates ctime; macOS `com.apple.quicklook.ThumbnailsAgent` keys its
-            // cache by (inode, mtime, size), so bump mtime to invalidate any cached fallback/old
-            // thumbnail immediately.
+            // `setxattr` only updates ctime; macOS `com.apple.quicklook.ThumbnailsAgent` and Finder
+            // key their caches by (inode, mtime, size), so bump mtime and notify Workspace to
+            // invalidate any cached fallback/old thumbnail immediately.
             _ = utimensat(AT_FDCWD, url.path, nil, 0)
+            NSWorkspace.shared.noteFileSystemChanged(url.path)
         }
+    }
+
+    /// Touches every `.taildrive` placeholder under `root` (`utimensat` + `noteFileSystemChanged`)
+    /// so Finder's in-memory thumbnail cache, `iconservicesagent`, and `ThumbnailsAgent`'s
+    /// `(inode, mtime, size)` disk cache immediately re-render existing placeholders after a
+    /// thumbnail extension upgrade — even inside already-open Finder windows.
+    @discardableResult
+    public static func invalidatePlaceholderThumbnails(under root: URL) -> Int {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: root.path),
+              let enumerator = fm.enumerator(
+                  at: root,
+                  includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+                  options: [.skipsHiddenFiles]
+              ) else {
+            return 0
+        }
+        var touchedCount = 0
+        var touchedParents: Set<String> = []
+        for case let url as URL in enumerator {
+            guard url.pathExtension.lowercased() == PlaceholderStub.fileExtension else { continue }
+            let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard values?.isRegularFile == true, values?.isSymbolicLink != true else { continue }
+            if utimensat(AT_FDCWD, url.path, nil, 0) == 0 {
+                touchedCount += 1
+                NSWorkspace.shared.noteFileSystemChanged(url.path)
+                touchedParents.insert(url.deletingLastPathComponent().path)
+            }
+        }
+        for parent in touchedParents {
+            NSWorkspace.shared.noteFileSystemChanged(parent)
+        }
+        return touchedCount
     }
 
     public static func markThumbnailUnavailable(sha256: String, at url: URL) {

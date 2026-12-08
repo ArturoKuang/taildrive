@@ -55,7 +55,7 @@ final class AppUpdaterTests: XCTestCase {
         }
     }
 
-    func testSwapScriptRecyclesExtensionsAndThumbnailsAgentOnLaunch() {
+    func testSwapScriptRecyclesExtensionsAndThumbnailsAgentOnLaunch() throws {
         let target = URL(fileURLWithPath: "/tmp/TailDrive.app", isDirectory: true)
         let staged = URL(fileURLWithPath: "/tmp/staged/TailDrive.app", isDirectory: true)
         let backup = URL(fileURLWithPath: "/tmp/.TailDrive.app.backup", isDirectory: true)
@@ -66,11 +66,24 @@ final class AppUpdaterTests: XCTestCase {
             backupApp: backup,
             launchUpdated: true
         )
-        XCTAssertTrue(script.contains("/usr/bin/pkill -x TailDriveThumbnailExtension"))
-        XCTAssertTrue(script.contains("/usr/bin/pkill -x TailDrivePreviewExtension"))
-        XCTAssertTrue(script.contains("/usr/bin/pkill -x TailDriveFinderSync"))
-        XCTAssertTrue(script.contains("/usr/bin/pkill -x com.apple.quicklook.ThumbnailsAgent"))
+        XCTAssertTrue(script.contains("TailDriveThumbnailExtension"))
+        XCTAssertTrue(script.contains("TailDrivePreviewExtension"))
+        XCTAssertTrue(script.contains("TailDriveFinderSync"))
+        XCTAssertTrue(script.contains("com.apple.quicklook.ThumbnailsAgent"))
+        XCTAssertTrue(script.contains("iconservicesagent"))
+        XCTAssertTrue(script.contains("/usr/bin/pluginkit -r"))
         XCTAssertTrue(script.contains("/usr/bin/qlmanage -r cache"))
+
+        try withTempDir { root in
+            let scriptURL = root.appendingPathComponent("swap-syntax.sh")
+            try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+            let check = Process()
+            check.executableURL = URL(fileURLWithPath: "/bin/sh")
+            check.arguments = ["-n", scriptURL.path]
+            try check.run()
+            check.waitUntilExit()
+            XCTAssertEqual(check.terminationStatus, 0)
+        }
     }
 
     private func makeDummyBundle(

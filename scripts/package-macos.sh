@@ -62,7 +62,7 @@ cat > "$thumb_appex/Contents/Info.plist" <<EOF
 	<key>CFBundlePackageType</key>
 	<string>XPC!</string>
 	<key>CFBundleShortVersionString</key>
-	<string>${base_version}</string>
+	<string>${base_version}.${build_number}</string>
 	<key>CFBundleSupportedPlatforms</key>
 	<array>
 		<string>MacOSX</string>
@@ -122,7 +122,7 @@ cat > "$preview_appex/Contents/Info.plist" <<EOF
 	<key>CFBundlePackageType</key>
 	<string>XPC!</string>
 	<key>CFBundleShortVersionString</key>
-	<string>${base_version}</string>
+	<string>${base_version}.${build_number}</string>
 	<key>CFBundleSupportedPlatforms</key>
 	<array>
 		<string>MacOSX</string>
@@ -181,7 +181,7 @@ cat > "$findersync_appex/Contents/Info.plist" <<EOF
 	<key>CFBundlePackageType</key>
 	<string>XPC!</string>
 	<key>CFBundleShortVersionString</key>
-	<string>${base_version}</string>
+	<string>${base_version}.${build_number}</string>
 	<key>CFBundleSupportedPlatforms</key>
 	<array>
 		<string>MacOSX</string>

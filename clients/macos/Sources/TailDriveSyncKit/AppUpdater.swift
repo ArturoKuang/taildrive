@@ -450,9 +450,10 @@ public final class AppUpdater: ObservableObject {
         fi
 
         if [ "$LAUNCH" = "1" ]; then
-            /usr/bin/pkill -x TailDriveThumbnailExtension >/dev/null 2>&1 || true
-            /usr/bin/pkill -x TailDrivePreviewExtension >/dev/null 2>&1 || true
-            /usr/bin/pkill -x TailDriveFinderSync >/dev/null 2>&1 || true
+            CURRENT_UID=$(id -u)
+            /usr/bin/pkill -u "$CURRENT_UID" -x TailDriveThumbnailExtension >/dev/null 2>&1 || true
+            /usr/bin/pkill -u "$CURRENT_UID" -x TailDrivePreviewExtension >/dev/null 2>&1 || true
+            /usr/bin/pkill -u "$CURRENT_UID" -x TailDriveFinderSync >/dev/null 2>&1 || true
             /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET" >/dev/null 2>&1 || true
             for ext_spec in \
                 "TailDriveThumbnailExtension.appex:com.taildrive.macos.thumbnail" \
@@ -461,15 +462,24 @@ public final class AppUpdater: ObservableObject {
             do
                 ext_name="${ext_spec%%:*}"
                 ext_id="${ext_spec##*:}"
-                if [ -d "$TARGET/Contents/PlugIns/$ext_name" ]; then
-                    /usr/bin/pluginkit -a "$TARGET/Contents/PlugIns/$ext_name" >/dev/null 2>&1 || true
+                ext_path="$TARGET/Contents/PlugIns/$ext_name"
+                if [ -d "$ext_path" ]; then
+                    /usr/bin/pluginkit -m -v -A -D -i "$ext_id" 2>/dev/null \
+                        | awk -F'\\t' 'substr($NF, 1, 1) == "/" {print $NF}' \
+                        | while IFS= read -r stale_path; do
+                            if [ -n "$stale_path" ] && [ "$stale_path" != "$ext_path" ]; then
+                                /usr/bin/pluginkit -r "$stale_path" >/dev/null 2>&1 || true
+                            fi
+                        done
+                    /usr/bin/pluginkit -a "$ext_path" >/dev/null 2>&1 || true
                     /usr/bin/pluginkit -e use -i "$ext_id" >/dev/null 2>&1 || true
                 fi
             done
             /usr/bin/qlmanage -r >/dev/null 2>&1 || true
             /usr/bin/qlmanage -r cache >/dev/null 2>&1 || true
-            /usr/bin/pkill -x TailDriveThumbnailExtension >/dev/null 2>&1 || true
-            /usr/bin/pkill -x com.apple.quicklook.ThumbnailsAgent >/dev/null 2>&1 || true
+            /usr/bin/pkill -u "$CURRENT_UID" -x TailDriveThumbnailExtension >/dev/null 2>&1 || true
+            /usr/bin/pkill -u "$CURRENT_UID" -x com.apple.quicklook.ThumbnailsAgent >/dev/null 2>&1 || true
+            /usr/bin/pkill -u "$CURRENT_UID" -x iconservicesagent >/dev/null 2>&1 || true
             if ! /usr/bin/open -n "$TARGET"; then
                 rm -rf "$TARGET"
                 restore_backup
