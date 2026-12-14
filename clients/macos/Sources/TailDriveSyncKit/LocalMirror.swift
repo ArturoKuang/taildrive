@@ -56,6 +56,7 @@ struct LocalMirror {
         var entries: [String: LocalEntry] = [:]
         var nextHashes: [String: (FileStamp, String)] = [:]
         var nextPlaceholders: [String: (FileStamp, PlaceholderStub)] = [:]
+        var uncachedFiles: [(path: String, url: URL, stamp: FileStamp)] = []
         var pending: [(String, URL)] = [("", root)]
         while let (parent, directory) = pending.popLast() {
             try requireDirectory(directory)
@@ -112,16 +113,65 @@ struct LocalMirror {
                 if let existing = entries[path], existing.materialization == .full {
                     throw SyncError.message("Multiple local items map to \(path).")
                 }
-                let hash: String
                 if let cached = hashes[path], cached.0 == stamp {
-                    hash = cached.1
+                    nextHashes[path] = (stamp, cached.1)
+                    entries[path] = LocalEntry(kind: .file, size: UInt64(stamp.size), sha256: cached.1, materialization: .full)
                 } else {
-                    hash = try TailDriveFFI.hashFileSha256(localPath: child.path)
+                    // Reserve the slot immediately so duplicate normalized paths are caught during traversal.
+                    entries[path] = LocalEntry(kind: .file, size: UInt64(stamp.size), sha256: nil, materialization: .full)
+                    uncachedFiles.append((path: path, url: child, stamp: stamp))
                 }
-                nextHashes[path] = (stamp, hash)
-                entries[path] = LocalEntry(kind: .file, size: UInt64(stamp.size), sha256: hash, materialization: .full)
             }
         }
+
+        if uncachedFiles.count == 1, let single = uncachedFiles.first {
+            let hash = try TailDriveFFI.hashFileSha256(localPath: single.url.path)
+            nextHashes[single.path] = (single.stamp, hash)
+            entries[single.path] = LocalEntry(
+                kind: .file, size: UInt64(single.stamp.size), sha256: hash, materialization: .full
+            )
+        } else if uncachedFiles.count > 1 {
+            let workerCount = min(uncachedFiles.count, max(2, min(4, ProcessInfo.processInfo.activeProcessorCount)))
+            let lock = NSLock()
+            var hashedResults: [(path: String, stamp: FileStamp, hash: String)] = []
+            hashedResults.reserveCapacity(uncachedFiles.count)
+            var firstError: Error?
+            let sem = DispatchSemaphore(value: workerCount)
+            let group = DispatchGroup()
+            let queue = DispatchQueue(label: "com.taildrive.macos.scan.hash", qos: .utility, attributes: .concurrent)
+
+            for item in uncachedFiles {
+                if lock.withLock({ firstError != nil }) { break }
+                sem.wait()
+                group.enter()
+                queue.async {
+                    defer {
+                        sem.signal()
+                        group.leave()
+                    }
+                    if lock.withLock({ firstError != nil }) { return }
+                    do {
+                        let hash = try TailDriveFFI.hashFileSha256(localPath: item.url.path)
+                        lock.withLock {
+                            hashedResults.append((item.path, item.stamp, hash))
+                        }
+                    } catch {
+                        lock.withLock {
+                            if firstError == nil { firstError = error }
+                        }
+                    }
+                }
+            }
+            group.wait()
+            if let firstError { throw firstError }
+            for result in hashedResults {
+                nextHashes[result.path] = (result.stamp, result.hash)
+                entries[result.path] = LocalEntry(
+                    kind: .file, size: UInt64(result.stamp.size), sha256: result.hash, materialization: .full
+                )
+            }
+        }
+
         hashes = nextHashes
         placeholders = nextPlaceholders
         return entries

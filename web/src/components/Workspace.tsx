@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
-import { Cloud, LayoutGrid, List, Upload, X } from 'lucide-react';
+import { Cloud, Download, LayoutGrid, List, Upload, X } from 'lucide-react';
+import { useDownloadQueue } from '../hooks/useDownloadQueue';
 import { useUploadQueue, type QuotaBlockInfo } from '../hooks/useUploadQueue';
 import {
-  createFolder, createShare, createStreamTicket, deleteFile, fetchFileContent, fileContentUrl,
-  getContentUrl, listAllFilesInFolder, listShares, revokeShare, setSyncMode,
+  createFolder, createShare, deleteFile, listAllFilesInFolder, listShares, revokeShare, setSyncMode,
 } from '../lib/api';
 import { copyTextToClipboard, formatBytes, formatGigabytes, joinDrivePath, parentFolderPath } from '../lib/format';
 import type { UiFixtureSnapshot } from '../lib/uiFixture';
@@ -52,6 +52,8 @@ export function Workspace({
   const [viewerPath, setViewerPath] = useState<string | null>(null);
   const [sort, setSort] = useState<Sort>({ field: 'name', direction: 'asc' });
   const [selection, setSelection] = useState<string | null>(fixture?.selectedPath ?? null);
+  const [checkedPaths, setCheckedPaths] = useState<Set<string>>(() => new Set());
+  const lastCheckedPath = useRef<string | null>(null);
   const [inspectedPath, setInspectedPath] = useState<string | null>(fixture?.selectedPath ?? null);
   const [folders, setFolders] = useState<Map<string, FileItem[]>>(() =>
     fixture ? new Map([['', fixture.items]]) : new Map(),
@@ -100,6 +102,10 @@ export function Workspace({
 
   const selected = items.find((item) => item.path === selection) ?? null;
   const inspected = items.find((item) => item.path === inspectedPath) ?? null;
+  const checkedFiles = useMemo(
+    () => items.filter((item) => item.type === 'file' && checkedPaths.has(item.path)),
+    [items, checkedPaths],
+  );
 
   const refreshFolder = () => setFolderRefresh((value) => value + 1);
   const refreshShares = () => setSharesRefresh((value) => value + 1);
@@ -228,17 +234,56 @@ export function Workspace({
     onChecksumMismatch: (name) => setNotice({ text: `Integrity mismatch for ${name}. The upload was discarded.`, tone: 'danger' }),
     onApiError,
   });
-  const transfersPending = queue.tasks.some(({ phase }) => phase !== 'done' && phase !== 'failed' && phase !== 'mismatch');
+  const downloadQueue = useDownloadQueue({
+    hasToken,
+    onApiError,
+    onDuplicate: (dupPath) => setNotice({ text: `A download for ${dupPath} is already in progress.`, tone: 'danger' }),
+  });
+  const transfersPending =
+    queue.tasks.some(({ phase }) => phase !== 'done' && phase !== 'failed' && phase !== 'mismatch') ||
+    downloadQueue.tasks.some(({ phase }) => phase !== 'done' && phase !== 'failed');
 
   function navigate(folder: string) {
     if (folder === path) return;
     setPath(folder);
     setSearch('');
     setSelection(null);
+    setCheckedPaths(new Set());
+    lastCheckedPath.current = null;
     setInspectedPath(null);
     setViewerPath(null);
     setFolderError(null);
     setLoadingFolder(online);
+  }
+
+  function toggleCheck(item: FileItem, shiftKey: boolean) {
+    if (item.type !== 'file') return;
+    const fileItems = items.filter((entry) => entry.type === 'file');
+    setCheckedPaths((current) => {
+      const next = new Set(current);
+      if (shiftKey && lastCheckedPath.current) {
+        const startIdx = fileItems.findIndex((entry) => entry.path === lastCheckedPath.current);
+        const endIdx = fileItems.findIndex((entry) => entry.path === item.path);
+        if (startIdx !== -1 && endIdx !== -1) {
+          const [lo, hi] = startIdx < endIdx ? [startIdx, endIdx] : [endIdx, startIdx];
+          for (let i = lo; i <= hi; i++) next.add(fileItems[i].path);
+          return next;
+        }
+      }
+      if (next.has(item.path)) next.delete(item.path);
+      else next.add(item.path);
+      return next;
+    });
+    lastCheckedPath.current = item.path;
+  }
+
+  function toggleCheckAll() {
+    const fileItems = items.filter((entry) => entry.type === 'file');
+    setCheckedPaths((current) => {
+      const allChecked = fileItems.length > 0 && fileItems.every((entry) => current.has(entry.path));
+      if (allChecked) return new Set();
+      return new Set(fileItems.map((entry) => entry.path));
+    });
   }
 
   function changeViewMode(next: ViewMode) {
@@ -320,6 +365,12 @@ export function Workspace({
         setShares((current) => current?.filter((share) =>
           share.path !== item.path && !share.path.startsWith(`${item.path}/`)) ?? null);
         if (selection === item.path) setSelection(null);
+        setCheckedPaths((current) => {
+          if (!current.has(item.path)) return current;
+          const next = new Set(current);
+          next.delete(item.path);
+          return next;
+        });
         if (inspectedPath === item.path) setInspectedPath(null);
         if (viewerPath === item.path) setViewerPath(null);
         refreshFolder();
@@ -428,38 +479,15 @@ export function Workspace({
     }
   }
 
-  async function download(item: FileItem) {
+  function download(item: FileItem) {
     if (!online) return;
-    try {
-      let url: string;
-      let revokeAfter = false;
-      if (hasToken) {
-        try {
-          // Stream-ticket download delegates directly to the browser's native C++ download
-          // manager with zero JS RAM buffering and instant start even for multi-GB files.
-          const { ticket } = await createStreamTicket(item.path);
-          url = getContentUrl(item.path, {
-            version: item.sha256,
-            disposition: 'attachment',
-            ticket,
-          });
-        } catch {
-          url = URL.createObjectURL((await fetchFileContent(item.path)).blob);
-          revokeAfter = true;
-        }
-      } else {
-        url = getContentUrl(item.path, { version: item.sha256, disposition: 'attachment' }) || fileContentUrl(item.path);
-      }
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = item.name;
-      document.body.append(link);
-      link.click();
-      link.remove();
-      if (revokeAfter) window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
-    } catch (error) {
-      reportError(error);
-    }
+    downloadQueue.enqueueItems([item]);
+  }
+
+  function downloadSelected() {
+    if (!online || checkedFiles.length === 0) return;
+    downloadQueue.enqueueItems(checkedFiles);
+    setCheckedPaths(new Set());
   }
 
   function startUpload(files: FileList) {
@@ -592,7 +620,27 @@ export function Workspace({
               >
                 <div className="folder-toolbar">
                   <div className="folder-toolbar-left">
-                    {currentFolderItem && (currentFolderItem.sync_mode ?? 'offline') === 'online_only' ? (
+                    {checkedFiles.length > 0 ? (
+                      <>
+                        <span className="folder-count tabular">{checkedFiles.length} selected</span>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          disabled={!online}
+                          onClick={downloadSelected}
+                        >
+                          <Download size={13} aria-hidden="true" />
+                          <span>Download ({checkedFiles.length})</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => setCheckedPaths(new Set())}
+                        >
+                          Clear
+                        </button>
+                      </>
+                    ) : currentFolderItem && (currentFolderItem.sync_mode ?? 'offline') === 'online_only' ? (
                       <button
                         type="button"
                         className="folder-sync-chip"
@@ -658,6 +706,7 @@ export function Workspace({
                 <FileTable
                   items={items}
                   selectedPath={selection}
+                  checkedPaths={checkedPaths}
                   busySyncPath={busySyncPath}
                   sort={sort}
                   viewMode={viewMode}
@@ -669,12 +718,14 @@ export function Workspace({
                   online={online}
                   onSort={changeSort}
                   onSelect={(item) => setSelection(item.path)}
+                  onToggleCheck={toggleCheck}
+                  onToggleCheckAll={toggleCheckAll}
                   onInspect={inspectItem}
                   onOpen={openItem}
                   onView={viewItem}
                   onShare={openCreateLink}
                   onToggleSyncMode={(item, nextMode) => { void changeSyncMode(item, nextMode); }}
-                  onDownload={(item) => { void download(item); }}
+                  onDownload={download}
                   onDelete={openDelete}
                   onUpload={() => fileInput.current?.click()}
                   onRefresh={refreshFolder}
@@ -694,7 +745,7 @@ export function Workspace({
                   onOpen={openItem}
                   onView={viewItem}
                   onSetSyncMode={(item, mode) => { void changeSyncMode(item, mode); }}
-                  onDownload={(item) => { void download(item); }}
+                  onDownload={download}
                   onShare={openCreateLink}
                   onDelete={openDelete}
                   onCopy={(value, label) => { void copy(value, label); }}
@@ -716,7 +767,7 @@ export function Workspace({
                       setViewerPath(next.path);
                     }}
                     onClose={() => setViewerPath(null)}
-                    onDownload={(target) => { void download(target); }}
+                    onDownload={download}
                     onShare={openCreateLink}
                     onDelete={openDelete}
                     onSetSyncMode={(target, mode) => { void changeSyncMode(target, mode); }}
@@ -748,11 +799,17 @@ export function Workspace({
       }} />
       <UploadTray
         tasks={queue.tasks}
+        downloadTasks={downloadQueue.tasks}
         writable={writable}
+        online={online}
         onRetry={queue.retryTask}
         onCancel={queue.cancelTask}
         onDismiss={queue.dismissTask}
         onClear={queue.clearFinished}
+        onRetryDownload={downloadQueue.retryTask}
+        onCancelDownload={downloadQueue.cancelTask}
+        onDismissDownload={downloadQueue.dismissTask}
+        onClearDownloads={downloadQueue.clearFinished}
       />
       {dialog && (
         <WorkspaceDialog

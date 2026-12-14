@@ -7,15 +7,20 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 internal enum class DriveTab(val title: String) { Files("Files"), Backup("Backup"), Transfers("Transfers") }
@@ -333,15 +338,24 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                 val repository = drive.repositories.open(connection)
                 if (item.isFolder) {
                     val filesToPin = collectFolderFiles(repository, item.path)
-                    var saved = 0
-                    for (child in filesToPin) {
-                        downloadAndPinFile(repository, account, child)
-                        saved++
+                    val saved = AtomicInteger(0)
+                    coroutineScope {
+                        filesToPin.map { child ->
+                            async(Dispatchers.IO) {
+                                drive.transfersCoordinator.downloadPermits.withPermit {
+                                    downloadAndPinFile(repository, account, child)
+                                    saved.incrementAndGet()
+                                }
+                            }
+                        }.awaitAll()
                     }
                     withContext(Dispatchers.IO) { drive.offline.markFolderPinned(account, item.path) }
-                    notices.trySend("Made ${item.name} available offline ($saved ${if (saved == 1) "file" else "files"})")
+                    val count = saved.get()
+                    notices.trySend("Made ${item.name} available offline ($count ${if (count == 1) "file" else "files"})")
                 } else {
-                    downloadAndPinFile(repository, account, item)
+                    drive.transfersCoordinator.downloadPermits.withPermit {
+                        downloadAndPinFile(repository, account, item)
+                    }
                     notices.trySend("${item.name} is now available offline")
                 }
             } catch (cancelled: CancellationException) {
@@ -445,17 +459,23 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
 
     fun dismissShare() { mutable.update { it.copy(share = null) } }
 
-    fun queueUpload(uri: Uri, parent: String) = action { repository ->
+    fun queueUpload(uri: Uri, parent: String) = queueUploads(listOf(uri), parent)
+
+    fun queueUploads(uris: List<Uri>, parent: String) = action { repository ->
+        if (uris.isEmpty()) return@action
         val connection = requireConnection()
         val resolution = drive.context.contentResolver
-        val info = withContext(Dispatchers.IO) { resolution.documentInfo(uri) }
-        if (info.size >= 0) repository.health().quota.checkUpload(info.size)
-        val path = DrivePaths.child(parent, info.name)
-        val task = withContext(Dispatchers.IO) {
-            drive.transfers.add(connection, uri, path, info.mime, TransferKind.Upload, info.size)
+        val infos = withContext(Dispatchers.IO) { uris.map { it to resolution.documentInfo(it) } }
+        val knownTotal = infos.sumOf { (_, info) -> info.size.coerceAtLeast(0L) }
+        if (knownTotal > 0L) repository.health().quota.checkUpload(knownTotal)
+        val tasks = withContext(Dispatchers.IO) {
+            infos.map { (uri, info) ->
+                val path = DrivePaths.child(parent, info.name)
+                drive.transfers.add(connection, uri, path, info.mime, TransferKind.Upload, info.size)
+            }
         }
-        drive.schedule(task)
-        notices.trySend("Upload queued")
+        tasks.forEach { drive.schedule(it) }
+        notices.trySend(if (tasks.size == 1) "Upload queued" else "${tasks.size} uploads queued")
     }
 
     fun queueDownload(uri: Uri, item: DriveItem) = action {

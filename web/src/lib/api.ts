@@ -309,6 +309,99 @@ export async function fetchFileContent(
   };
 }
 
+export interface FileRangeChunkResult {
+  buffer: ArrayBuffer;
+  status: number;
+  contentType: string;
+  contentRange: string | null;
+  etag: string | null;
+  sha256: string | null;
+}
+
+export async function fetchFileRange(
+  path: string,
+  options?: {
+    range?: string;
+    ifRange?: string | null;
+    signal?: AbortSignal;
+    onProgress?: (loadedBytes: number) => void;
+  },
+): Promise<FileRangeChunkResult> {
+  const extra: Record<string, string> = {};
+  if (options?.range) extra['Range'] = options.range;
+  if (options?.ifRange) extra['If-Range'] = options.ifRange;
+
+  let res: Response;
+  try {
+    res = await fetch(fileContentUrl(path), {
+      cache: 'no-store',
+      method: 'GET',
+      headers: authHeaders(extra),
+      signal: options?.signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    throw new ApiClientError({
+      status: 0,
+      code: 'ERR_NETWORK',
+      message: 'Unable to fetch file content',
+      retryable: true,
+      isNetworkError: true,
+    });
+  }
+
+  if (!res.ok) {
+    throw await parseErrorResponse(res);
+  }
+
+  const contentType = res.headers.get('content-type') || 'application/octet-stream';
+  const contentRange = res.headers.get('content-range');
+  const etag = res.headers.get('etag');
+  const sha256 = res.headers.get('x-content-sha256');
+
+  if (!res.body || !options?.onProgress) {
+    const buffer = await res.arrayBuffer();
+    options?.onProgress?.(buffer.byteLength);
+    return { buffer, status: res.status, contentType, contentRange, etag, sha256 };
+  }
+
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let loaded = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        chunks.push(value);
+        loaded += value.byteLength;
+        options.onProgress(loaded);
+      }
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    throw new ApiClientError({
+      status: 0,
+      code: 'ERR_NETWORK',
+      message: 'Connection interrupted during download',
+      retryable: true,
+      isNetworkError: true,
+    });
+  }
+
+  const merged = new Uint8Array(loaded);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { buffer: merged.buffer, status: res.status, contentType, contentRange, etag, sha256 };
+}
+
 export async function listShares(signal?: AbortSignal): Promise<ListSharesResponse> {
   return requestJson<ListSharesResponse>('/v1/shares', { signal });
 }

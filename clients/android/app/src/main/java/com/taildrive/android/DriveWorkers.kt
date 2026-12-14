@@ -23,15 +23,79 @@ import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
+
+internal const val MAX_CONCURRENT_UPLOADS = 4
+internal const val MAX_CONCURRENT_DOWNLOADS = 4
+
+internal sealed interface TargetReservation {
+    data class AlreadyPresent(val item: DriveItem) : TargetReservation
+    data class Reserved(val targetPath: String) : TargetReservation
+}
+
+/**
+ * Coordinates full-duplex parallel uploads and downloads across WorkManager transfers,
+ * camera auto-backup, and offline folder pinning.
+ *
+ * Unlike a global upload mutex, [pathLock] is held ONLY while selecting a non-colliding
+ * remote target path and never across network I/O, so distinct files (and conflict-renamed
+ * duplicates) transfer concurrently without blocking each other.
+ */
+internal class TransferCoordinator(
+    maxUploads: Int = MAX_CONCURRENT_UPLOADS,
+    maxDownloads: Int = MAX_CONCURRENT_DOWNLOADS,
+) {
+    val uploadPermits = Semaphore(maxUploads.coerceAtLeast(1))
+    val downloadPermits = Semaphore(maxDownloads.coerceAtLeast(1))
+    private val pathLock = Mutex()
+    private val inFlightTargets = mutableSetOf<String>()
+
+    suspend fun reserveTarget(
+        path: String,
+        sha256: String,
+        conflictTag: String,
+        siblings: List<DriveItem>,
+    ): TargetReservation = pathLock.withLock {
+        val existing = siblings.firstOrNull { it.path == path }
+        if (existing != null && existing.sha256.equals(sha256, ignoreCase = true)) {
+            return@withLock TargetReservation.AlreadyPresent(existing)
+        }
+        var target = path
+        var suffix = conflictTag
+        var index = 1
+        while (siblings.any { it.path == target } || target in inFlightTargets) {
+            if (index > 32) throw DriveFailure("ERR_CONFLICT", "No available conflict filename.")
+            target = DrivePaths.conflict(path, "android", suffix)
+            val conflict = siblings.firstOrNull { it.path == target }
+            if (conflict != null && conflict.sha256.equals(sha256, ignoreCase = true)) {
+                return@withLock TargetReservation.AlreadyPresent(conflict)
+            }
+            suffix = "$conflictTag-${index++}"
+        }
+        inFlightTargets += target
+        TargetReservation.Reserved(target)
+    }
+
+    suspend fun releaseTarget(target: String) {
+        pathLock.withLock { inFlightTargets.remove(target) }
+    }
+}
 
 internal fun DriveServices.schedule(transfer: Transfer, replace: Boolean = false) {
     val request = OneTimeWorkRequestBuilder<DocumentTransferWorker>()
@@ -66,31 +130,40 @@ internal class DocumentTransferWorker(context: Context, params: WorkerParameters
                 drive.transfers.update(id, TransferEvent.Update(value))
             }
             if (entry.kind == TransferKind.Upload) {
-                applicationContext.withStagedUpload(uri, entry.mime) { source ->
-                    drive.uploadLock.withLock {
+                drive.transfersCoordinator.uploadPermits.withPermit {
+                    applicationContext.withStagedUpload(uri, entry.mime) { source ->
                         val time = CONFLICT_TIME.format(Instant.ofEpochMilli(entry.createdAt))
-                        uploadToDrive(repository, entry.path, source, "$time-${id.take(8)}", progress)
+                        uploadToDrive(
+                            repository = repository,
+                            path = entry.path,
+                            source = source,
+                            conflictTag = "$time-${id.take(8)}",
+                            progress = progress,
+                            coordinator = drive.transfersCoordinator,
+                        )
                     }
                 }
             } else {
-                val staged = File.createTempFile("export-", ".stage", applicationContext.cacheDir)
-                try {
-                    repository.download(entry.path, staged, progress)
-                    val resolver = applicationContext.contentResolver
-                    val output = resolver.openOutputStream(uri, "rwt") ?: throw IOException("Cannot open the destination.")
-                    output.use {
-                        staged.inputStream().use { input ->
-                            val buffer = ByteArray(64 * 1024)
-                            while (true) {
-                                ensureActive()
-                                val count = input.read(buffer)
-                                if (count < 0) break
-                                output.write(buffer, 0, count)
+                drive.transfersCoordinator.downloadPermits.withPermit {
+                    val staged = File.createTempFile("export-", ".stage", applicationContext.cacheDir)
+                    try {
+                        repository.download(entry.path, staged, progress)
+                        val resolver = applicationContext.contentResolver
+                        val output = resolver.openOutputStream(uri, "rwt") ?: throw IOException("Cannot open the destination.")
+                        output.use {
+                            staged.inputStream().use { input ->
+                                val buffer = ByteArray(64 * 1024)
+                                while (true) {
+                                    ensureActive()
+                                    val count = input.read(buffer)
+                                    if (count < 0) break
+                                    output.write(buffer, 0, count)
+                                }
                             }
                         }
+                    } finally {
+                        staged.delete()
                     }
-                } finally {
-                    staged.delete()
                 }
             }
             drive.transfers.update(id, TransferEvent.Finish)
@@ -128,22 +201,35 @@ internal suspend fun uploadToDrive(
     conflictTag: String,
     progress: (TransferProgress) -> Unit,
     siblingItems: List<DriveItem>? = null,
+    coordinator: TransferCoordinator? = null,
 ): DriveItem {
     val siblings = siblingItems ?: repository.listAll(path.substringBeforeLast('/', ""))
-    val existing = siblings.firstOrNull { it.path == path }
-    if (existing?.sha256.equals(source.digest.hex, ignoreCase = true)) return checkNotNull(existing)
-    var target = path
-    var suffix = conflictTag
-    var index = 1
-    while (siblings.any { it.path == target }) {
-        if (index > 32) throw DriveFailure("ERR_CONFLICT", "No available conflict filename.")
-        target = DrivePaths.conflict(path, "android", suffix)
-        val conflict = siblings.firstOrNull { it.path == target }
-        if (conflict?.sha256.equals(source.digest.hex, ignoreCase = true)) return checkNotNull(conflict)
-        suffix = "$conflictTag-${index++}"
+    val target = if (coordinator != null) {
+        when (val reservation = coordinator.reserveTarget(path, source.digest.hex, conflictTag, siblings)) {
+            is TargetReservation.AlreadyPresent -> return reservation.item
+            is TargetReservation.Reserved -> reservation.targetPath
+        }
+    } else {
+        val existing = siblings.firstOrNull { it.path == path }
+        if (existing?.sha256.equals(source.digest.hex, ignoreCase = true)) return checkNotNull(existing)
+        var candidate = path
+        var suffix = conflictTag
+        var index = 1
+        while (siblings.any { it.path == candidate }) {
+            if (index > 32) throw DriveFailure("ERR_CONFLICT", "No available conflict filename.")
+            candidate = DrivePaths.conflict(path, "android", suffix)
+            val conflict = siblings.firstOrNull { it.path == candidate }
+            if (conflict?.sha256.equals(source.digest.hex, ignoreCase = true)) return checkNotNull(conflict)
+            suffix = "$conflictTag-${index++}"
+        }
+        candidate
     }
-    repository.health().quota.checkUpload(source.digest.bytes)
-    return repository.upload(target, source, progress).item
+    try {
+        repository.health().quota.checkUpload(source.digest.bytes)
+        return repository.upload(target, source, progress).item
+    } finally {
+        coordinator?.releaseTarget(target)
+    }
 }
 
 internal fun cameraPermissions(): Array<String> = if (Build.VERSION.SDK_INT >= 33) {
@@ -206,8 +292,10 @@ internal class BackupStore(context: Context) {
         mutable.value = mutable.value + (account to status)
     }
 
+    @Synchronized
     fun uploaded(account: String, hash: String): Boolean = prefs.contains("hash:$account:$hash")
 
+    @Synchronized
     fun record(account: String, hash: String) {
         if (!prefs.edit().putBoolean("hash:$account:$hash", true).commit()) {
             throw IOException("Camera backup history could not be saved.")
@@ -233,37 +321,67 @@ internal class CameraBackupWorker(context: Context, params: WorkerParameters) : 
             try {
                 val repository = drive.repositories.open(connection)
                 val media = applicationContext.queryCameraMedia()
+                val siblingsLock = Mutex()
                 var siblings: MutableList<DriveItem>? = null
-                var uploaded = 0
-                var unreadable = 0
-                for (item in media) {
-                    ensureActive()
-                    if (drive.network.current() != NetworkState.Connected) return@withLock Result.retry()
-                    try {
-                        applicationContext.withStagedUpload(item.uri, item.mime) { source ->
-                            val hash = source.digest.hex
-                            if (drive.backup.uploaded(account, hash)) return@withStagedUpload
-                            drive.uploadLock.withLock {
-                                val entries = siblings ?: cameraFolder(repository).toMutableList().also { siblings = it }
-                                val match = entries.any { it.sha256.equals(hash, ignoreCase = true) }
-                                if (!match) {
-                                    val path = DrivePaths.child(CAMERA_BACKUP_FOLDER, item.name)
-                                    val date = item.modified.takeIf { it > 0 }?.let(Instant::ofEpochSecond)
-                                        ?: Instant.EPOCH
-                                    val tag = "${CONFLICT_TIME.format(date)}-${hash.take(8)}"
-                                    entries += uploadToDrive(repository, path, source, tag, {}, entries)
-                                    uploaded++
+                val uploaded = AtomicInteger(0)
+                val unreadable = AtomicInteger(0)
+                val disconnected = AtomicBoolean(false)
+
+                coroutineScope {
+                    media.map { item ->
+                        async(Dispatchers.IO) {
+                            drive.transfersCoordinator.uploadPermits.withPermit {
+                                ensureActive()
+                                if (disconnected.get() || drive.network.current() != NetworkState.Connected) {
+                                    disconnected.set(true)
+                                    return@withPermit
                                 }
-                                drive.backup.record(account, hash)
+                                try {
+                                    applicationContext.withStagedUpload(item.uri, item.mime) { source ->
+                                        val hash = source.digest.hex
+                                        if (drive.backup.uploaded(account, hash)) return@withStagedUpload
+                                        val snapshot = siblingsLock.withLock {
+                                            val entries = siblings ?: cameraFolder(repository).toMutableList()
+                                                .also { siblings = it }
+                                            if (entries.any { it.sha256.equals(hash, ignoreCase = true) }) {
+                                                drive.backup.record(account, hash)
+                                                return@withLock null
+                                            }
+                                            entries.toList()
+                                        } ?: return@withStagedUpload
+
+                                        val path = DrivePaths.child(CAMERA_BACKUP_FOLDER, item.name)
+                                        val date = item.modified.takeIf { it > 0 }?.let(Instant::ofEpochSecond)
+                                            ?: Instant.EPOCH
+                                        val tag = "${CONFLICT_TIME.format(date)}-${hash.take(8)}"
+                                        val itemUploaded = uploadToDrive(
+                                            repository = repository,
+                                            path = path,
+                                            source = source,
+                                            conflictTag = tag,
+                                            progress = {},
+                                            siblingItems = snapshot,
+                                            coordinator = drive.transfersCoordinator,
+                                        )
+                                        siblingsLock.withLock {
+                                            siblings?.add(itemUploaded)
+                                        }
+                                        drive.backup.record(account, hash)
+                                        uploaded.incrementAndGet()
+                                    }
+                                } catch (_: IOException) {
+                                    unreadable.incrementAndGet()
+                                } catch (_: IllegalArgumentException) {
+                                    unreadable.incrementAndGet()
+                                }
                             }
                         }
-                    } catch (_: IOException) {
-                        unreadable++
-                    } catch (_: IllegalArgumentException) {
-                        unreadable++
-                    }
+                    }.awaitAll()
                 }
-                val result = "$uploaded new uploads" + if (unreadable > 0) " · $unreadable unreadable files" else ""
+                if (disconnected.get()) return@withLock Result.retry()
+                val upCount = uploaded.get()
+                val unreadCount = unreadable.get()
+                val result = "$upCount new uploads" + if (unreadCount > 0) " · $unreadCount unreadable files" else ""
                 drive.backup.update(account) { it.copy(message = result) }
                 Result.success()
             } catch (cancelled: CancellationException) {

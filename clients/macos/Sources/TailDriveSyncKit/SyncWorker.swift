@@ -131,7 +131,7 @@ enum SyncUpdate {
     case folders([FolderSyncSummary], localTotalBytes: UInt64, cloudTotalBytes: UInt64)
     case transfer(Transfer)
     case finished(String)
-    case blocked(String, Error)
+    case blocked(String, Error, Transfer.Direction)
     case rescan
 }
 
@@ -146,32 +146,56 @@ final class SyncControl: @unchecked Sendable {
         lock.withLock { running && path.map { !blocked.contains($0) } != false }
     }
 
+    /// On-demand placeholder hydration only checks per-path cancellation so double-clicking
+    /// an online-only file works cleanly even while background sync is paused or running in parallel.
+    func permitsHydration(_ path: String) -> Bool {
+        lock.withLock { !blocked.contains(path) }
+    }
+
     func block(_ path: String) { _ = lock.withLock { blocked.insert(path) } }
     func unblock(_ path: String) { _ = lock.withLock { blocked.remove(path) } }
 }
 
 private final class ProgressReporter: TransferObserver, @unchecked Sendable {
     let path: String
+    let direction: Transfer.Direction
+    let ignorePaused: Bool
     let control: SyncControl
     let deliver: (SyncUpdate) -> Void
     let start = ProcessInfo.processInfo.systemUptime
+    private let lock = NSLock()
     private var lastReport: TimeInterval = -.infinity
 
-    init(path: String, control: SyncControl, deliver: @escaping (SyncUpdate) -> Void) {
+    init(
+        path: String,
+        direction: Transfer.Direction,
+        control: SyncControl,
+        ignorePaused: Bool = false,
+        deliver: @escaping (SyncUpdate) -> Void
+    ) {
         self.path = path
+        self.direction = direction
+        self.ignorePaused = ignorePaused
         self.control = control
         self.deliver = deliver
     }
 
     func progress(bytes: UInt64, total: UInt64) -> Bool {
-        guard control.permits(path) else { return false }
+        let allowed = ignorePaused ? control.permitsHydration(path) : control.permits(path)
+        guard allowed else { return false }
         let now = ProcessInfo.processInfo.systemUptime
-        if now - lastReport >= 0.15 || bytes == total {
-            lastReport = now
+        let shouldEmit = lock.withLock { () -> Bool in
+            if now - lastReport >= 0.15 || bytes == total {
+                lastReport = now
+                return true
+            }
+            return false
+        }
+        if shouldEmit {
             let speed = Double(bytes) / max(now - start, 0.001)
             deliver(.transfer(Transfer(
                 path: path, progress: total == 0 ? nil : Double(bytes) / Double(total),
-                bytesPerSecond: speed, state: .active
+                bytesPerSecond: speed, state: .active, direction: direction
             )))
         }
         return true
@@ -182,6 +206,7 @@ private final class PreviewProgressReporter: TransferObserver, @unchecked Sendab
     let path: String
     let deliver: (SyncUpdate) -> Void
     let start = ProcessInfo.processInfo.systemUptime
+    private let lock = NSLock()
     private var lastReport: TimeInterval = -.infinity
 
     init(path: String, deliver: @escaping (SyncUpdate) -> Void) {
@@ -191,30 +216,61 @@ private final class PreviewProgressReporter: TransferObserver, @unchecked Sendab
 
     func progress(bytes: UInt64, total: UInt64) -> Bool {
         let now = ProcessInfo.processInfo.systemUptime
-        if now - lastReport >= 0.15 || bytes == total {
-            lastReport = now
+        let shouldEmit = lock.withLock { () -> Bool in
+            if now - lastReport >= 0.15 || bytes == total {
+                lastReport = now
+                return true
+            }
+            return false
+        }
+        if shouldEmit {
             let speed = Double(bytes) / max(now - start, 0.001)
             deliver(.transfer(Transfer(
                 path: path, progress: total == 0 ? nil : Double(bytes) / Double(total),
-                bytesPerSecond: speed, state: .active
+                bytesPerSecond: speed, state: .active, direction: .download
             )))
         }
         return true
     }
 }
 
-// SyncModel runs health checks and reconciliation on the same serial queue.
+private final class SyncCycleState: @unchecked Sendable {
+    var local: [String: LocalEntry]
+    var remote: [String: FileItem]
+    var quota: QuotaInfo
+    var unavailable: Set<String> = []
+    var reservedUploadGrowth: UInt64 = 0
+    var transportError: FfiError?
+
+    init(local: [String: LocalEntry], remote: [String: FileItem], quota: QuotaInfo) {
+        self.local = local
+        self.remote = remote
+        self.quota = quota
+    }
+}
+
+// SyncModel runs health checks and reconciliation on a serial queue, while transfers inside a sync
+// cycle and on-demand hydrations execute concurrently using bounded full-duplex worker pools.
 final class SyncWorker: @unchecked Sendable {
+    static let defaultMaxConcurrentUploads = 4
+    static let defaultMaxConcurrentDownloads = 4
+
     private let client: TailDriveFfiClient
     private let serverURL: URL
     private var mirror: LocalMirror
     private let stateFile: URL
     private var checkpoint: Checkpoint
     private let previewCache = PreviewCache()
+    private let stateLock = NSLock()
+    private let deliverLock = NSLock()
+    private let hydrationCondition = NSCondition()
+    private var inFlightHydrations: Set<String> = []
     private let policyLock = NSLock()
     private var autoEvictMaxBytes: UInt64
     private let autoEvictMaxIdleAge: TimeInterval
     private let autoEvictMinGraceAge: TimeInterval
+    private let maxConcurrentUploads: Int
+    private let maxConcurrentDownloads: Int
     let control = SyncControl()
 
     init(
@@ -223,11 +279,15 @@ final class SyncWorker: @unchecked Sendable {
         stateDirectory: URL? = nil,
         autoEvictMaxBytes: UInt64 = OnlineOnlyCacheLimit.gb1.rawValue,
         autoEvictMaxIdleAge: TimeInterval = 7 * 24 * 60 * 60,
-        autoEvictMinGraceAge: TimeInterval = 10 * 60
+        autoEvictMinGraceAge: TimeInterval = 10 * 60,
+        maxConcurrentUploads: Int = SyncWorker.defaultMaxConcurrentUploads,
+        maxConcurrentDownloads: Int = SyncWorker.defaultMaxConcurrentDownloads
     ) throws {
         self.autoEvictMaxBytes = autoEvictMaxBytes
         self.autoEvictMaxIdleAge = autoEvictMaxIdleAge
         self.autoEvictMinGraceAge = autoEvictMinGraceAge
+        self.maxConcurrentUploads = max(1, maxConcurrentUploads)
+        self.maxConcurrentDownloads = max(1, maxConcurrentDownloads)
         let files = FileManager.default
         let folder = configuration.folder.standardizedFileURL
         try files.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -248,96 +308,141 @@ final class SyncWorker: @unchecked Sendable {
         }
     }
 
+    private func markUnavailable(_ path: String, in state: SyncCycleState) {
+        _ = stateLock.withLock { state.unavailable.insert(path) }
+    }
+
+    private func emit(_ update: SyncUpdate, via deliver: (SyncUpdate) -> Void) {
+        deliverLock.withLock { deliver(update) }
+    }
+
     func checkHealth(deliver: (SyncUpdate) -> Void) throws {
-        deliver(.health(try client.health()))
-        deliver(.recent(checkpoint.recent))
+        emit(.health(try client.health()), via: deliver)
+        let recent = stateLock.withLock { checkpoint.recent }
+        emit(.recent(recent), via: deliver)
     }
 
     func sync(deliver: @escaping (SyncUpdate) -> Void) throws {
+        let safeDeliver: (SyncUpdate) -> Void = { [weak self] update in
+            guard let self else { return }
+            self.emit(update, via: deliver)
+        }
         let health = try client.health()
-        deliver(.health(health))
-        deliver(.recent(checkpoint.recent))
+        safeDeliver(.health(health))
+        safeDeliver(.recent(stateLock.withLock { checkpoint.recent }))
         guard control.permits() else { return }
-        var quota = health.quota
-        var remote = try remoteSnapshot()
-        var local = try mirror.scan()
+        let remoteSnap = try remoteSnapshot()
+        let localSnap = try mirror.scan()
+        let state = SyncCycleState(local: localSnap, remote: remoteSnap, quota: health.quota)
 
         // Clean up any stale `.taildrive` stubs when the real full file is already present.
-        for (path, entry) in local where entry.kind == .file && entry.materialization == .full {
+        for (path, entry) in state.local where entry.kind == .file && entry.materialization == .full {
             mirror.removeStalePlaceholderIfPresent(for: path)
         }
 
-        let localEntries = local.map { path, entry in
+        let localEntries = state.local.map { path, entry in
             SyncEntry(path: path, kind: entry.kind, sha256: entry.sha256)
         }
-        let remoteEntries = remote.values.map { item in
+        let remoteEntries = state.remote.values.map { item in
             SyncEntry(path: item.path, kind: item.kind, sha256: item.sha256)
         }
-        var baselineEntries: [SyncEntry] = checkpoint.files.map { path, version in
-            SyncEntry(path: path, kind: .file, sha256: version.sha256)
-        }
-        for folder in checkpoint.folders where checkpoint.files[folder] == nil {
-            baselineEntries.append(SyncEntry(path: folder, kind: .folder, sha256: nil))
+        let baselineEntries: [SyncEntry] = stateLock.withLock {
+            var entries: [SyncEntry] = checkpoint.files.map { path, version in
+                SyncEntry(path: path, kind: .file, sha256: version.sha256)
+            }
+            for folder in checkpoint.folders where checkpoint.files[folder] == nil {
+                entries.append(SyncEntry(path: folder, kind: .folder, sha256: nil))
+            }
+            return entries
         }
 
         let actions = try TailDriveFFI.planFolderSync(
             localEntries: localEntries, remoteEntries: remoteEntries, baselineEntries: baselineEntries
         )
         let planned = Set(actions.map(\.path))
-        let current = Set(local.keys).union(remote.keys)
-        checkpoint.files = checkpoint.files.filter { current.contains($0.key) }
-        checkpoint.folders = checkpoint.folders.filter { current.contains($0) }
-        checkpoint.recent = checkpoint.recent.filter { local[$0] != nil }
-        for (path, item) in remote {
-            if item.kind == .folder, local[path]?.kind == .folder {
-                checkpoint.folders.insert(path)
-            } else if item.sha256 != nil, local[path]?.sha256 == item.sha256 {
-                checkpoint.record(item)
+        let current = Set(state.local.keys).union(state.remote.keys)
+        let initialRecent: [String] = try stateLock.withLock {
+            checkpoint.files = checkpoint.files.filter { current.contains($0.key) }
+            checkpoint.folders = checkpoint.folders.filter { current.contains($0) }
+            checkpoint.recent = checkpoint.recent.filter { state.local[$0] != nil }
+            for (path, item) in state.remote {
+                if item.kind == .folder, state.local[path]?.kind == .folder {
+                    checkpoint.folders.insert(path)
+                } else if item.sha256 != nil, state.local[path]?.sha256 == item.sha256 {
+                    checkpoint.record(item)
+                }
+            }
+            try saveLocked()
+            return checkpoint.recent
+        }
+        safeDeliver(.recent(initialRecent))
+        emitSummaries(remote: state.remote, local: state.local, deliver: safeDeliver)
+
+        // Partition planned actions into dependency-preserving parallel waves:
+        // Wave A: top-down structural actions (local/remote folder creation & conflict moves)
+        // Wave B: full-duplex parallel uploads AND downloads (disjoint file paths, parent folders ready)
+        // Wave C: bottom-up deletes by depth (children deleted before parent folders)
+        var localStructural: [SyncAction] = []
+        var remoteFoldersByDepth: [Int: [SyncAction]] = [:]
+        var uploadActions: [SyncAction] = []
+        var downloadActions: [SyncAction] = []
+        var deletesByDepth: [Int: [SyncAction]] = [:]
+
+        for action in actions {
+            switch action {
+            case .createLocalFolder, .conflict:
+                localStructural.append(action)
+            case .createRemoteFolder(let path):
+                remoteFoldersByDepth[pathDepth(path), default: []].append(action)
+            case .upload:
+                uploadActions.append(action)
+            case .download:
+                downloadActions.append(action)
+            case .deleteRemote(let path), .deleteLocal(let path):
+                deletesByDepth[pathDepth(path), default: []].append(action)
             }
         }
-        try save()
-        deliver(.recent(checkpoint.recent))
-        emitSummaries(remote: remote, local: local, deliver: deliver)
 
-        var unavailable: Set<String> = []
-        for action in actions {
-            let path = action.path
+        // Wave A1: local folder creations and conflict moves (instant local syscalls, top-down).
+        for action in localStructural {
             guard control.permits() else { return }
-            let blockedByTree = action.isDelete
-                ? hasDescendant(path, in: unavailable)
-                : hasAncestor(path, in: unavailable)
-            guard control.permits(path), !blockedByTree else {
-                unavailable.insert(path)
-                continue
-            }
-            do {
-                try apply(action, local: &local, remote: &remote, quota: &quota, deliver: deliver)
-                try save()
-                deliver(.finished(path))
-                deliver(.recent(checkpoint.recent))
-            } catch SyncError.changed {
-                unavailable.insert(path)
-                deliver(.finished(path))
-            } catch FfiError.Cancelled {
-                unavailable.insert(path)
-            } catch {
-                unavailable.insert(path)
-                deliver(.blocked(path, error))
-                if let ffi = error as? FfiError, case .Transport = ffi { throw ffi }
-            }
+            try runSingleSerialAction(action, state: state, deliver: safeDeliver)
+        }
+
+        // Wave A2: remote folder creations top-down by depth (parallel within each depth wave).
+        for depth in remoteFoldersByDepth.keys.sorted() {
+            guard control.permits() else { return }
+            try runParallelRemoteFolderWave(remoteFoldersByDepth[depth] ?? [], state: state, deliver: safeDeliver)
+        }
+
+        // Wave B: full-duplex parallel file uploads AND downloads.
+        guard control.permits() else { return }
+        try runFullDuplexTransferWave(
+            uploads: uploadActions,
+            downloads: downloadActions,
+            state: state,
+            deliver: safeDeliver
+        )
+
+        // Wave C: bottom-up deletes by depth (deepest children first so folders are empty).
+        for depth in deletesByDepth.keys.sorted(by: >) {
+            guard control.permits() else { return }
+            try runDeleteWave(deletesByDepth[depth] ?? [], state: state, deliver: safeDeliver)
         }
 
         // Reconcile materialization state (evict verified offline copies in online-only folders;
-        // hydrate placeholders when switched back to available offline or locally hydrated).
-        let sortedRemotePaths = remote.keys.sorted()
+        // hydrate placeholders in parallel when switched back to available offline or locally hydrated).
+        let sortedRemotePaths = state.remote.keys.sorted()
+        var pendingHydrations: [(item: FileItem, localEntry: LocalEntry)] = []
+
         for path in sortedRemotePaths {
             guard control.permits() else { return }
-            guard !unavailable.contains(path),
+            guard !state.unavailable.contains(path),
                   control.permits(path),
-                  let item = remote[path],
+                  let item = state.remote[path],
                   item.kind == .file,
                   let remoteHash = item.sha256,
-                  let localEntry = local[path],
+                  let localEntry = state.local[path],
                   localEntry.kind == .file,
                   localEntry.sha256 == remoteHash else {
                 continue
@@ -347,16 +452,18 @@ final class SyncWorker: @unchecked Sendable {
             if !wantFull && localEntry.materialization == .full {
                 do {
                     try mirror.writePlaceholder(for: item, server: serverURL, expected: localEntry)
-                    local[path] = LocalEntry(
-                        kind: .file, size: item.sizeBytes, sha256: remoteHash, materialization: .placeholder
-                    )
-                    checkpoint.record(item)
-                    deliver(.finished(path))
+                    stateLock.withLock {
+                        state.local[path] = LocalEntry(
+                            kind: .file, size: item.sizeBytes, sha256: remoteHash, materialization: .placeholder
+                        )
+                        checkpoint.record(item)
+                    }
+                    safeDeliver(.finished(path))
                 } catch SyncError.changed {
-                    unavailable.insert(path)
+                    state.unavailable.insert(path)
                 } catch {
-                    unavailable.insert(path)
-                    deliver(.blocked(path, error))
+                    state.unavailable.insert(path)
+                    safeDeliver(.blocked(path, error, .download))
                 }
             } else if !wantFull && localEntry.materialization == .placeholder {
                 // Upgrade any legacy non-zero-byte stub or untagged placeholder to 0-byte xattr + Finder tag.
@@ -365,32 +472,21 @@ final class SyncWorker: @unchecked Sendable {
                     try? mirror.writePlaceholder(for: item, server: serverURL, expected: localEntry)
                 }
             } else if wantFull && localEntry.materialization == .placeholder {
-                do {
-                    try downloadAndInstall(item: item, expected: localEntry, deliver: deliver)
-                    local[path] = LocalEntry(
-                        kind: .file, size: item.sizeBytes, sha256: remoteHash, materialization: .full
-                    )
-                    checkpoint.record(item)
-                    try save()
-                    deliver(.finished(path))
-                } catch SyncError.changed {
-                    unavailable.insert(path)
-                } catch FfiError.Cancelled {
-                    unavailable.insert(path)
-                } catch {
-                    unavailable.insert(path)
-                    deliver(.blocked(path, error))
-                    if let ffi = error as? FfiError, case .Transport = ffi { throw ffi }
-                }
+                pendingHydrations.append((item: item, localEntry: localEntry))
             }
+        }
+
+        if !pendingHydrations.isEmpty {
+            guard control.permits() else { return }
+            try runParallelHydrationWave(pendingHydrations, state: state, deliver: safeDeliver)
         }
 
         // Reconcile native Finder folder decorations (blue "Online-only" tag on all online-only
         // folders, plus custom Cloud Folder icon + Get Info comment on explicitly online-only folders).
         for path in sortedRemotePaths {
             guard control.permits() else { return }
-            guard let item = remote[path], item.kind == .folder,
-                  local[path]?.kind == .folder,
+            guard let item = state.remote[path], item.kind == .folder,
+                  state.local[path]?.kind == .folder,
                   let folderURL = try? mirror.destination(for: path) else {
                 continue
             }
@@ -416,24 +512,26 @@ final class SyncWorker: @unchecked Sendable {
         }
 
         // Prune hydrated pins for paths that are deleted or no longer online-only globally.
-        let prunedHydrated = checkpoint.hydratedPaths.filter { path in
-            guard let item = remote[path] else { return false }
-            return item.kind == .file && item.syncMode == .onlineOnly
-        }
-        if prunedHydrated != checkpoint.hydratedPaths {
-            checkpoint.hydratedPaths = prunedHydrated
-            checkpoint.hydratedAt = checkpoint.hydratedAt.filter { prunedHydrated.contains($0.key) }
-            try save()
+        try stateLock.withLock {
+            let prunedHydrated = checkpoint.hydratedPaths.filter { path in
+                guard let item = state.remote[path] else { return false }
+                return item.kind == .file && item.syncMode == .onlineOnly
+            }
+            if prunedHydrated != checkpoint.hydratedPaths {
+                checkpoint.hydratedPaths = prunedHydrated
+                checkpoint.hydratedAt = checkpoint.hydratedAt.filter { prunedHydrated.contains($0.key) }
+                try saveLocked()
+            }
         }
 
         // Dropbox-style automatic space reclamation: revert idle, verified-synced temporary
         // copies inside online-only folders back to 0-byte placeholders when over cache budget
         // or past the idle expiry window.
-        try evictIdleHydratedCopiesIfNeeded(remote: remote, local: &local, deliver: deliver)
+        try evictIdleHydratedCopiesIfNeeded(remote: state.remote, local: &state.local, deliver: safeDeliver)
 
-        for path in current.subtracting(planned) { deliver(.finished(path)) }
-        emitSummaries(remote: remote, local: local, deliver: deliver)
-        populateMissingThumbnails(remote: remote, local: local, deliver: deliver)
+        for path in current.subtracting(planned) { safeDeliver(.finished(path)) }
+        emitSummaries(remote: state.remote, local: state.local, deliver: safeDeliver)
+        populateMissingThumbnails(remote: state.remote, local: state.local, deliver: safeDeliver)
     }
 
     func setAutoEvictMaxBytes(_ bytes: UInt64) {
@@ -460,7 +558,10 @@ final class SyncWorker: @unchecked Sendable {
         var candidates: [Candidate] = []
         var totalHydratedBytes: UInt64 = 0
 
-        for path in checkpoint.hydratedPaths {
+        let (hydratedPathsSnapshot, hydratedAtSnapshot) = stateLock.withLock {
+            (checkpoint.hydratedPaths, checkpoint.hydratedAt)
+        }
+        for path in hydratedPathsSnapshot {
             guard let item = remote[path],
                   item.kind == .file,
                   item.syncMode == .onlineOnly,
@@ -476,7 +577,7 @@ final class SyncWorker: @unchecked Sendable {
             totalHydratedBytes = overflow ? UInt64.max : sum
             let attrs = try? FileManager.default.attributesOfItem(atPath: localURL.path)
             let mtime = (attrs?[.modificationDate] as? Date) ?? .distantPast
-            let hydratedDate = checkpoint.hydratedAt[path] ?? .distantPast
+            let hydratedDate = hydratedAtSnapshot[path] ?? .distantPast
             let lastTouched = max(mtime, hydratedDate)
             candidates.append(Candidate(
                 path: path,
@@ -507,8 +608,10 @@ final class SyncWorker: @unchecked Sendable {
                     sha256: candidate.item.sha256,
                     materialization: .placeholder
                 )
-                checkpoint.hydratedPaths.remove(candidate.path)
-                checkpoint.hydratedAt.removeValue(forKey: candidate.path)
+                stateLock.withLock {
+                    checkpoint.hydratedPaths.remove(candidate.path)
+                    checkpoint.hydratedAt.removeValue(forKey: candidate.path)
+                }
                 totalHydratedBytes = totalHydratedBytes >= candidate.bytes ? totalHydratedBytes - candidate.bytes : 0
                 evictedAny = true
                 deliver(.finished(candidate.path))
@@ -517,7 +620,7 @@ final class SyncWorker: @unchecked Sendable {
             }
         }
         if evictedAny {
-            try save()
+            try stateLock.withLock { try saveLocked() }
         }
     }
 
@@ -537,9 +640,13 @@ final class SyncWorker: @unchecked Sendable {
         let staged = tempDir.appendingPathComponent("\(UUID().uuidString)-\(stub.name)")
         defer { try? files.removeItem(at: staged) }
 
-        let observer = PreviewProgressReporter(path: path, deliver: deliver)
+        let safeDeliver: (SyncUpdate) -> Void = { [weak self] update in
+            guard let self else { return }
+            self.emit(update, via: deliver)
+        }
+        let observer = PreviewProgressReporter(path: path, deliver: safeDeliver)
         try client.downloadWithProgress(remotePath: path, destLocalPath: staged.path, observer: observer)
-        deliver(.finished(path))
+        safeDeliver(.finished(path))
         // downloadWithProgress already verified X-Content-SHA256 in Rust; avoid re-hashing the whole file.
         let shaToKey = stub.sha256.isEmpty
             ? ((try? TailDriveFFI.hashFileSha256(localPath: staged.path)) ?? "")
@@ -608,11 +715,29 @@ final class SyncWorker: @unchecked Sendable {
     }
 
     /// Hydrates a single online-only `.taildrive` placeholder on demand and returns the
-    /// real local file URL ready to open in macOS.
+    /// real local file URL ready to open in macOS. Thread-safe for concurrent hydration of
+    /// distinct paths while coalescing duplicate requests for the exact same path.
     func hydrate(path rawPath: String, deliver: @escaping (SyncUpdate) -> Void) throws -> URL {
+        let safeDeliver: (SyncUpdate) -> Void = { [weak self] update in
+            guard let self else { return }
+            self.emit(update, via: deliver)
+        }
         let path = try TailDriveFFI.normalizeDrivePath(raw: rawPath)
         let target = try mirror.destination(for: path)
         let files = FileManager.default
+
+        hydrationCondition.lock()
+        while inFlightHydrations.contains(path) {
+            hydrationCondition.wait()
+        }
+        inFlightHydrations.insert(path)
+        hydrationCondition.unlock()
+        defer {
+            hydrationCondition.lock()
+            inFlightHydrations.remove(path)
+            hydrationCondition.broadcast()
+            hydrationCondition.unlock()
+        }
 
         // Already hydrated on disk: clean up any stale stub and open immediately.
         if let type = try? files.attributesOfItem(atPath: target.path)[.type] as? FileAttributeType,
@@ -635,20 +760,19 @@ final class SyncWorker: @unchecked Sendable {
             expected = nil
         }
 
-        let wasRunning = control.permits()
-        if !wasRunning { control.setRunning(true) }
-        defer { if !wasRunning { control.setRunning(false) } }
-
-        try downloadAndInstall(item: item, expected: expected, deliver: deliver)
-        if item.syncMode == .onlineOnly {
-            checkpoint.hydratedPaths.insert(path)
-            checkpoint.hydratedAt[path] = Date()
+        try downloadAndInstall(item: item, expected: expected, ignorePaused: true, deliver: safeDeliver)
+        let recent = try stateLock.withLock {
+            if item.syncMode == .onlineOnly {
+                checkpoint.hydratedPaths.insert(path)
+                checkpoint.hydratedAt[path] = Date()
+            }
+            checkpoint.record(item)
+            checkpoint.touch(path)
+            try saveLocked()
+            return checkpoint.recent
         }
-        checkpoint.record(item)
-        checkpoint.touch(path)
-        try save()
-        deliver(.finished(path))
-        deliver(.recent(checkpoint.recent))
+        safeDeliver(.finished(path))
+        safeDeliver(.recent(recent))
         return target
     }
 
@@ -664,15 +788,19 @@ final class SyncWorker: @unchecked Sendable {
     func setSyncMode(path: String, mode: SyncMode) throws -> SetSyncModeResponse {
         let response = try client.setSyncMode(path: path, syncMode: mode)
         if mode == .onlineOnly {
-            checkpoint.clearHydrated(under: response.item.path)
-            try save()
+            try stateLock.withLock {
+                checkpoint.clearHydrated(under: response.item.path)
+                try saveLocked()
+            }
         }
         return response
     }
 
     func freeLocalCopies(under path: String) throws {
-        checkpoint.clearHydrated(under: path)
-        try save()
+        try stateLock.withLock {
+            checkpoint.clearHydrated(under: path)
+            try saveLocked()
+        }
     }
 
     func drivePath(forLocalURL url: URL) -> String? {
@@ -705,7 +833,7 @@ final class SyncWorker: @unchecked Sendable {
     }
 
     private func shouldMaterialize(_ item: FileItem) -> Bool {
-        item.syncMode == .offline || checkpoint.hydratedPaths.contains(item.path)
+        item.syncMode == .offline || stateLock.withLock { checkpoint.hydratedPaths.contains(item.path) }
     }
 
     private func emitSummaries(
@@ -768,118 +896,638 @@ final class SyncWorker: @unchecked Sendable {
     }
 
     private func remoteSnapshot() throws -> [String: FileItem] {
+        let cond = NSCondition()
+        var pending = [""]
+        var active = 0
         var items: [String: FileItem] = [:]
-        var folders = [""]
-        while let folder = folders.popLast() {
-            guard control.permits() else { throw FfiError.Cancelled }
-            var cursor: String?
-            repeat {
-                let page = try client.listFiles(path: folder, cursor: cursor, limit: 1000)
-                for item in page.items where item.name != ".DS_Store" {
-                    items[item.path] = item
-                    if item.kind == .folder { folders.append(item.path) }
+        var firstError: Error?
+
+        let workerCount = 4
+        let queue = DispatchQueue(label: "com.taildrive.macos.snapshot", qos: .utility, attributes: .concurrent)
+        let group = DispatchGroup()
+
+        for _ in 0..<workerCount {
+            group.enter()
+            queue.async { [client, control] in
+                defer { group.leave() }
+                while true {
+                    cond.lock()
+                    while pending.isEmpty && active > 0 && firstError == nil {
+                        cond.wait()
+                    }
+                    if firstError != nil || pending.isEmpty {
+                        cond.unlock()
+                        return
+                    }
+                    let folder = pending.removeLast()
+                    active += 1
+                    cond.unlock()
+
+                    do {
+                        var folderItems: [FileItem] = []
+                        var discoveredFolders: [String] = []
+                        var cursor: String?
+                        repeat {
+                            guard control.permits() else { throw FfiError.Cancelled }
+                            let page = try client.listFiles(path: folder, cursor: cursor, limit: 1000)
+                            for item in page.items where item.name != ".DS_Store" {
+                                folderItems.append(item)
+                                if item.kind == .folder { discoveredFolders.append(item.path) }
+                            }
+                            cursor = page.nextCursor
+                        } while cursor != nil
+
+                        cond.lock()
+                        for item in folderItems { items[item.path] = item }
+                        pending.append(contentsOf: discoveredFolders)
+                        active -= 1
+                        cond.broadcast()
+                        cond.unlock()
+                    } catch {
+                        cond.lock()
+                        if firstError == nil { firstError = error }
+                        active -= 1
+                        cond.broadcast()
+                        cond.unlock()
+                        return
+                    }
                 }
-                cursor = page.nextCursor
-            } while cursor != nil
+            }
         }
+        group.wait()
+        if let firstError { throw firstError }
         return items
     }
 
-    private func apply(
+    private func runSingleSerialAction(
         _ action: SyncAction,
-        local: inout [String: LocalEntry],
-        remote: inout [String: FileItem],
-        quota: inout QuotaInfo,
+        state: SyncCycleState,
         deliver: @escaping (SyncUpdate) -> Void
     ) throws {
         let path = action.path
-        let localEntry = local[path]
+        guard control.permits(path), !hasAncestor(path, in: state.unavailable) else {
+            state.unavailable.insert(path)
+            return
+        }
         let target = try mirror.destination(for: path)
-        switch action {
-        case .createRemoteFolder:
-            guard let localEntry else { throw SyncError.changed(path) }
-            try mirror.validate(target, expected: localEntry, path: path)
-            let created = try client.createFolder(path: path)
-            remote[path] = created
-            checkpoint.folders.insert(path)
-        case .createLocalFolder:
-            try mirror.validate(target, expected: nil, path: path)
-            try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
-            local[path] = LocalEntry(kind: .folder, size: 0, sha256: nil, materialization: .full)
-            checkpoint.folders.insert(path)
-        case .deleteRemote:
-            try mirror.validate(target, expected: nil, path: path)
-            do {
-                let result = try client.deletePath(path: path, recursive: false)
-                quota = result.quota
-                deliver(.quota(quota))
-            } catch let error as FfiError {
-                if case .Http(404, "ERR_NOT_FOUND", _, _) = error {
-                    // Already removed on the server.
-                } else if case .Http(409, "ERR_NOT_EMPTY", _, _) = error {
-                    deliver(.rescan)
-                    throw SyncError.changed(path)
-                } else {
-                    throw error
+        do {
+            var shouldRescan = false
+            let recent: [String] = try stateLock.withLock {
+                switch action {
+                case .createLocalFolder:
+                    try mirror.validate(target, expected: nil, path: path)
+                    try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+                    state.local[path] = LocalEntry(kind: .folder, size: 0, sha256: nil, materialization: .full)
+                    checkpoint.folders.insert(path)
+                case .conflict:
+                    guard let localEntry = state.local[path] else { throw SyncError.changed(path) }
+                    try saveConflictLocked(path: path, local: localEntry, remote: state.remote)
+                    shouldRescan = true
+                default:
+                    break
+                }
+                try saveLocked()
+                return checkpoint.recent
+            }
+            if shouldRescan { deliver(.rescan) }
+            deliver(.finished(path))
+            deliver(.recent(recent))
+        } catch SyncError.changed {
+            state.unavailable.insert(path)
+            deliver(.finished(path))
+        } catch FfiError.Cancelled {
+            state.unavailable.insert(path)
+        } catch {
+            state.unavailable.insert(path)
+            deliver(.blocked(path, error, action.transferDirection))
+            if let ffi = error as? FfiError, case .Transport = ffi { throw ffi }
+        }
+    }
+
+    private func runParallelRemoteFolderWave(
+        _ actions: [SyncAction],
+        state: SyncCycleState,
+        deliver: @escaping (SyncUpdate) -> Void
+    ) throws {
+        guard !actions.isEmpty else { return }
+        let queue = DispatchQueue(label: "com.taildrive.macos.mkdir", qos: .utility, attributes: .concurrent)
+        let sem = DispatchSemaphore(value: maxConcurrentUploads)
+        let group = DispatchGroup()
+
+        for action in actions {
+            let path = action.path
+            let canStart: LocalEntry? = stateLock.withLock {
+                guard state.transportError == nil,
+                      control.permits(),
+                      control.permits(path),
+                      !hasAncestor(path, in: state.unavailable),
+                      let entry = state.local[path] else {
+                    state.unavailable.insert(path)
+                    return nil
+                }
+                return entry
+            }
+            guard let localEntry = canStart else { continue }
+
+            sem.wait()
+            group.enter()
+            queue.async { [self] in
+                defer {
+                    sem.signal()
+                    group.leave()
+                }
+                if stateLock.withLock({ state.transportError != nil }) || !control.permits(path) {
+                    markUnavailable(path, in: state)
+                    return
+                }
+                do {
+                    let target = try mirror.destination(for: path)
+                    try mirror.validate(target, expected: localEntry, path: path)
+                    let created = try client.createFolder(path: path)
+                    let recent = try stateLock.withLock {
+                        state.remote[path] = created
+                        checkpoint.folders.insert(path)
+                        try saveLocked()
+                        return checkpoint.recent
+                    }
+                    deliver(.finished(path))
+                    deliver(.recent(recent))
+                } catch SyncError.changed {
+                    markUnavailable(path, in: state)
+                    deliver(.finished(path))
+                } catch FfiError.Cancelled {
+                    markUnavailable(path, in: state)
+                } catch {
+                    stateLock.withLock {
+                        state.unavailable.insert(path)
+                        if let ffi = error as? FfiError, case .Transport = ffi, state.transportError == nil {
+                            state.transportError = ffi
+                        }
+                    }
+                    deliver(.blocked(path, error, .upload))
                 }
             }
-            remote.removeValue(forKey: path)
-            checkpoint.remove(path)
-        case .deleteLocal:
-            guard let localEntry else { throw SyncError.changed(path) }
-            try mirror.delete(target, expected: localEntry, path: path)
-            local.removeValue(forKey: path)
-            checkpoint.remove(path)
-        case .upload:
-            guard let localEntry, localEntry.materialization == .full else { throw SyncError.changed(path) }
-            try mirror.validate(target, expected: localEntry, path: path)
-            let current = remote[path]
-            let etag = current?.etag
-            if current != nil && etag == nil { throw SyncError.message("Missing server version for \(path).") }
-            if current == nil, try remoteItem(path) != nil { throw SyncError.changed(path) }
-            let size = current?.sizeBytes ?? 0
-            if localEntry.size > size && localEntry.size - size > quota.remainingBytes {
-                throw SyncError.message("Storage limit reached.")
+        }
+        group.wait()
+        if let transport = stateLock.withLock({ state.transportError }) {
+            throw transport
+        }
+    }
+
+    private func runFullDuplexTransferWave(
+        uploads: [SyncAction],
+        downloads: [SyncAction],
+        state: SyncCycleState,
+        deliver: @escaping (SyncUpdate) -> Void
+    ) throws {
+        // Materialize online-only `.taildrive` placeholders immediately (zero network I/O).
+        var networkDownloads: [SyncAction] = []
+        for action in downloads {
+            let path = action.path
+            guard control.permits() else { return }
+            let blocked = stateLock.withLock {
+                !control.permits(path) || hasAncestor(path, in: state.unavailable)
             }
-            let observer = ProgressReporter(path: path, control: control, deliver: deliver)
+            if blocked {
+                markUnavailable(path, in: state)
+                continue
+            }
+            guard let item = state.remote[path], let hash = item.sha256 else {
+                markUnavailable(path, in: state)
+                deliver(.finished(path))
+                continue
+            }
+            if shouldMaterialize(item) {
+                networkDownloads.append(action)
+            } else {
+                do {
+                    let expected = state.local[path]
+                    try mirror.writePlaceholder(for: item, server: serverURL, expected: expected)
+                    let recent = try stateLock.withLock {
+                        state.local[path] = LocalEntry(
+                            kind: .file, size: item.sizeBytes, sha256: hash, materialization: .placeholder
+                        )
+                        checkpoint.record(item)
+                        checkpoint.touch(path)
+                        try saveLocked()
+                        return checkpoint.recent
+                    }
+                    deliver(.finished(path))
+                    deliver(.recent(recent))
+                } catch SyncError.changed {
+                    markUnavailable(path, in: state)
+                    deliver(.finished(path))
+                } catch {
+                    markUnavailable(path, in: state)
+                    deliver(.blocked(path, error, .download))
+                }
+            }
+        }
+
+        var networkUploads: [SyncAction] = []
+        for action in uploads {
+            let path = action.path
+            let blocked = stateLock.withLock {
+                !control.permits(path) || hasAncestor(path, in: state.unavailable)
+            }
+            if blocked {
+                markUnavailable(path, in: state)
+            } else {
+                networkUploads.append(action)
+            }
+        }
+
+        guard !networkUploads.isEmpty || !networkDownloads.isEmpty else { return }
+
+        let transferQueue = DispatchQueue(
+            label: "com.taildrive.macos.transfers", qos: .utility, attributes: .concurrent
+        )
+        let group = DispatchGroup()
+
+        // Launch upload and download dispatchers simultaneously so neither direction ever waits
+        // behind the other (true full-duplex parallel uploading and downloading).
+        if !networkUploads.isEmpty {
+            group.enter()
+            transferQueue.async { [self] in
+                defer { group.leave() }
+                let sem = DispatchSemaphore(value: maxConcurrentUploads)
+                let uploadGroup = DispatchGroup()
+                for action in networkUploads {
+                    if stateLock.withLock({ state.transportError != nil }) || !control.permits() { break }
+                    sem.wait()
+                    uploadGroup.enter()
+                    transferQueue.async { [self] in
+                        defer {
+                            sem.signal()
+                            uploadGroup.leave()
+                        }
+                        executeUploadAction(path: action.path, state: state, deliver: deliver)
+                    }
+                }
+                uploadGroup.wait()
+            }
+        }
+
+        if !networkDownloads.isEmpty {
+            group.enter()
+            transferQueue.async { [self] in
+                defer { group.leave() }
+                let sem = DispatchSemaphore(value: maxConcurrentDownloads)
+                let downloadGroup = DispatchGroup()
+                for action in networkDownloads {
+                    if stateLock.withLock({ state.transportError != nil }) || !control.permits() { break }
+                    sem.wait()
+                    downloadGroup.enter()
+                    transferQueue.async { [self] in
+                        defer {
+                            sem.signal()
+                            downloadGroup.leave()
+                        }
+                        executeDownloadAction(path: action.path, state: state, deliver: deliver)
+                    }
+                }
+                downloadGroup.wait()
+            }
+        }
+
+        group.wait()
+        if let transport = stateLock.withLock({ state.transportError }) {
+            throw transport
+        }
+    }
+
+    private func executeUploadAction(
+        path: String,
+        state: SyncCycleState,
+        deliver: @escaping (SyncUpdate) -> Void
+    ) {
+        var reservedGrowth: UInt64 = 0
+        defer {
+            if reservedGrowth > 0 {
+                stateLock.withLock {
+                    state.reservedUploadGrowth = state.reservedUploadGrowth >= reservedGrowth
+                        ? state.reservedUploadGrowth - reservedGrowth
+                        : 0
+                }
+            }
+        }
+
+        do {
+            let prep: (localEntry: LocalEntry, current: FileItem?, etag: String?)? = try stateLock.withLock {
+                guard state.transportError == nil, control.permits(), control.permits(path) else {
+                    state.unavailable.insert(path)
+                    return nil
+                }
+                guard let localEntry = state.local[path], localEntry.materialization == .full else {
+                    throw SyncError.changed(path)
+                }
+                let current = state.remote[path]
+                let etag = current?.etag
+                if current != nil && etag == nil {
+                    throw SyncError.message("Missing server version for \(path).")
+                }
+                let oldSize = current?.sizeBytes ?? 0
+                let growth = localEntry.size > oldSize ? localEntry.size - oldSize : 0
+                let available = state.quota.remainingBytes > state.reservedUploadGrowth
+                    ? state.quota.remainingBytes - state.reservedUploadGrowth
+                    : 0
+                if growth > available {
+                    throw SyncError.message("Storage limit reached.")
+                }
+                state.reservedUploadGrowth += growth
+                reservedGrowth = growth
+                return (localEntry, current, etag)
+            }
+            guard let (localEntry, current, etag) = prep else { return }
+
+            let target = try mirror.destination(for: path)
+            try mirror.validate(target, expected: localEntry, path: path)
+            if current == nil, try remoteItem(path) != nil { throw SyncError.changed(path) }
+
+            let observer = ProgressReporter(path: path, direction: .upload, control: control, deliver: deliver)
             do {
                 let result = try client.uploadWithProgress(
                     remotePath: path, localFilePath: target.path, ifMatch: etag, observer: observer
                 )
-                quota = result.quota
-                deliver(.quota(quota))
-                remote[path] = result.item
-                checkpoint.record(result.item)
-                checkpoint.touch(path)
+                let (newQuota, recent) = try stateLock.withLock { () -> (QuotaInfo, [String]) in
+                    if reservedGrowth > 0 {
+                        state.reservedUploadGrowth = state.reservedUploadGrowth >= reservedGrowth
+                            ? state.reservedUploadGrowth - reservedGrowth
+                            : 0
+                        reservedGrowth = 0
+                    }
+                    state.quota = result.quota
+                    state.remote[path] = result.item
+                    checkpoint.record(result.item)
+                    checkpoint.touch(path)
+                    try saveLocked()
+                    return (result.quota, checkpoint.recent)
+                }
+                deliver(.quota(newQuota))
+                deliver(.finished(path))
+                deliver(.recent(recent))
             } catch let error as FfiError {
                 guard case .Http(409, "ERR_CONFLICT", _, _) = error, let etag,
                       try remoteItem(path)?.etag != etag else { throw error }
-                try saveConflict(path: path, local: localEntry, remote: remote, deliver: deliver)
+                let recent = try stateLock.withLock { () -> [String] in
+                    try saveConflictLocked(path: path, local: localEntry, remote: state.remote)
+                    try saveLocked()
+                    return checkpoint.recent
+                }
+                deliver(.rescan)
+                deliver(.finished(path))
+                deliver(.recent(recent))
             }
-        case .download:
-            guard let item = remote[path], let hash = item.sha256 else { throw SyncError.changed(path) }
-            if shouldMaterialize(item) {
-                try downloadAndInstall(item: item, expected: localEntry, deliver: deliver)
-                local[path] = LocalEntry(
+        } catch SyncError.changed {
+            markUnavailable(path, in: state)
+            deliver(.finished(path))
+        } catch FfiError.Cancelled {
+            markUnavailable(path, in: state)
+        } catch {
+            stateLock.withLock {
+                state.unavailable.insert(path)
+                if let ffi = error as? FfiError, case .Transport = ffi, state.transportError == nil {
+                    state.transportError = ffi
+                }
+            }
+            deliver(.blocked(path, error, .upload))
+        }
+    }
+
+    private func executeDownloadAction(
+        path: String,
+        state: SyncCycleState,
+        deliver: @escaping (SyncUpdate) -> Void
+    ) {
+        do {
+            let prep: (item: FileItem, hash: String, expected: LocalEntry?)? = try stateLock.withLock {
+                guard state.transportError == nil, control.permits(), control.permits(path) else {
+                    state.unavailable.insert(path)
+                    return nil
+                }
+                guard let item = state.remote[path], let hash = item.sha256 else {
+                    throw SyncError.changed(path)
+                }
+                return (item, hash, state.local[path])
+            }
+            guard let (item, hash, expected) = prep else { return }
+
+            let alreadyHydrating = {
+                hydrationCondition.lock()
+                defer { hydrationCondition.unlock() }
+                return inFlightHydrations.contains(path)
+            }()
+            if alreadyHydrating {
+                markUnavailable(path, in: state)
+                return
+            }
+
+            try downloadAndInstall(item: item, expected: expected, deliver: deliver)
+            let recent = try stateLock.withLock { () -> [String] in
+                state.local[path] = LocalEntry(
                     kind: .file, size: item.sizeBytes, sha256: hash, materialization: .full
                 )
-            } else {
-                try mirror.writePlaceholder(for: item, server: serverURL, expected: localEntry)
-                local[path] = LocalEntry(
-                    kind: .file, size: item.sizeBytes, sha256: hash, materialization: .placeholder
-                )
+                checkpoint.record(item)
+                checkpoint.touch(path)
+                try saveLocked()
+                return checkpoint.recent
             }
-            checkpoint.record(item)
-            checkpoint.touch(path)
-        case .conflict:
-            guard let localEntry else { throw SyncError.changed(path) }
-            try saveConflict(path: path, local: localEntry, remote: remote, deliver: deliver)
+            deliver(.finished(path))
+            deliver(.recent(recent))
+        } catch SyncError.changed {
+            markUnavailable(path, in: state)
+            deliver(.finished(path))
+        } catch FfiError.Cancelled {
+            markUnavailable(path, in: state)
+        } catch {
+            stateLock.withLock {
+                state.unavailable.insert(path)
+                if let ffi = error as? FfiError, case .Transport = ffi, state.transportError == nil {
+                    state.transportError = ffi
+                }
+            }
+            deliver(.blocked(path, error, .download))
+        }
+    }
+
+    private func runDeleteWave(
+        _ actions: [SyncAction],
+        state: SyncCycleState,
+        deliver: @escaping (SyncUpdate) -> Void
+    ) throws {
+        var remoteDeletes: [SyncAction] = []
+        for action in actions {
+            guard control.permits() else { return }
+            let path = action.path
+            let blocked = stateLock.withLock {
+                !control.permits(path) || hasDescendant(path, in: state.unavailable)
+            }
+            if blocked {
+                markUnavailable(path, in: state)
+                continue
+            }
+            switch action {
+            case .deleteLocal:
+                do {
+                    let target = try mirror.destination(for: path)
+                    guard let localEntry = state.local[path] else { throw SyncError.changed(path) }
+                    try mirror.delete(target, expected: localEntry, path: path)
+                    let recent = try stateLock.withLock { () -> [String] in
+                        state.local.removeValue(forKey: path)
+                        checkpoint.remove(path)
+                        try saveLocked()
+                        return checkpoint.recent
+                    }
+                    deliver(.finished(path))
+                    deliver(.recent(recent))
+                } catch SyncError.changed {
+                    markUnavailable(path, in: state)
+                    deliver(.finished(path))
+                } catch {
+                    markUnavailable(path, in: state)
+                    deliver(.blocked(path, error, .download))
+                }
+            case .deleteRemote:
+                remoteDeletes.append(action)
+            default:
+                break
+            }
+        }
+
+        guard !remoteDeletes.isEmpty else { return }
+        let queue = DispatchQueue(label: "com.taildrive.macos.delete", qos: .utility, attributes: .concurrent)
+        let sem = DispatchSemaphore(value: maxConcurrentUploads)
+        let group = DispatchGroup()
+
+        for action in remoteDeletes {
+            if stateLock.withLock({ state.transportError != nil }) || !control.permits() { break }
+            let path = action.path
+            sem.wait()
+            group.enter()
+            queue.async { [self] in
+                defer {
+                    sem.signal()
+                    group.leave()
+                }
+                if stateLock.withLock({ state.transportError != nil }) || !control.permits(path) {
+                    markUnavailable(path, in: state)
+                    return
+                }
+                do {
+                    let target = try mirror.destination(for: path)
+                    try mirror.validate(target, expected: nil, path: path)
+                    var updatedQuota: QuotaInfo?
+                    do {
+                        let result = try client.deletePath(path: path, recursive: false)
+                        updatedQuota = result.quota
+                    } catch let error as FfiError {
+                        if case .Http(404, "ERR_NOT_FOUND", _, _) = error {
+                            // Already removed on the server.
+                        } else if case .Http(409, "ERR_NOT_EMPTY", _, _) = error {
+                            deliver(.rescan)
+                            throw SyncError.changed(path)
+                        } else {
+                            throw error
+                        }
+                    }
+                    let recent = try stateLock.withLock { () -> [String] in
+                        if let updatedQuota { state.quota = updatedQuota }
+                        state.remote.removeValue(forKey: path)
+                        checkpoint.remove(path)
+                        try saveLocked()
+                        return checkpoint.recent
+                    }
+                    if let updatedQuota { deliver(.quota(updatedQuota)) }
+                    deliver(.finished(path))
+                    deliver(.recent(recent))
+                } catch SyncError.changed {
+                    markUnavailable(path, in: state)
+                    deliver(.finished(path))
+                } catch FfiError.Cancelled {
+                    markUnavailable(path, in: state)
+                } catch {
+                    stateLock.withLock {
+                        state.unavailable.insert(path)
+                        if let ffi = error as? FfiError, case .Transport = ffi, state.transportError == nil {
+                            state.transportError = ffi
+                        }
+                    }
+                    deliver(.blocked(path, error, .upload))
+                }
+            }
+        }
+        group.wait()
+        if let transport = stateLock.withLock({ state.transportError }) {
+            throw transport
+        }
+    }
+
+    private func runParallelHydrationWave(
+        _ items: [(item: FileItem, localEntry: LocalEntry)],
+        state: SyncCycleState,
+        deliver: @escaping (SyncUpdate) -> Void
+    ) throws {
+        let queue = DispatchQueue(label: "com.taildrive.macos.materialize", qos: .utility, attributes: .concurrent)
+        let sem = DispatchSemaphore(value: maxConcurrentDownloads)
+        let group = DispatchGroup()
+
+        for entry in items {
+            if stateLock.withLock({ state.transportError != nil }) || !control.permits() { break }
+            let path = entry.item.path
+            sem.wait()
+            group.enter()
+            queue.async { [self] in
+                defer {
+                    sem.signal()
+                    group.leave()
+                }
+                if stateLock.withLock({ state.transportError != nil }) || !control.permits(path) {
+                    markUnavailable(path, in: state)
+                    return
+                }
+                let alreadyHydrating = {
+                    hydrationCondition.lock()
+                    defer { hydrationCondition.unlock() }
+                    return inFlightHydrations.contains(path)
+                }()
+                if alreadyHydrating { return }
+
+                do {
+                    guard let remoteHash = entry.item.sha256 else { throw SyncError.changed(path) }
+                    try downloadAndInstall(item: entry.item, expected: entry.localEntry, deliver: deliver)
+                    try stateLock.withLock {
+                        state.local[path] = LocalEntry(
+                            kind: .file, size: entry.item.sizeBytes, sha256: remoteHash, materialization: .full
+                        )
+                        checkpoint.record(entry.item)
+                        try saveLocked()
+                    }
+                    deliver(.finished(path))
+                } catch SyncError.changed {
+                    markUnavailable(path, in: state)
+                } catch FfiError.Cancelled {
+                    markUnavailable(path, in: state)
+                } catch {
+                    stateLock.withLock {
+                        state.unavailable.insert(path)
+                        if let ffi = error as? FfiError, case .Transport = ffi, state.transportError == nil {
+                            state.transportError = ffi
+                        }
+                    }
+                    deliver(.blocked(path, error, .download))
+                }
+            }
+        }
+        group.wait()
+        if let transport = stateLock.withLock({ state.transportError }) {
+            throw transport
         }
     }
 
     private func downloadAndInstall(
         item: FileItem,
         expected: LocalEntry?,
+        ignorePaused: Bool = false,
         deliver: @escaping (SyncUpdate) -> Void
     ) throws {
         guard let hash = item.sha256 else { throw SyncError.changed(item.path) }
@@ -891,17 +1539,24 @@ final class SyncWorker: @unchecked Sendable {
         )
         defer { try? files.removeItem(at: work) }
         let staged = work.appendingPathComponent("download")
-        let observer = ProgressReporter(path: item.path, control: control, deliver: deliver)
+        let observer = ProgressReporter(
+            path: item.path,
+            direction: .download,
+            control: control,
+            ignorePaused: ignorePaused,
+            deliver: deliver
+        )
         try client.downloadWithProgress(remotePath: item.path, destLocalPath: staged.path, observer: observer)
-        guard control.permits(item.path) else { throw FfiError.Cancelled }
+        let allowed = ignorePaused ? control.permitsHydration(item.path) : control.permits(item.path)
+        guard allowed else { throw FfiError.Cancelled }
         guard try TailDriveFFI.hashFileSha256(localPath: staged.path) == hash else {
             throw SyncError.changed(item.path)
         }
         try mirror.install(staged, expected: expected, path: item.path)
     }
 
-    private func saveConflict(
-        path: String, local: LocalEntry, remote: [String: FileItem], deliver: (SyncUpdate) -> Void
+    private func saveConflictLocked(
+        path: String, local: LocalEntry, remote: [String: FileItem]
     ) throws {
         guard control.permits(path) else { throw FfiError.Cancelled }
         let sibling = try mirror.preserveConflict(
@@ -909,7 +1564,6 @@ final class SyncWorker: @unchecked Sendable {
         )
         checkpoint.remove(path)
         if local.kind == .file { checkpoint.touch(sibling) }
-        deliver(.rescan)
     }
 
     private func remoteItem(_ path: String) throws -> FileItem? {
@@ -923,8 +1577,12 @@ final class SyncWorker: @unchecked Sendable {
         return nil
     }
 
-    private func save() throws {
+    private func saveLocked() throws {
         try JSONEncoder().encode(checkpoint).write(to: stateFile, options: .atomic)
+    }
+
+    private func pathDepth(_ path: String) -> Int {
+        path.reduce(into: 0) { if $1 == "/" { $0 += 1 } }
     }
 
     private func hasAncestor(_ path: String, in paths: Set<String>) -> Bool {
@@ -947,10 +1605,12 @@ private extension SyncAction {
         }
     }
 
-    var isDelete: Bool {
+    var transferDirection: Transfer.Direction {
         switch self {
-        case .deleteRemote, .deleteLocal: return true
-        default: return false
+        case .upload, .createRemoteFolder, .deleteRemote:
+            return .upload
+        case .download, .createLocalFolder, .deleteLocal, .conflict:
+            return .download
         }
     }
 }

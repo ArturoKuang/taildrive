@@ -18,11 +18,12 @@ use taildrive_core::{
 use tokio::{
     fs::File,
     io::{AsyncWriteExt, BufWriter},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore},
 };
 
 use crate::{
     FfiError,
-    transfer::{TransferObserver, report},
+    transfer::{TransferObserver, acquire_transfer_permit, report},
 };
 
 const DOWNLOAD_WRITE_BUF: usize = 1024 * 1024;
@@ -38,6 +39,7 @@ pub(crate) async fn download(
     remote: &str,
     dest: &Path,
     observer: Option<Arc<dyn TransferObserver>>,
+    permits: &Arc<Semaphore>,
 ) -> Result<(), FfiError> {
     report(observer.as_deref(), 0, 0)?;
 
@@ -47,6 +49,11 @@ pub(crate) async fn download(
         // - <= 2 MiB: completes in 1 HTTP request / 1 RTT total!
         // - > 2 MiB: discovers size/ETag/SHA-256 from 206 headers while stripe 0 is already
         //   streaming, and immediately fans out parallel workers for stripes 1..N!
+        let first_permit = permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| FfiError::Cancelled)?;
         let first_range = format!("bytes=0-{}", FIRST_STRIPE_BYTES - 1);
         match client.download(remote, Some(&first_range)).await {
             Ok(resp) if resp.status().as_u16() == 206 => {
@@ -58,9 +65,10 @@ pub(crate) async fn download(
                         return stream_response_to_file(resp, total, dest, observer.as_deref())
                             .await;
                     }
-                    let etag = header_non_empty(&resp, "etag");
-                    let sha256 = header_non_empty(&resp, "x-content-sha256");
-                    if let (Some(etag), Some(sha256)) = (etag, sha256) {
+                    if let (Some(etag), Some(sha256)) = (
+                        header_non_empty(&resp, "etag"),
+                        header_non_empty(&resp, "x-content-sha256"),
+                    ) {
                         let meta = ParallelMeta {
                             size: total,
                             first_end,
@@ -71,9 +79,10 @@ pub(crate) async fn download(
                             client,
                             remote,
                             dest,
-                            resp,
+                            (resp, first_permit),
                             &meta,
                             observer.clone(),
+                            permits,
                         )
                         .await
                         {
@@ -100,6 +109,11 @@ pub(crate) async fn download(
         }
     }
 
+    let _permit = permits
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| FfiError::Cancelled)?;
     let response = client.download(remote, None).await?;
     let total = response.content_length().unwrap_or(0);
     stream_response_to_file(response, total, dest, observer.as_deref()).await
@@ -204,6 +218,35 @@ enum HashSlice {
     OnDisk { offset: u64, len: usize },
 }
 
+#[cfg(unix)]
+struct DownloadState {
+    total: u64,
+    received: AtomicU64,
+    cancelled: AtomicBool,
+    aborted: AtomicBool,
+    mutated: AtomicBool,
+    stop_notify: Notify,
+    observer: Option<Arc<dyn TransferObserver>>,
+}
+
+#[cfg(unix)]
+impl DownloadState {
+    fn abort(&self) {
+        self.aborted.store(true, Ordering::Release);
+        self.stop_notify.notify_waiters();
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.stop_notify.notify_waiters();
+    }
+
+    fn mark_mutated(&self) {
+        self.mutated.store(true, Ordering::Release);
+        self.abort();
+    }
+}
+
 /// Downloads stripe 0 from the already-open speculative 206 response while concurrently
 /// work-stealing stripes `1..N` across independent HTTP/1.1 connections and verifying SHA-256
 /// in-flight in stripe order (zero post-download disk re-read on the normal path).
@@ -212,9 +255,10 @@ async fn download_parallel_striped(
     client: &TailDriveClient,
     remote: &str,
     dest: &Path,
-    first_response: Response,
+    first_stripe: (Response, OwnedSemaphorePermit),
     meta: &ParallelMeta,
     observer: Option<Arc<dyn TransferObserver>>,
+    permits: &Arc<Semaphore>,
 ) -> Result<(), ParallelOutcome> {
     let dir = dest
         .parent()
@@ -231,18 +275,24 @@ async fn download_parallel_striped(
     let (stripes, worker_count) = stripe_plan(meta.size, meta.first_end);
     let total_stripes = stripes.len();
     let stripes = Arc::new(stripes);
-    // Stripe 0 is already open in `first_response`; remaining workers steal starting at index 1.
+    // Stripe 0 is already open in `first_stripe`; remaining workers steal starting at index 1.
     let next_idx = Arc::new(AtomicUsize::new(1));
-    let received = Arc::new(AtomicU64::new(0));
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let mutated = Arc::new(AtomicBool::new(false));
+    let state = Arc::new(DownloadState {
+        total: meta.size,
+        received: AtomicU64::new(0),
+        cancelled: AtomicBool::new(false),
+        aborted: AtomicBool::new(false),
+        mutated: AtomicBool::new(false),
+        stop_notify: Notify::new(),
+        observer,
+    });
 
     // Dedicated pipelined writer -> ordered streaming hasher:
     // HTTP workers never wait on disk `pwrite` before fetching the next stripe; a single
     // blocking writer writes stripes via `write_at` and hands the L3-hot `Bytes` directly to
     // the ordered SHA-256 hasher (spilling to disk read-back only if out-of-order RAM > 32 MiB).
     let (write_tx, mut write_rx) =
-        tokio::sync::mpsc::channel::<(usize, u64, Bytes)>(worker_count * 2);
+        tokio::sync::mpsc::channel::<(usize, u64, Bytes)>(worker_count.clamp(2, 4));
     let (hash_tx, hash_rx) = std_mpsc::channel::<(usize, u64, Bytes)>();
 
     let writer_file = shared_file.clone();
@@ -312,39 +362,27 @@ async fn download_parallel_striped(
     });
 
     let mut handles = Vec::with_capacity(worker_count);
-    let mut initial_resp = Some(first_response);
+    let mut initial = Some(first_stripe);
 
     for worker_id in 0..worker_count {
-        let first_resp = if worker_id == 0 {
-            initial_resp.take()
-        } else {
-            None
-        };
+        let first = if worker_id == 0 { initial.take() } else { None };
         let client = client.clone();
         let remote = remote.to_owned();
         let etag = meta.etag.clone();
-        let total = meta.size;
         let stripes = stripes.clone();
         let next_idx = next_idx.clone();
-        let received = received.clone();
-        let cancelled = cancelled.clone();
-        let mutated = mutated.clone();
-        let observer = observer.clone();
+        let state = state.clone();
         let write_tx = write_tx.clone();
+        let permits = permits.clone();
 
         handles.push(tokio::spawn(async move {
-            if let Some(resp) = first_resp {
+            if let Some((resp, first_permit)) = first {
                 let (start, end) = stripes[0];
-                let bytes = drain_stripe(
-                    resp,
-                    (end - start) as usize,
-                    total,
-                    &received,
-                    &cancelled,
-                    observer.as_deref(),
-                )
-                .await?;
+                let bytes = drain_stripe(resp, (end - start) as usize, &state).await;
+                drop(first_permit);
+                let bytes = bytes.inspect_err(|_| state.abort())?;
                 if write_tx.send((0, start, bytes)).await.is_err() {
+                    state.abort();
                     return Err(FfiError::Io {
                         message: "download disk writer closed".into(),
                     });
@@ -352,28 +390,40 @@ async fn download_parallel_striped(
             }
 
             loop {
-                if cancelled.load(Ordering::Relaxed) {
+                if state.cancelled.load(Ordering::Acquire) {
                     return Err(FfiError::Cancelled);
                 }
-                if mutated.load(Ordering::Relaxed) {
+                if state.aborted.load(Ordering::Acquire)
+                    || next_idx.load(Ordering::Relaxed) >= stripes.len()
+                {
                     return Ok(());
                 }
+                let Some(stripe_permit) = acquire_transfer_permit(
+                    &permits,
+                    &state.cancelled,
+                    Some(&state.aborted),
+                    &state.stop_notify,
+                )
+                .await?
+                else {
+                    return Ok(());
+                };
                 let idx = next_idx.fetch_add(1, Ordering::Relaxed);
                 if idx >= stripes.len() {
                     return Ok(());
                 }
                 let (start, end) = stripes[idx];
-                let expected_len = (end - start) as usize;
                 let range_hdr = format!("bytes={start}-{}", end - 1);
-
                 let resp = retry(|| {
                     let client = client.clone();
                     let remote = remote.clone();
                     let range_hdr = range_hdr.clone();
                     let etag = etag.clone();
-                    let cancelled = cancelled.clone();
+                    let state = state.clone();
                     async move {
-                        if cancelled.load(Ordering::Relaxed) {
+                        if state.cancelled.load(Ordering::Acquire)
+                            || state.aborted.load(Ordering::Acquire)
+                        {
                             return Err(ClientError::InvalidBaseUrl);
                         }
                         client.download_if_range(&remote, &range_hdr, &etag).await
@@ -381,24 +431,22 @@ async fn download_parallel_striped(
                 })
                 .await;
 
-                if cancelled.load(Ordering::Relaxed) {
+                if state.cancelled.load(Ordering::Acquire) {
                     return Err(FfiError::Cancelled);
                 }
-                let resp = resp?;
-                if resp.status().as_u16() != 206 {
-                    mutated.store(true, Ordering::Relaxed);
+                if state.aborted.load(Ordering::Acquire) {
                     return Ok(());
                 }
-                let bytes = drain_stripe(
-                    resp,
-                    expected_len,
-                    total,
-                    &received,
-                    &cancelled,
-                    observer.as_deref(),
-                )
-                .await?;
+                let resp = resp.map_err(FfiError::from).inspect_err(|_| state.abort())?;
+                if resp.status().as_u16() != 206 {
+                    state.mark_mutated();
+                    return Ok(());
+                }
+                let bytes = drain_stripe(resp, (end - start) as usize, &state).await;
+                drop(stripe_permit);
+                let bytes = bytes.inspect_err(|_| state.abort())?;
                 if write_tx.send((idx, start, bytes)).await.is_err() {
+                    state.abort();
                     return Err(FfiError::Io {
                         message: "download disk writer closed".into(),
                     });
@@ -438,7 +486,7 @@ async fn download_parallel_striped(
         return Err(ParallelOutcome::Error(err));
     }
     write_res.map_err(|e| ParallelOutcome::Error(e.into()))?;
-    if mutated.load(Ordering::Relaxed) {
+    if state.mutated.load(Ordering::Acquire) {
         let _ = hasher_handle.await;
         return Err(ParallelOutcome::Mutated);
     }
@@ -458,7 +506,7 @@ async fn download_parallel_striped(
         }));
     }
     drop(shared_file);
-    report(observer.as_deref(), meta.size, meta.size).map_err(ParallelOutcome::Error)?;
+    report(state.observer.as_deref(), meta.size, meta.size).map_err(ParallelOutcome::Error)?;
     temp_path
         .persist(dest)
         .map_err(|error| ParallelOutcome::Error(error.error.into()))?;
@@ -469,19 +517,21 @@ async fn download_parallel_striped(
 async fn drain_stripe(
     resp: Response,
     expected_len: usize,
-    total: u64,
-    received: &AtomicU64,
-    cancelled: &AtomicBool,
-    observer: Option<&dyn TransferObserver>,
+    state: &DownloadState,
 ) -> Result<Bytes, FfiError> {
     let mut buf = BytesMut::with_capacity(expected_len);
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(ClientError::from)?;
         buf.extend_from_slice(&chunk);
-        let done = received.fetch_add(chunk.len() as u64, Ordering::Relaxed) + chunk.len() as u64;
-        if observer.is_some_and(|obs| !obs.progress(done.min(total), total)) {
-            cancelled.store(true, Ordering::Relaxed);
+        let done =
+            state.received.fetch_add(chunk.len() as u64, Ordering::Relaxed) + chunk.len() as u64;
+        if state
+            .observer
+            .as_deref()
+            .is_some_and(|obs| !obs.progress(done.min(state.total), state.total))
+        {
+            state.cancel();
             return Err(FfiError::Cancelled);
         }
     }
@@ -633,7 +683,8 @@ mod tests {
             cancel_after: None,
         });
 
-        download(&client, "movie.mp4", &dest, Some(obs.clone()))
+        let permits = Arc::new(Semaphore::new(8));
+        download(&client, "movie.mp4", &dest, Some(obs.clone()), &permits)
             .await
             .unwrap();
         assert!(hits.load(Ordering::SeqCst) >= 3);
@@ -645,7 +696,7 @@ mod tests {
         let (small_base, small_hits) = spawn_range_server(Arc::new(small.clone()), None).await;
         let small_client = TailDriveClient::new(&small_base, None).unwrap();
         let small_dest = dir.path().join("small.bin");
-        download(&small_client, "small.bin", &small_dest, None)
+        download(&small_client, "small.bin", &small_dest, None, &permits)
             .await
             .unwrap();
         assert_eq!(small_hits.load(Ordering::SeqCst), 1);
@@ -657,7 +708,7 @@ mod tests {
             spawn_range_server(Arc::new(payload.clone()), Some(Arc::new(v2.clone()))).await;
         let client2 = TailDriveClient::new(&base2, None).unwrap();
         let dest2 = dir.path().join("mutated.mp4");
-        download(&client2, "mutated.mp4", &dest2, None)
+        download(&client2, "mutated.mp4", &dest2, None, &permits)
             .await
             .unwrap();
         assert_eq!(std::fs::read(&dest2).unwrap(), v2);
@@ -668,10 +719,11 @@ mod tests {
             cancel_after: Some(64 * 1024),
         });
         let dest3 = dir.path().join("cancelled.mp4");
-        let err = download(&client, "movie.mp4", &dest3, Some(cancel_obs))
+        let err = download(&client, "movie.mp4", &dest3, Some(cancel_obs), &permits)
             .await
             .unwrap_err();
         assert!(matches!(err, FfiError::Cancelled));
         assert!(!dest3.exists());
+        assert_eq!(permits.available_permits(), 8);
     }
 }

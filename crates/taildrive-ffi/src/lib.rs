@@ -15,7 +15,20 @@ use taildrive_core::{
     models::CreateShareRequest,
     path::{PathError, conflict_path, parse_folder_path, parse_path},
 };
-use tokio::runtime::{Builder, Runtime};
+use tokio::{
+    runtime::{Builder, Runtime},
+    sync::Semaphore,
+};
+
+#[cfg(target_os = "android")]
+const GLOBAL_UPLOAD_PERMITS: usize = 8;
+#[cfg(not(target_os = "android"))]
+const GLOBAL_UPLOAD_PERMITS: usize = 12;
+
+#[cfg(target_os = "android")]
+const GLOBAL_DOWNLOAD_PERMITS: usize = 8;
+#[cfg(not(target_os = "android"))]
+const GLOBAL_DOWNLOAD_PERMITS: usize = 12;
 
 pub use models::*;
 pub use sync::*;
@@ -94,6 +107,8 @@ impl From<ClientError> for FfiError {
 pub struct TailDriveFfiClient {
     client: TailDriveClient,
     runtime: Runtime,
+    upload_slots: Arc<Semaphore>,
+    download_slots: Arc<Semaphore>,
 }
 
 #[uniffi::export]
@@ -109,7 +124,12 @@ impl TailDriveFfiClient {
             .worker_threads(threads)
             .enable_all()
             .build()?;
-        Ok(Arc::new(Self { client, runtime }))
+        Ok(Arc::new(Self {
+            client,
+            runtime,
+            upload_slots: Arc::new(Semaphore::new(GLOBAL_UPLOAD_PERMITS)),
+            download_slots: Arc::new(Semaphore::new(GLOBAL_DOWNLOAD_PERMITS)),
+        }))
     }
 
     pub fn health(&self) -> Result<HealthResponse, FfiError> {
@@ -171,6 +191,7 @@ impl TailDriveFfiClient {
             local_file_path.as_ref(),
             if_match.as_deref(),
             observer.map(Arc::from),
+            &self.upload_slots,
         ))
     }
 
@@ -194,6 +215,7 @@ impl TailDriveFfiClient {
             remote.as_str(),
             dest_local_path.as_ref(),
             observer.map(Arc::from),
+            &self.download_slots,
         ))
     }
 

@@ -19,49 +19,98 @@ final class HydrationHUDState: ObservableObject {
 final class HydrationHUDController {
     static let shared = HydrationHUDController()
 
+    private struct ActiveEntry {
+        let stub: PlaceholderStub
+        var progress: Double?
+        var bytesPerSecond: Double
+        let onCancel: () -> Void
+    }
+
     private let state = HydrationHUDState()
+    private var active: [String: ActiveEntry] = [:]
     private var panel: NSPanel?
     private var showTimer: Timer?
 
     func begin(stub: PlaceholderStub, onCancel: @escaping () -> Void) {
-        showTimer?.invalidate()
-        state.fileName = stub.name
-        state.filePath = stub.path
-        state.sizeText = ByteCountFormatter.string(fromByteCount: Int64(stub.sizeBytes), countStyle: .file)
-        state.progress = nil
-        state.bytesPerSecond = 0
+        active[stub.path] = ActiveEntry(stub: stub, progress: nil, bytesPerSecond: 0, onCancel: onCancel)
         state.errorMessage = nil
-        state.onCancel = onCancel
+        refreshState()
 
         // Delay showing HUD slightly so tiny files that finish in <180ms open seamlessly with zero flicker.
-        showTimer = Timer.scheduledTimer(withTimeInterval: 0.18, repeats: false) { [weak self] _ in
-            Task { @MainActor in
-                self?.presentPanel()
+        if panel?.isVisible != true && showTimer == nil {
+            showTimer = Timer.scheduledTimer(withTimeInterval: 0.18, repeats: false) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, !self.active.isEmpty else { return }
+                    self.presentPanel()
+                }
             }
         }
     }
 
-    func update(progress: Double?, bytesPerSecond: Double) {
-        state.progress = progress
-        state.bytesPerSecond = bytesPerSecond
+    func update(path: String, progress: Double?, bytesPerSecond: Double) {
+        guard var entry = active[path] else { return }
+        entry.progress = progress
+        entry.bytesPerSecond = bytesPerSecond
+        active[path] = entry
+        refreshState()
     }
 
-    func showError(_ message: String) {
+    func showError(_ message: String, forPath path: String) {
+        active.removeValue(forKey: path)
         showTimer?.invalidate()
+        showTimer = nil
         state.errorMessage = message
         presentPanel()
     }
 
-    func finish() {
+    func finish(path: String) {
+        active.removeValue(forKey: path)
+        if active.isEmpty {
+            dismiss()
+        } else {
+            refreshState()
+        }
+    }
+
+    func dismiss() {
+        active.removeAll()
         showTimer?.invalidate()
         showTimer = nil
         panel?.orderOut(nil)
     }
 
+    private func refreshState() {
+        guard !active.isEmpty else { return }
+        let entries = Array(active.values)
+        if entries.count == 1, let only = entries.first {
+            state.fileName = only.stub.name
+            state.filePath = only.stub.path
+            state.sizeText = ByteCountFormatter.string(fromByteCount: Int64(only.stub.sizeBytes), countStyle: .file)
+            state.progress = only.progress
+            state.bytesPerSecond = only.bytesPerSecond
+        } else {
+            let totalBytes = entries.reduce(UInt64(0)) { $0 + $1.stub.sizeBytes }
+            let knownProgress = entries.compactMap(\.progress)
+            let avgProgress = knownProgress.isEmpty
+                ? nil
+                : knownProgress.reduce(0, +) / Double(entries.count)
+            state.fileName = "Downloading \(entries.count) files"
+            state.filePath = ""
+            state.sizeText = ByteCountFormatter.string(fromByteCount: Int64(totalBytes), countStyle: .file)
+            state.progress = avgProgress
+            state.bytesPerSecond = entries.reduce(0) { $0 + $1.bytesPerSecond }
+        }
+        state.onCancel = { [weak self] in
+            guard let self else { return }
+            let cancelHandlers = Array(self.active.values.map(\.onCancel))
+            for cancel in cancelHandlers { cancel() }
+        }
+    }
+
     private func presentPanel() {
         if panel == nil {
             let hosting = NSHostingController(rootView: HydrationHUDView(state: state, onDismiss: { [weak self] in
-                self?.finish()
+                self?.dismiss()
             }))
             let hud = NSPanel(
                 contentRect: NSRect(x: 0, y: 0, width: 340, height: 96),

@@ -14,6 +14,11 @@ public enum ConnectionState: Equatable {
 }
 
 public struct Transfer: Identifiable {
+    public enum Direction: Equatable, Sendable {
+        case upload
+        case download
+    }
+
     public enum State {
         case active
         case retrying(Int)
@@ -26,6 +31,21 @@ public struct Transfer: Identifiable {
     public let progress: Double?
     public let bytesPerSecond: Double
     public let state: State
+    public let direction: Direction
+
+    public init(
+        path: String,
+        progress: Double?,
+        bytesPerSecond: Double,
+        state: State,
+        direction: Direction = .download
+    ) {
+        self.path = path
+        self.progress = progress
+        self.bytesPerSecond = bytesPerSecond
+        self.state = state
+        self.direction = direction
+    }
 }
 
 /// Exponential backoff schedule for retryable transfer errors (capped at 5 minutes so transient
@@ -63,6 +83,11 @@ public final class SyncModel: ObservableObject {
 
     private let store = SettingsStore()
     private let queue = DispatchQueue(label: "com.taildrive.macos.sync", qos: .utility)
+    private let hydrationQueue = DispatchQueue(
+        label: "com.taildrive.macos.hydration",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
     private let previewQueue = DispatchQueue(
         label: "com.taildrive.macos.preview",
         qos: .userInitiated,
@@ -199,7 +224,8 @@ public final class SyncModel: ObservableObject {
         worker?.control.block(path)
         attempts.removeValue(forKey: path)
         retryDates.removeValue(forKey: path)
-        updateTransfer(Transfer(path: path, progress: nil, bytesPerSecond: 0, state: .cancelled))
+        let dir = transfers.first(where: { $0.path == path })?.direction ?? .download
+        updateTransfer(Transfer(path: path, progress: nil, bytesPerSecond: 0, state: .cancelled, direction: dir))
     }
 
     private func unblockFailedTransfers() {
@@ -406,7 +432,9 @@ public final class SyncModel: ObservableObject {
             return
         }
         worker.control.unblock(stub.path)
-        queue.async { [weak self] in
+        // Dedicated concurrent hydration queue so double-clicked placeholders download in parallel
+        // without blocking behind background sync or behind each other.
+        hydrationQueue.async { [weak self] in
             let deliver: (SyncUpdate) -> Void = { [weak self] update in
                 DispatchQueue.main.async { [weak self] in
                     self?.receive(update, from: worker)
@@ -527,7 +555,7 @@ public final class SyncModel: ObservableObject {
             completion(.failure(PreviewError("Configure your TailDrive server in Preferences first.")))
             return
         }
-        queue.async { [weak self] in
+        hydrationQueue.async { [weak self] in
             let deliver: (SyncUpdate) -> Void = { [weak self] update in
                 DispatchQueue.main.async { [weak self] in self?.receive(update, from: worker) }
             }
@@ -683,14 +711,14 @@ public final class SyncModel: ObservableObject {
             localTotalBytes = localBytes
             cloudTotalBytes = cloudBytes
         case .transfer(let transfer):
-            if sender.control.permits(transfer.path) { updateTransfer(transfer) }
+            if sender.control.permitsHydration(transfer.path) { updateTransfer(transfer) }
         case .finished(let path):
             cancelledPaths.remove(path)
             sender.control.unblock(path)
             attempts.removeValue(forKey: path)
             retryDates.removeValue(forKey: path)
             removeTransfer(path)
-        case .blocked(let path, let error):
+        case .blocked(let path, let error, let direction):
             guard sender.control.permits(path) else { return }
             let attempts = self.attempts[path, default: 0]
             let state: Transfer.State
@@ -705,7 +733,7 @@ public final class SyncModel: ObservableObject {
                 state = .failed(Self.message(for: error))
             }
             sender.control.block(path)
-            updateTransfer(Transfer(path: path, progress: nil, bytesPerSecond: 0, state: state))
+            updateTransfer(Transfer(path: path, progress: nil, bytesPerSecond: 0, state: state, direction: direction))
         case .rescan:
             scanDate = min(scanDate, Date(timeIntervalSinceNow: 0.5))
         }

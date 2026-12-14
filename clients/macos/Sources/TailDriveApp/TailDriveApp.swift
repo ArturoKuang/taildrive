@@ -128,18 +128,18 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate {
         model.hydrateAndOpenPlaceholder(
             stub: stub,
             onProgress: { progress, speed in
-                HydrationHUDController.shared.update(progress: progress, bytesPerSecond: speed)
+                HydrationHUDController.shared.update(path: stub.path, progress: progress, bytesPerSecond: speed)
             },
             completion: { result in
                 switch result {
                 case .success(let localURL):
-                    HydrationHUDController.shared.finish()
+                    HydrationHUDController.shared.finish(path: stub.path)
                     NSWorkspace.shared.open(localURL)
                 case .failure(let error):
                     if error.message == "Download cancelled." {
-                        HydrationHUDController.shared.finish()
+                        HydrationHUDController.shared.finish(path: stub.path)
                     } else {
-                        HydrationHUDController.shared.showError(error.message)
+                        HydrationHUDController.shared.showError(error.message, forPath: stub.path)
                     }
                 }
             }

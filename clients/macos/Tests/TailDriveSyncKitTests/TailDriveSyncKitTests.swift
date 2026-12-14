@@ -823,6 +823,137 @@ final class TailDriveSyncKitTests: XCTestCase {
             XCTAssertTrue(files.fileExists(atPath: fileB.path))
         }
     }
+
+    func testParallelFullDuplexSyncAndConcurrentHydration() throws {
+        try withTestServer { server, root in
+            let files = FileManager.default
+            let folderA = root.appendingPathComponent("client-a", isDirectory: true)
+            let stateA = root.appendingPathComponent("state-a", isDirectory: true)
+            let folderB = root.appendingPathComponent("client-b", isDirectory: true)
+            let stateB = root.appendingPathComponent("state-b", isDirectory: true)
+
+            let workerA = try SyncWorker(
+                configuration: DriveConfiguration(server: server, folder: folderA),
+                client: try makeClient(server),
+                stateDirectory: stateA
+            )
+            workerA.control.setRunning(true)
+
+            let workerB = try SyncWorker(
+                configuration: DriveConfiguration(server: server, folder: folderB),
+                client: try makeClient(server),
+                stateDirectory: stateB
+            )
+            workerB.control.setRunning(true)
+
+            // 1. Parallel multi-file upload from Client A (nested folders + mix of small & >4 MiB multipart files).
+            try files.createDirectory(at: folderA.appendingPathComponent("batch/sub1"), withIntermediateDirectories: true)
+            try files.createDirectory(at: folderA.appendingPathComponent("batch/sub2"), withIntermediateDirectories: true)
+            let seedPayloads: [String: Data] = [
+                "batch/sub1/a1.bin": Data(repeating: 0x11, count: 128 * 1024),
+                "batch/sub1/a2.bin": Data(repeating: 0x12, count: 5 * 1024 * 1024 + 31),
+                "batch/sub2/a3.bin": Data(repeating: 0x13, count: 256 * 1024),
+                "batch/sub2/a4.bin": Data(repeating: 0x14, count: 5 * 1024 * 1024 + 97),
+            ]
+            for (rel, data) in seedPayloads {
+                try data.write(to: folderA.appendingPathComponent(rel))
+            }
+
+            var seenDirections: [String: Transfer.Direction] = [:]
+            try workerA.sync { update in
+                if case .transfer(let transfer) = update {
+                    seenDirections[transfer.path] = transfer.direction
+                }
+            }
+            for rel in seedPayloads.keys {
+                XCTAssertEqual(seenDirections[rel], .upload)
+            }
+
+            // 2. Full-duplex sync on Client B: local files to upload AT THE SAME TIME as remote files to download!
+            try files.createDirectory(at: folderB.appendingPathComponent("local-out"), withIntermediateDirectories: true)
+            let localPayloads: [String: Data] = [
+                "local-out/b1.bin": Data(repeating: 0x21, count: 192 * 1024),
+                "local-out/b2.bin": Data(repeating: 0x22, count: 5 * 1024 * 1024 + 13),
+                "local-out/b3.bin": Data(repeating: 0x23, count: 320 * 1024),
+                "local-out/b4.bin": Data(repeating: 0x24, count: 5 * 1024 * 1024 + 41),
+            ]
+            for (rel, data) in localPayloads {
+                try data.write(to: folderB.appendingPathComponent(rel))
+            }
+
+            var duplexDirections: [String: Transfer.Direction] = [:]
+            var activePaths: Set<String> = []
+            var maxConcurrentTransfers = 0
+            try workerB.sync { update in
+                switch update {
+                case .transfer(let transfer):
+                    duplexDirections[transfer.path] = transfer.direction
+                    activePaths.insert(transfer.path)
+                    maxConcurrentTransfers = max(maxConcurrentTransfers, activePaths.count)
+                case .finished(let path):
+                    activePaths.remove(path)
+                default:
+                    break
+                }
+            }
+            XCTAssertGreaterThanOrEqual(maxConcurrentTransfers, 2, "expected multiple overlapping parallel transfers")
+            for (rel, expected) in seedPayloads {
+                XCTAssertEqual(duplexDirections[rel], .download)
+                XCTAssertEqual(try Data(contentsOf: folderB.appendingPathComponent(rel)), expected)
+            }
+            for rel in localPayloads.keys {
+                XCTAssertEqual(duplexDirections[rel], .upload)
+            }
+
+            // Client A downloads all of Client B's parallel uploads cleanly.
+            try workerA.sync { _ in }
+            for (rel, expected) in localPayloads {
+                XCTAssertEqual(try Data(contentsOf: folderA.appendingPathComponent(rel)), expected)
+            }
+
+            // 3. Switch `batch` to online-only, then test concurrent on-demand hydrate(path:) calls
+            //    on multiple distinct placeholders + duplicate same-path coalescing!
+            _ = try workerB.setSyncMode(path: "batch", mode: .onlineOnly)
+            try workerB.sync { _ in }
+            for rel in seedPayloads.keys {
+                XCTAssertFalse(files.fileExists(atPath: folderB.appendingPathComponent(rel).path))
+                XCTAssertTrue(files.fileExists(atPath: PlaceholderStub.placeholderURL(for: folderB.appendingPathComponent(rel)).path))
+            }
+
+            let hydrateTargets = [
+                "batch/sub1/a1.bin",
+                "batch/sub1/a2.bin",
+                "batch/sub1/a2.bin", // duplicate same-path request must coalesce cleanly
+                "batch/sub2/a3.bin",
+            ]
+            let hydrateGroup = DispatchGroup()
+            let hydrateLock = NSLock()
+            var hydrateErrors: [Error] = []
+            for target in hydrateTargets {
+                hydrateGroup.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { hydrateGroup.leave() }
+                    do {
+                        _ = try workerB.hydrate(path: target) { _ in }
+                    } catch {
+                        hydrateLock.withLock { hydrateErrors.append(error) }
+                    }
+                }
+            }
+            hydrateGroup.wait()
+            XCTAssertTrue(hydrateErrors.isEmpty, "unexpected concurrent hydration errors: \(hydrateErrors)")
+            for target in Set(hydrateTargets) {
+                XCTAssertEqual(try Data(contentsOf: folderB.appendingPathComponent(target)), seedPayloads[target])
+            }
+
+            // 4. Switch `batch` back to available offline to exercise parallel materialization hydration wave.
+            _ = try workerB.setSyncMode(path: "batch", mode: .offline)
+            try workerB.sync { _ in }
+            for (rel, expected) in seedPayloads {
+                XCTAssertEqual(try Data(contentsOf: folderB.appendingPathComponent(rel)), expected)
+            }
+        }
+    }
 }
 
 private final class CancelAfterFirstChunk: TransferObserver {

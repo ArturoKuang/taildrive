@@ -114,8 +114,8 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
     var pendingCameraAction by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingDeleteCount by rememberSaveable { mutableStateOf(0) }
     var pendingDeleteBytes by rememberSaveable { mutableStateOf(0L) }
-    val openFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) model.queueUpload(uri, uploadParent)
+    val openFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) model.queueUploads(uris, uploadParent)
     }
     val saveFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         val selected = state.actionSheetItem?.takeIf { it.id == downloadId }
@@ -164,7 +164,7 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
 
     fun upload() {
         uploadParent = state.path
-        openFile.launch(arrayOf("*/*"))
+        openFiles.launch(arrayOf("*/*"))
     }
 
     fun download(item: DriveItem) {
@@ -297,7 +297,7 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
                             contentColor = MaterialTheme.colorScheme.onPrimary,
                         ) { Icon(Icons.Default.Add, "Add to drive") }
                         DropdownMenu(expanded = fabOpen, onDismissRequest = { fabOpen = false }) {
-                            DropdownMenuItem(text = { Text("Upload file") }, onClick = {
+                            DropdownMenuItem(text = { Text("Upload files") }, onClick = {
                                 fabOpen = false
                                 upload()
                             })

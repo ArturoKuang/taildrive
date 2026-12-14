@@ -53,7 +53,7 @@ internal class DriveServices(val context: Context) {
     val offline = OfflineStore(context)
     val mediaCache = MediaCache(context)
     val work by lazy { WorkManager.getInstance(context) }
-    val uploadLock = Mutex()
+    val transfersCoordinator = TransferCoordinator()
 
     suspend fun activeConnection(): Connection? = withContext(Dispatchers.IO) { credentials.load() }
 }

@@ -213,8 +213,16 @@ struct DrivePopover: View {
     }
 
     private var transfers: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("Transfers").font(.system(size: 11, weight: .semibold))
+        let activeCount = model.transfers.filter {
+            if case .active = $0.state { return true }
+            return false
+        }.count
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(activeCount > 1 ? "Transfers (\(activeCount) active)" : "Transfers")
+                    .font(.system(size: 11, weight: .semibold))
+                Spacer(minLength: 0)
+            }
             if model.transfers.isEmpty {
                 Text(model.paused ? "Sync paused" : "No active transfers")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
@@ -222,6 +230,10 @@ struct DrivePopover: View {
             ForEach(model.transfers) { transfer in
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
+                        Image(systemName: transfer.direction == .upload ? "arrow.up.circle" : "arrow.down.circle")
+                            .font(.system(size: 11))
+                            .foregroundStyle(transfer.direction == .upload ? accent : cloudForeground)
+                            .accessibilityLabel(transfer.direction == .upload ? "Uploading" : "Downloading")
                         Text(name(transfer.path)).font(.system(size: 13)).lineLimit(1)
                             .help(transfer.path)
                         Spacer(minLength: 0)

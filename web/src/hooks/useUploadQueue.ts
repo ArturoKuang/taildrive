@@ -137,13 +137,16 @@ export function useUploadQueue(options: UseUploadQueueOptions) {
     replaceTasks(tasksRef.current.map((task) => task.id === id ? { ...task, ...patch } : task));
   }
 
+  const pendingRehash = useRef(new Set<string>());
+
   function drainPendingQueue() {
     while (controllers.current.size < MAX_CONCURRENT_FILES && pendingQueue.current.length > 0) {
       const nextId = pendingQueue.current.shift();
       if (!nextId) break;
       const task = tasksRef.current.find((entry) => entry.id === nextId);
       if (task && task.phase === 'queued') {
-        void runTask(task);
+        const rehash = pendingRehash.current.delete(nextId);
+        void runTask(task, rehash);
       }
     }
   }
@@ -482,7 +485,11 @@ export function useUploadQueue(options: UseUploadQueueOptions) {
     enqueueFiles,
     retryTask: (id: string, rehash: boolean) => {
       const task = tasksRef.current.find((entry) => entry.id === id);
-      if (task?.phase === 'failed' || task?.phase === 'mismatch') void runTask(task, rehash);
+      if (task?.phase !== 'failed' && task?.phase !== 'mismatch') return;
+      if (rehash) pendingRehash.current.add(id);
+      updateTask(id, { phase: 'queued', errorMessage: null });
+      pendingQueue.current.push(id);
+      drainPendingQueue();
     },
     cancelTask: (id: string) => {
       pendingQueue.current = pendingQueue.current.filter((queuedId) => queuedId !== id);
