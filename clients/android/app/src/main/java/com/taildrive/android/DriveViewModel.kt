@@ -58,6 +58,11 @@ internal data class ViewerLaunch(
     val initialPath: String,
 )
 
+internal data class DriveNotice(
+    val message: String,
+    val showTransfersAction: Boolean = false,
+)
+
 internal data class BrowserState(
     val initializing: Boolean = true,
     val editingConnection: Boolean = false,
@@ -74,6 +79,10 @@ internal data class BrowserState(
     val sort: FileSort = FileSort.Name,
     val filter: FilesFilter = FilesFilter.All,
     val gridView: Boolean = false,
+    val selectionMode: Boolean = false,
+    val selectedPaths: Set<String> = emptySet(),
+    val incomingShared: List<StagedSharedFile> = emptyList(),
+    val batchBusy: Boolean = false,
     val loading: Boolean = false,
     val hasFolderSnapshot: Boolean = false,
     val folderError: String? = null,
@@ -102,7 +111,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
     val backups = drive.backup.states
     val offlineIndices = drive.offline.indices
     val offlineSyncStates = drive.offlineSync.states
-    private val notices = Channel<String>(Channel.BUFFERED)
+    private val notices = Channel<DriveNotice>(Channel.BUFFERED)
     val messages = notices.receiveAsFlow()
     private val openRequests = Channel<LocalOpenRequest>(Channel.BUFFERED)
     val localOpenRequests = openRequests.receiveAsFlow()
@@ -177,7 +186,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                 val changed = entries.filter { it.account == account && previous[it.id] != it.phase }
                 if (changed.any { it.phase == TransferPhase.Done && it.kind == TransferKind.Upload }) refresh()
                 changed.filter { it.phase == TransferPhase.Failed }.forEach { entry ->
-                    if (entry.needsRehash) notices.trySend(entry.errorMessage.orEmpty())
+                    if (entry.needsRehash) sendNotice(entry.errorMessage.orEmpty())
                     if (entry.errorCode in QUOTA_ERRORS) {
                         mutable.update { it.copy(quotaAlert = entry.errorMessage) }
                     }
@@ -206,10 +215,10 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                             } else {
                                 "${job.name} is now available offline$where"
                             }
-                            notices.trySend(message)
+                            sendNotice(message)
                         }
                         OfflinePinPhase.Failed -> {
-                            notices.trySend(job.errorMessage ?: "Offline download failed for ${job.name}.")
+                            sendNotice(job.errorMessage ?: "Offline download failed for ${job.name}.")
                         }
                         else -> Unit
                     }
@@ -254,6 +263,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                 val offlineItems = withContext(Dispatchers.IO) {
                     drive.offline.listOfflineItems(connection.accountKey, "")
                 }
+                val preservedShared = state.value.incomingShared
                 mutable.value = BrowserState(
                     initializing = false,
                     connection = connection,
@@ -263,6 +273,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                     sharedStorageAccess = hasShared,
                     obsidianInstalled = hasObsidian,
                     offlineItems = offlineItems,
+                    incomingShared = preservedShared,
                 )
                 resumeWork(connection)
                 refresh()
@@ -281,6 +292,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
         closeViewer()
         dismissActionSheet()
         dismissDetails()
+        clearSelection()
         freeUpJob?.cancel()
         mutable.update { it.copy(editingConnection = true, setupError = error, freeUp = FreeUpState()) }
     }
@@ -308,7 +320,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                     drive.offline.migrateToActiveMirrorIfNeeded(connection.accountKey)
                 }
                 if (migrated > 0) {
-                    notices.trySend("Mirrored $migrated offline ${if (migrated == 1) "file" else "files"} to ${LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH}")
+                    sendNotice("Mirrored $migrated offline ${if (migrated == 1) "file" else "files"} to ${LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH}")
                 }
                 val pendingFolder = pendingLocalFolderAfterGrant
                 if (pendingFolder != null) {
@@ -332,11 +344,16 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
             onResume()
         } else {
             pendingLocalFolderAfterGrant = null
-            notices.trySend("Allow storage access to mirror offline folders to ${LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH}.")
+            sendNotice("Allow storage access to mirror offline folders to ${LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH}.")
         }
     }
 
-    fun tab(tab: DriveTab) { mutable.update { it.copy(tab = tab) } }
+    fun tab(tab: DriveTab) {
+        mutable.update {
+            if (tab != DriveTab.Files) it.copy(tab = tab, selectionMode = false, selectedPaths = emptySet())
+            else it.copy(tab = tab)
+        }
+    }
     fun query(query: String) { mutable.update { it.copy(query = query) } }
     fun sort(sort: FileSort) { mutable.update { it.copy(sort = sort) } }
     fun toggleGridView() {
@@ -349,6 +366,8 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
             it.copy(
                 filter = filter,
                 query = "",
+                selectionMode = false,
+                selectedPaths = emptySet(),
                 offlinePath = if (filter == FilesFilter.All) "" else it.offlinePath,
             )
         }
@@ -356,6 +375,38 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
         if (filter == FilesFilter.Offline) {
             viewModelScope.launch { reloadOfflineItems(account, state.value.offlinePath) }
         }
+    }
+
+    fun enterSelection(initialPath: String? = null) {
+        mutable.update {
+            it.copy(
+                selectionMode = true,
+                selectedPaths = if (initialPath != null) it.selectedPaths + initialPath else it.selectedPaths,
+                actionSheetItem = null,
+            )
+        }
+    }
+
+    fun toggleSelection(path: String) {
+        mutable.update {
+            val next = if (path in it.selectedPaths) it.selectedPaths - path else it.selectedPaths + path
+            it.copy(selectionMode = true, selectedPaths = next)
+        }
+    }
+
+    fun toggleSelectAll(visibleItems: List<DriveItem>) {
+        val visiblePaths = visibleItems.mapTo(linkedSetOf()) { it.path }
+        mutable.update {
+            val allSelected = visiblePaths.isNotEmpty() && visiblePaths.all { p -> p in it.selectedPaths }
+            it.copy(
+                selectionMode = true,
+                selectedPaths = if (allSelected) emptySet() else visiblePaths,
+            )
+        }
+    }
+
+    fun clearSelection() {
+        mutable.update { it.copy(selectionMode = false, selectedPaths = emptySet()) }
     }
 
     fun folder(path: String) {
@@ -370,6 +421,8 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                 path = path,
                 files = emptyList(),
                 query = "",
+                selectionMode = false,
+                selectedPaths = emptySet(),
                 hasFolderSnapshot = false,
             )
         }
@@ -383,6 +436,8 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                 filter = FilesFilter.Offline,
                 offlinePath = path,
                 query = "",
+                selectionMode = false,
+                selectedPaths = emptySet(),
             )
         }
         val account = state.value.connection?.accountKey ?: return
@@ -476,7 +531,15 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                 mutable.update { it.copy(health = health) }
                 val files = repository.listAll(path)
                 withContext(Dispatchers.IO) { drive.cache.save(connection, path, CachedFolder(files, health)) }
-                mutable.update { it.copy(files = files, hasFolderSnapshot = true) }
+                mutable.update { current ->
+                    val livePaths = files.mapTo(hashSetOf()) { it.path }
+                    val pruned = if (current.filter == FilesFilter.All) {
+                        current.selectedPaths.filterTo(linkedSetOf()) { it in livePaths }
+                    } else {
+                        current.selectedPaths
+                    }
+                    current.copy(files = files, hasFolderSnapshot = true, selectedPaths = pruned)
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -544,7 +607,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                 val file = if (existingLocal != null) {
                     existingLocal
                 } else {
-                    notices.trySend("Preparing ${item.name}…")
+                    sendNotice("Preparing ${item.name}…")
                     resolveLocalFile(item)
                 }
                 val inShared = state.value.sharedStorageAccess &&
@@ -583,7 +646,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                 drive.offline.localFolder(account, folderPath)
             }
             if (dir == null) {
-                notices.trySend("Make this folder available offline first to open it locally.")
+                sendNotice("Make this folder available offline first to open it locally.")
                 return@launch
             }
             openRequests.trySend(LocalOpenRequest.OpenFolder(dir))
@@ -633,7 +696,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
         offlineSyncJob = viewModelScope.launch {
             try {
                 if (drive.network.current() != NetworkState.Connected) {
-                    if (!silent) notices.trySend("Connect Tailscale to sync offline folders.")
+                    if (!silent) sendNotice("Connect Tailscale to sync offline folders.")
                     return@launch
                 }
                 val repository = drive.repositories.open(connection)
@@ -643,7 +706,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                     refresh()
                 }
                 if (!silent || summary.totalChanges > 0) {
-                    notices.trySend(summary.formatMessage())
+                    sendNotice(summary.formatMessage())
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -663,7 +726,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
             if (!currentlyPinning && currentlyPinned && !index.isExplicitlyPinned(item)) {
                 val inheritedFrom = index.pinnedAncestorOf(item.path)
                 if (inheritedFrom != null) {
-                    notices.trySend("Available offline via $inheritedFrom — unpin $inheritedFrom to remove.")
+                    sendNotice("Available offline via $inheritedFrom — unpin $inheritedFrom to remove.")
                     return
                 }
             }
@@ -687,7 +750,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                         }
                         else -> "Removed ${item.name} from offline storage"
                     }
-                    notices.trySend(message)
+                    sendNotice(message)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
@@ -703,7 +766,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                 }
                 val job = withContext(Dispatchers.IO) { drive.offlinePins.enqueue(account, item) }
                 drive.scheduleOfflinePin(job)
-                notices.trySend("Downloading ${item.name} offline in background…")
+                sendNotice("Downloading ${item.name} offline in background…", showTransfersAction = true)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -736,7 +799,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                     val cancelled = drive.offlinePins.cancelForPath(job.account, job.path, job.isFolder)
                     drive.cancelOfflinePinJobs(cancelled)
                 }
-                notices.trySend("Canceled offline download for ${job.name}")
+                sendNotice("Canceled offline download for ${job.name}")
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -772,8 +835,76 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
             } else {
                 "Cleared offline files on this device"
             }
-            notices.trySend(message)
+            sendNotice(message)
         }
+    }
+
+    fun pinSelectedOffline(items: List<DriveItem>) {
+        val connection = state.value.connection ?: return
+        if (items.isEmpty()) return
+        val account = connection.accountKey
+        clearSelection()
+        viewModelScope.launch {
+            try {
+                if (drive.network.current() != NetworkState.Connected) {
+                    throw DriveFailure("ERR_NO_VPN", "Connect Tailscale to download offline copies.")
+                }
+                val index = withContext(Dispatchers.IO) { drive.offline.load(account) }
+                val targets = items.filterNot { index.isPinned(it) || it.path in state.value.pinningPaths }
+                if (targets.isEmpty()) {
+                    sendNotice("Selected items are already available offline")
+                    return@launch
+                }
+                val jobs = withContext(Dispatchers.IO) {
+                    targets.map { target -> drive.offlinePins.enqueue(account, target) }
+                }
+                jobs.forEach { drive.scheduleOfflinePin(it) }
+                val label = if (jobs.size == 1) jobs.single().name else "${jobs.size} items"
+                sendNotice("Downloading $label offline in background…", showTransfersAction = true)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                showFailure(failure)
+            }
+        }
+    }
+
+    fun deleteSelected(items: List<DriveItem>) = action { repository ->
+        if (items.isEmpty()) return@action
+        val account = state.value.connection?.accountKey
+        var latestQuota: Quota? = null
+        var deletedCount = 0
+        for (item in items) {
+            latestQuota = repository.delete(item.path, recursive = item.isFolder)
+            deletedCount++
+            if (account != null) {
+                withContext(Dispatchers.IO) {
+                    drive.cancelOfflinePinJobs(drive.offlinePins.cancelForPath(account, item.path, item.isFolder))
+                    if (item.isFolder) drive.offline.unpinFolder(account, item.path)
+                    else drive.offline.unpinFile(account, item.path)
+                }
+            }
+        }
+        if (account != null) {
+            withContext(Dispatchers.IO) {
+                if (!drive.offline.load(account).hasPinnedTargets) {
+                    drive.stopOfflineSync(account)
+                }
+            }
+            reloadOfflineItems(account, state.value.offlinePath)
+        }
+        val deletedPaths = items.mapTo(hashSetOf()) { it.path }
+        mutable.update { current ->
+            current.copy(
+                health = latestQuota?.let { q -> current.health?.copy(quota = q) } ?: current.health,
+                selectionMode = false,
+                selectedPaths = emptySet(),
+                actionSheetItem = current.actionSheetItem?.takeUnless { it.path in deletedPaths },
+                detailItem = current.detailItem?.takeUnless { it.path in deletedPaths },
+            )
+        }
+        refresh()
+        sendNotice("Deleted $deletedCount ${if (deletedCount == 1) "item" else "items"}")
     }
 
     fun setMacSyncMode(item: DriveItem, onlineOnly: Boolean) = action { repository ->
@@ -785,7 +916,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                 detailItem = st.detailItem?.let { if (it.path == updated.path) updated else it },
             )
         }
-        notices.trySend(
+        sendNotice(
             if (onlineOnly) "${item.name} set to Online-only on Macs"
             else "${item.name} set to Available offline on Macs",
         )
@@ -824,7 +955,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
             )
         }
         refresh()
-        notices.trySend("Deleted ${item.name}")
+        sendNotice("Deleted ${item.name}")
     }
 
     fun share(item: DriveItem) = action { repository ->
@@ -839,18 +970,156 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
     fun queueUploads(uris: List<Uri>, parent: String) = action { repository ->
         if (uris.isEmpty()) return@action
         val connection = requireConnection()
-        val resolution = drive.context.contentResolver
-        val infos = withContext(Dispatchers.IO) { uris.map { it to resolution.documentInfo(it) } }
-        val knownTotal = infos.sumOf { (_, info) -> info.size.coerceAtLeast(0L) }
-        if (knownTotal > 0L) repository.health().quota.checkUpload(knownTotal)
-        val tasks = withContext(Dispatchers.IO) {
-            infos.map { (uri, info) ->
-                val path = DrivePaths.child(parent, info.name)
-                drive.transfers.add(connection, uri, path, info.mime, TransferKind.Upload, info.size)
+        mutable.update { it.copy(batchBusy = true) }
+        try {
+            val resolution = drive.context.contentResolver
+            var skipped = 0
+            val resolved = withContext(Dispatchers.IO) {
+                uris.mapNotNull { uri ->
+                    runCatching { uri to resolution.documentInfo(uri) }
+                        .onFailure { skipped++ }
+                        .getOrNull()
+                }
+            }
+            if (resolved.isEmpty()) {
+                sendNotice("Could not read the selected files.")
+                return@action
+            }
+            val knownTotal = resolved.sumOf { (_, info) -> info.size.coerceAtLeast(0L) }
+            if (knownTotal > 0L) repository.health().quota.checkUpload(knownTotal)
+            val specs = resolved.map { (uri, info) ->
+                PendingUploadSpec(
+                    uri = uri.toString(),
+                    path = DrivePaths.child(parent, info.name),
+                    mime = info.mime,
+                    size = info.size,
+                )
+            }
+            val tasks = withContext(Dispatchers.IO) { drive.transfers.addUploads(connection, specs) }
+            tasks.forEach { drive.schedule(it) }
+            val skippedNote = if (skipped > 0) " ($skipped unreadable skipped)" else ""
+            val label = if (tasks.size == 1) "Upload queued" else "${tasks.size} uploads queued"
+            sendNotice("$label$skippedNote", showTransfersAction = true)
+        } finally {
+            mutable.update { it.copy(batchBusy = false) }
+        }
+    }
+
+    fun queueFolderUpload(treeUri: Uri, parent: String) = action { repository ->
+        val connection = requireConnection()
+        mutable.update { it.copy(batchBusy = true) }
+        try {
+            val plan = withContext(Dispatchers.IO) { drive.context.collectDocumentTreeUploads(treeUri) }
+            val knownTotal = plan.files.sumOf { it.size.coerceAtLeast(0L) }
+            if (knownTotal > 0L) repository.health().quota.checkUpload(knownTotal)
+            val dirsToCreate = if (plan.files.isEmpty()) listOf(plan.rootFolderName) else plan.emptyFolders
+            for (relDir in dirsToCreate) {
+                val targetDir = DrivePaths.normalize(if (parent.isEmpty()) relDir else "$parent/$relDir")
+                try {
+                    repository.createFolder(targetDir)
+                } catch (failure: DriveFailure) {
+                    if (failure.code != "ERR_ALREADY_EXISTS") throw failure
+                }
+            }
+            if (plan.files.isEmpty()) {
+                refresh()
+                sendNotice("Created empty folder ${plan.rootFolderName}")
+                return@action
+            }
+            val specs = plan.files.map { file ->
+                val targetPath = DrivePaths.normalize(
+                    if (parent.isEmpty()) file.relativePath else "$parent/${file.relativePath}",
+                )
+                PendingUploadSpec(
+                    uri = file.uri.toString(),
+                    path = targetPath,
+                    mime = file.mime,
+                    size = file.size,
+                    permissionUri = treeUri.toString(),
+                )
+            }
+            val tasks = withContext(Dispatchers.IO) { drive.transfers.addUploads(connection, specs) }
+            tasks.forEach { drive.schedule(it) }
+            refresh()
+            val label = if (tasks.size == 1) "1 file" else "${tasks.size} files"
+            sendNotice("Uploading $label from ${plan.rootFolderName}", showTransfersAction = true)
+        } finally {
+            mutable.update { it.copy(batchBusy = false) }
+        }
+    }
+
+    fun receiveSharedUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            mutable.update { it.copy(batchBusy = true) }
+            try {
+                var skipped = 0
+                val staged = withContext(Dispatchers.IO) {
+                    uris.mapNotNull { uri ->
+                        runCatching { drive.context.stageIncomingShare(uri) }
+                            .onFailure { skipped++ }
+                            .getOrNull()
+                    }
+                }
+                if (staged.isEmpty()) {
+                    sendNotice("Could not read the shared files.")
+                    return@launch
+                }
+                mutable.update {
+                    it.copy(
+                        tab = DriveTab.Files,
+                        filter = FilesFilter.All,
+                        incomingShared = it.incomingShared + staged,
+                    )
+                }
+                if (skipped > 0) {
+                    sendNotice("${staged.size} shared files ready ($skipped unreadable skipped)")
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                showFailure(failure)
+            } finally {
+                mutable.update { it.copy(batchBusy = false) }
             }
         }
-        tasks.forEach { drive.schedule(it) }
-        notices.trySend(if (tasks.size == 1) "Upload queued" else "${tasks.size} uploads queued")
+    }
+
+    fun uploadIncomingShared() = action { repository ->
+        val pending = state.value.incomingShared
+        if (pending.isEmpty()) return@action
+        val connection = requireConnection()
+        val parent = state.value.path
+        mutable.update { it.copy(batchBusy = true) }
+        try {
+            val knownTotal = pending.sumOf { it.size.coerceAtLeast(0L) }
+            if (knownTotal > 0L) repository.health().quota.checkUpload(knownTotal)
+            val specs = pending.map { file ->
+                PendingUploadSpec(
+                    uri = file.stagedUri,
+                    path = DrivePaths.child(parent, file.name),
+                    mime = file.mime,
+                    size = file.size,
+                    stagedSource = true,
+                )
+            }
+            val tasks = withContext(Dispatchers.IO) { drive.transfers.addUploads(connection, specs) }
+            mutable.update { it.copy(incomingShared = emptyList()) }
+            tasks.forEach { drive.schedule(it) }
+            val label = if (tasks.size == 1) "Upload queued" else "${tasks.size} uploads queued"
+            sendNotice(label, showTransfersAction = true)
+        } finally {
+            mutable.update { it.copy(batchBusy = false) }
+        }
+    }
+
+    fun discardIncomingShared() {
+        val pending = state.value.incomingShared
+        if (pending.isEmpty()) return
+        mutable.update { it.copy(incomingShared = emptyList()) }
+        viewModelScope.launch(Dispatchers.IO) {
+            pending.forEach { deleteStagedUploadUri(it.stagedUri) }
+        }
     }
 
     fun queueDownload(uri: Uri, item: DriveItem) {
@@ -869,7 +1138,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                         }
                     }
                     dismissActionSheet()
-                    notices.trySend("Saved ${item.name} from offline copy")
+                    sendNotice("Saved ${item.name} from offline copy")
                     return@launch
                 }
                 if (drive.network.current() != NetworkState.Connected) {
@@ -880,7 +1149,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                 }
                 drive.schedule(task)
                 dismissActionSheet()
-                notices.trySend("Download queued")
+                sendNotice("Download queued", showTransfersAction = true)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -889,11 +1158,162 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
         }
     }
 
+    fun queueDownloadsToPublicDownloads(items: List<DriveItem>) = action { repository ->
+        if (items.isEmpty()) return@action
+        val connection = requireConnection()
+        mutable.update { it.copy(batchBusy = true) }
+        try {
+            val expanded = collectExpandedFiles(repository, items)
+            if (expanded.isEmpty()) {
+                sendNotice("No files to download.")
+                return@action
+            }
+            val specs = expanded.map { (file, relDest) ->
+                PendingDownloadSpec(
+                    path = file.path,
+                    mime = file.mime,
+                    size = file.sizeBytes,
+                    downloadTarget = DownloadTargetKind.PublicDownloads,
+                    relativeDestination = relDest,
+                )
+            }
+            val tasks = withContext(Dispatchers.IO) { drive.transfers.addDownloads(connection, specs) }
+            tasks.forEach { drive.schedule(it) }
+            clearSelection()
+            dismissActionSheet()
+            val label = if (tasks.size == 1) "Download queued" else "${tasks.size} downloads queued"
+            sendNotice("$label → Downloads/$PUBLIC_DOWNLOADS_ROOT", showTransfersAction = true)
+        } finally {
+            mutable.update { it.copy(batchBusy = false) }
+        }
+    }
+
+    fun queueDownloadsToTree(treeUri: Uri, items: List<DriveItem>) = action { repository ->
+        if (items.isEmpty()) return@action
+        val connection = requireConnection()
+        mutable.update { it.copy(batchBusy = true) }
+        try {
+            val expanded = collectExpandedFiles(repository, items)
+            if (expanded.isEmpty()) {
+                sendNotice("No files to download.")
+                return@action
+            }
+            val tree = treeUri.toString()
+            val specs = expanded.map { (file, relDest) ->
+                PendingDownloadSpec(
+                    path = file.path,
+                    mime = file.mime,
+                    size = file.sizeBytes,
+                    downloadTarget = DownloadTargetKind.DocumentTree,
+                    uri = tree,
+                    relativeDestination = relDest,
+                    permissionUri = tree,
+                )
+            }
+            val tasks = withContext(Dispatchers.IO) { drive.transfers.addDownloads(connection, specs) }
+            tasks.forEach { drive.schedule(it) }
+            clearSelection()
+            dismissActionSheet()
+            val label = if (tasks.size == 1) "Download queued" else "${tasks.size} downloads queued"
+            sendNotice(label, showTransfersAction = true)
+        } finally {
+            mutable.update { it.copy(batchBusy = false) }
+        }
+    }
+
+    private suspend fun collectFolderFiles(repository: TailDriveRepository, rootPath: String): List<DriveItem> {
+        val out = mutableListOf<DriveItem>()
+        val queue = ArrayDeque<String>()
+        queue.add(rootPath)
+        while (queue.isNotEmpty()) {
+            val dir = queue.removeFirst()
+            for (child in repository.listAll(dir)) {
+                if (child.isFolder) queue.add(child.path)
+                else out.add(child)
+            }
+        }
+        return out
+    }
+
+    private suspend fun collectExpandedFiles(
+        repository: TailDriveRepository,
+        items: List<DriveItem>,
+    ): List<Pair<DriveItem, String>> {
+        val seen = linkedSetOf<String>()
+        val result = mutableListOf<Pair<DriveItem, String>>()
+        for (item in items) {
+            if (item.isFolder) {
+                for (child in collectFolderFiles(repository, item.path)) {
+                    if (seen.add(child.path)) {
+                        result += child to relativeDownloadPath(child.path, item.path, selectedIsFolder = true)
+                    }
+                }
+            } else if (seen.add(item.path)) {
+                result += item to relativeDownloadPath(item.path, item.path, selectedIsFolder = false)
+            }
+        }
+        return result
+    }
+
     fun retry(entry: Transfer) {
         viewModelScope.launch {
             try {
                 val pending = withContext(Dispatchers.IO) { drive.transfers.update(entry.id, TransferEvent.Retry) }
                 pending?.takeIf { it.phase == TransferPhase.Queued }?.let { drive.schedule(it, replace = true) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                showFailure(failure)
+            }
+        }
+    }
+
+    fun retryAllFailed() {
+        val account = state.value.connection?.accountKey ?: return
+        viewModelScope.launch {
+            try {
+                val requeued = withContext(Dispatchers.IO) { drive.transfers.retryAllFailed(account) }
+                requeued.forEach { drive.schedule(it, replace = true) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                showFailure(failure)
+            }
+        }
+    }
+
+    fun cancel(entry: Transfer) {
+        viewModelScope.launch {
+            try {
+                drive.cancelTransferWork(entry.id)
+                withContext(Dispatchers.IO) { drive.transfers.cancel(entry.id) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                showFailure(failure)
+            }
+        }
+    }
+
+    fun cancelAllPending() {
+        val account = state.value.connection?.accountKey ?: return
+        viewModelScope.launch {
+            try {
+                val cancelled = withContext(Dispatchers.IO) { drive.transfers.cancelAllPending(account) }
+                cancelled.forEach { drive.cancelTransferWork(it.id) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                showFailure(failure)
+            }
+        }
+    }
+
+    fun clearCompletedTransfers() {
+        val account = state.value.connection?.accountKey ?: return
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { drive.transfers.clearCompleted(account) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -995,7 +1415,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
             val label = if (totalCount == 1) "file" else "files"
             val message = "Freed $totalCount $label (${formatSize(totalBytes)})"
             mutable.update { it.copy(freeUp = FreeUpState(message = message)) }
-            notices.trySend(message)
+            sendNotice(message)
         }
     }
 
@@ -1021,7 +1441,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                 val message = if (removedCount > 0) "Freed $removedCount $label (${formatSize(removedBytes)})"
                 else "No local files could be removed."
                 mutable.update { it.copy(freeUp = FreeUpState(message = message)) }
-                if (removedCount > 0) notices.trySend(message)
+                if (removedCount > 0) sendNotice(message)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -1031,7 +1451,12 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
     }
 
     fun dismissQuota() { mutable.update { it.copy(quotaAlert = null) } }
-    fun notify(message: String) { notices.trySend(message) }
+    fun notify(message: String) { sendNotice(message) }
+
+    override fun onCleared() {
+        state.value.incomingShared.forEach { deleteStagedUploadUri(it.stagedUri) }
+        super.onCleared()
+    }
 
     fun checkForUpdates() {
         if (state.value.update.checking) return
@@ -1135,13 +1560,17 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
 
     private fun requireConnection(): Connection = checkNotNull(state.value.connection) { "Connect to TailDrive first." }
 
+    private fun sendNotice(message: String, showTransfersAction: Boolean = false) {
+        notices.trySend(DriveNotice(message, showTransfersAction))
+    }
+
     private fun showFailure(failure: Exception) {
         val driveFailure = failure as? DriveFailure
         val message = failure.message ?: "Something went wrong."
         when {
             driveFailure?.isQuota == true -> mutable.update { it.copy(quotaAlert = message) }
             driveFailure?.status == 401 -> editConnection(message)
-            else -> notices.trySend(message)
+            else -> sendNotice(message)
         }
     }
 

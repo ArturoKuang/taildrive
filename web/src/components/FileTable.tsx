@@ -67,9 +67,8 @@ export function FileTable({
   const SortIcon = sort.direction === 'asc' ? ArrowUp : ArrowDown;
   const [menu, setMenu] = useState<MenuAnchor | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  const fileItems = items.filter((entry) => entry.type === 'file');
-  const allFilesChecked = fileItems.length > 0 && fileItems.every((entry) => checkedPaths.has(entry.path));
-  const someFilesChecked = !allFilesChecked && fileItems.some((entry) => checkedPaths.has(entry.path));
+  const allItemsChecked = items.length > 0 && items.every((entry) => checkedPaths.has(entry.path));
+  const someItemsChecked = !allItemsChecked && items.some((entry) => checkedPaths.has(entry.path));
 
   useEffect(() => {
     if (!menu) return;
@@ -98,7 +97,7 @@ export function FileTable({
 
   function openMenuAt(item: FileItem, x: number, y: number) {
     const menuWidth = 232;
-    const menuHeight = item.type === 'folder' ? 210 : 284;
+    const menuHeight = item.type === 'folder' ? 244 : 284;
     const clampedX = Math.max(8, Math.min(x, window.innerWidth - menuWidth - 8));
     const clampedY = Math.max(8, Math.min(y, window.innerHeight - menuHeight - 8));
     setMenu({ item, x: clampedX, y: clampedY });
@@ -138,7 +137,7 @@ export function FileTable({
             {items.map((item) => {
               const folder = item.type === 'folder';
               const selected = item.path === selectedPath;
-              const checked = !folder && checkedPaths.has(item.path);
+              const checked = checkedPaths.has(item.path);
               const onlineOnly = (item.sync_mode ?? 'offline') === 'online_only';
               const sizeLabel = folder
                 ? (item.folder_bytes !== undefined && item.folder_bytes > 0 ? formatBytes(item.folder_bytes) : 'Folder')
@@ -154,48 +153,48 @@ export function FileTable({
                     openMenuAt(item, event.clientX, event.clientY);
                   }}
                 >
-                  <button
-                    type="button"
-                    className="media-card-thumb"
-                    data-file-row
-                    aria-label={`${folder ? 'Open' : 'Preview'} ${item.name}`}
-                    onFocus={() => onSelect(item)}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      activateItem(item);
-                    }}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter' || event.key === ' ') {
-                        event.preventDefault();
+                  <div className="media-card-media">
+                    <button
+                      type="button"
+                      className="media-card-thumb"
+                      data-file-row
+                      aria-label={`${folder ? 'Open' : 'Preview'} ${item.name}`}
+                      onFocus={() => onSelect(item)}
+                      onClick={(event) => {
+                        event.stopPropagation();
                         activateItem(item);
-                      }
-                    }}
-                  >
-                    <MediaThumb item={item} size="lg" online={online} />
-                    {!folder && (
-                      <label
-                        className={`media-card-check${checked ? ' checked' : ''}`}
-                        onClick={(event) => event.stopPropagation()}
-                      >
-                        <input
-                          type="checkbox"
-                          className="file-check"
-                          checked={checked}
-                          aria-label={`Select ${item.name}`}
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            onToggleCheck(item, event.shiftKey);
-                          }}
-                          onChange={() => {}}
-                        />
-                      </label>
-                    )}
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter' || event.key === ' ') {
+                          event.preventDefault();
+                          activateItem(item);
+                        }
+                      }}
+                    >
+                      <MediaThumb item={item} size="lg" online={online} />
+                    </button>
+                    <label
+                      className={`media-card-check${checked ? ' checked' : ''}`}
+                      onClick={(event) => event.stopPropagation()}
+                    >
+                      <input
+                        type="checkbox"
+                        className="file-check"
+                        checked={checked}
+                        aria-label={`Select ${item.name}`}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onToggleCheck(item, event.shiftKey);
+                        }}
+                        onChange={() => {}}
+                      />
+                    </label>
                     {onlineOnly && (
                       <span className="media-card-cloud-dot" title="Online-only on Macs" aria-label="Online-only on Macs">
                         <Cloud size={12} aria-hidden="true" />
                       </span>
                     )}
-                  </button>
+                  </div>
                   <div className="media-card-body">
                     <div className="media-card-name" title={item.name}>{item.name}</div>
                     <div className="media-card-foot">
@@ -225,15 +224,15 @@ export function FileTable({
             <thead>
               <tr>
                 <th className="col-check" scope="col">
-                  {fileItems.length > 0 && (
+                  {items.length > 0 && (
                     <input
                       type="checkbox"
                       className="file-check"
-                      checked={allFilesChecked}
+                      checked={allItemsChecked}
                       ref={(el) => {
-                        if (el) el.indeterminate = someFilesChecked;
+                        if (el) el.indeterminate = someItemsChecked;
                       }}
-                      aria-label="Select all files in this folder"
+                      aria-label="Select all items in this folder"
                       onChange={onToggleCheckAll}
                     />
                   )}
@@ -280,7 +279,7 @@ export function FileTable({
               {items.map((item) => {
                 const folder = item.type === 'folder';
                 const selected = item.path === selectedPath;
-                const checked = !folder && checkedPaths.has(item.path);
+                const checked = checkedPaths.has(item.path);
                 const onlineOnly = (item.sync_mode ?? 'offline') === 'online_only';
                 return (
                   <tr
@@ -293,19 +292,17 @@ export function FileTable({
                     }}
                   >
                     <td className="col-check-cell" onClick={(event) => event.stopPropagation()}>
-                      {!folder && (
-                        <input
-                          type="checkbox"
-                          className="file-check"
-                          checked={checked}
-                          aria-label={`Select ${item.name}`}
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            onToggleCheck(item, event.shiftKey);
-                          }}
-                          onChange={() => {}}
-                        />
-                      )}
+                      <input
+                        type="checkbox"
+                        className="file-check"
+                        checked={checked}
+                        aria-label={`Select ${item.name}`}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onToggleCheck(item, event.shiftKey);
+                        }}
+                        onChange={() => {}}
+                      />
                     </td>
                     <td>
                       <button
@@ -426,21 +423,19 @@ export function FileTable({
               {folder ? <FolderOpen size={14} /> : <Eye size={14} />}
               <span>{folder ? 'Open folder' : 'Preview'}</span>
             </button>
-            {!folder && (
-              <button
-                type="button"
-                className="row-menu-item"
-                role="menuitem"
-                disabled={!online}
-                onClick={() => {
-                  setMenu(null);
-                  onDownload(target);
-                }}
-              >
-                <Download size={14} />
-                <span>Download</span>
-              </button>
-            )}
+            <button
+              type="button"
+              className="row-menu-item"
+              role="menuitem"
+              disabled={!online}
+              onClick={() => {
+                setMenu(null);
+                onDownload(target);
+              }}
+            >
+              <Download size={14} />
+              <span>{folder ? 'Download folder' : 'Download'}</span>
+            </button>
             {!folder && (
               <button
                 type="button"

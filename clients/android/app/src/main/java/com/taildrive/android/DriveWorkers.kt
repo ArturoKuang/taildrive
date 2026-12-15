@@ -2,11 +2,15 @@ package com.taildrive.android
 
 import android.Manifest
 import android.content.ContentUris
+import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
+import androidx.annotation.RequiresApi
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
@@ -32,6 +36,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -65,6 +70,7 @@ internal class TransferCoordinator(
 ) {
     val uploadPermits = Semaphore(maxUploads.coerceAtLeast(1))
     val downloadPermits = Semaphore(maxDownloads.coerceAtLeast(1))
+    val treeDirLock = Mutex()
     private val pathLock = Mutex()
     private val inFlightTargets = mutableSetOf<String>()
 
@@ -107,6 +113,10 @@ internal fun DriveServices.schedule(transfer: Transfer, replace: Boolean = false
         .build()
     val policy = if (replace) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP
     work.enqueueUniqueWork("transfer-${transfer.id}", policy, request)
+}
+
+internal fun DriveServices.cancelTransferWork(id: String) {
+    work.cancelUniqueWork("transfer-$id")
 }
 
 internal class DocumentTransferWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
@@ -152,11 +162,23 @@ internal class DocumentTransferWorker(context: Context, params: WorkerParameters
                 drive.transfers.update(id, TransferEvent.WaitForNetwork)
                 return@withContext Result.retry()
             }
-            drive.transfers.update(id, TransferEvent.Start)
             val repository = drive.repositories.open(connection)
-            val uri = Uri.parse(entry.uri)
+            var lastProgressNanos = 0L
             val progress: (TransferProgress) -> Unit = { value ->
-                drive.transfers.update(id, TransferEvent.Update(value))
+                val shouldEmit = when (value) {
+                    is TransferProgress.Backoff -> true
+                    is TransferProgress.Bytes -> {
+                        val now = System.nanoTime()
+                        val done = value.total > 0 && value.sent >= value.total
+                        if (done || lastProgressNanos == 0L || now - lastProgressNanos >= PROGRESS_THROTTLE_NANOS) {
+                            lastProgressNanos = now
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                }
+                if (shouldEmit) drive.transfers.update(id, TransferEvent.Update(value))
                 when (value) {
                     is TransferProgress.Bytes -> if (throttler.shouldPost()) {
                         val total = value.total.takeIf { it > 0L } ?: entry.size
@@ -187,45 +209,56 @@ internal class DocumentTransferWorker(context: Context, params: WorkerParameters
                     }
                 }
             }
+
             if (entry.kind == TransferKind.Upload) {
-                drive.transfersCoordinator.uploadPermits.withPermit {
-                    applicationContext.withStagedUpload(uri, entry.mime) { source ->
-                        val time = CONFLICT_TIME.format(Instant.ofEpochMilli(entry.createdAt))
+                val result = drive.transfersCoordinator.uploadPermits.withPermit {
+                    ensureActive()
+                    val activeEntry = drive.transfers.entries.value.firstOrNull { it.id == id && it.pending }
+                        ?: return@withPermit Result.success()
+                    if (drive.network.current() != NetworkState.Connected) {
+                        drive.transfers.update(id, TransferEvent.WaitForNetwork)
+                        return@withPermit Result.retry()
+                    }
+                    drive.transfers.update(id, TransferEvent.Start)
+                    val uri = Uri.parse(activeEntry.uri)
+                    applicationContext.withStagedUpload(uri, activeEntry.mime) { source ->
+                        val time = CONFLICT_TIME.format(Instant.ofEpochMilli(activeEntry.createdAt))
                         uploadToDrive(
                             repository = repository,
-                            path = entry.path,
+                            path = activeEntry.path,
                             source = source,
                             conflictTag = "$time-${id.take(8)}",
                             progress = progress,
                             coordinator = drive.transfersCoordinator,
                         )
                     }
+                    drive.transfers.update(id, TransferEvent.Finish)
+                    Result.success()
                 }
+                return@withContext result
             } else {
-                drive.transfersCoordinator.downloadPermits.withPermit {
+                val result = drive.transfersCoordinator.downloadPermits.withPermit {
+                    ensureActive()
+                    val activeEntry = drive.transfers.entries.value.firstOrNull { it.id == id && it.pending }
+                        ?: return@withPermit Result.success()
+                    if (drive.network.current() != NetworkState.Connected) {
+                        drive.transfers.update(id, TransferEvent.WaitForNetwork)
+                        return@withPermit Result.retry()
+                    }
+                    drive.transfers.update(id, TransferEvent.Start)
                     val staged = File.createTempFile("export-", ".stage", applicationContext.cacheDir)
                     try {
-                        repository.download(entry.path, staged, progress)
-                        val resolver = applicationContext.contentResolver
-                        val output = resolver.openOutputStream(uri, "rwt") ?: throw IOException("Cannot open the destination.")
-                        output.use {
-                            staged.inputStream().use { input ->
-                                val buffer = ByteArray(64 * 1024)
-                                while (true) {
-                                    ensureActive()
-                                    val count = input.read(buffer)
-                                    if (count < 0) break
-                                    output.write(buffer, 0, count)
-                                }
-                            }
-                        }
+                        repository.download(activeEntry.path, staged, progress)
+                        ensureActive()
+                        exportDownloadedFile(activeEntry, staged)
                     } finally {
                         staged.delete()
                     }
+                    drive.transfers.update(id, TransferEvent.Finish)
+                    Result.success()
                 }
+                return@withContext result
             }
-            drive.transfers.update(id, TransferEvent.Finish)
-            Result.success()
         } catch (cancelled: CancellationException) {
             withContext(NonCancellable) {
                 drive.transfers.update(id, TransferEvent.WaitForNetwork)
@@ -247,6 +280,118 @@ internal class DocumentTransferWorker(context: Context, params: WorkerParameters
         }
     }
 
+    private suspend fun exportDownloadedFile(entry: Transfer, staged: File) {
+        when (entry.downloadTarget) {
+            DownloadTargetKind.DocumentUri -> {
+                val uri = Uri.parse(entry.uri)
+                copyToOutputUri(uri, staged, "rwt")
+            }
+            DownloadTargetKind.PublicDownloads -> {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                    throw IOException("Direct Downloads saving requires Android 10 or newer. Use Choose folder instead.")
+                }
+                exportToPublicDownloads(entry, staged)
+            }
+            DownloadTargetKind.DocumentTree -> {
+                exportToDocumentTree(entry, staged)
+            }
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private suspend fun exportToPublicDownloads(entry: Transfer, staged: File) {
+        val resolver = applicationContext.contentResolver
+        val (dirSegments, fileName) = sanitizeDownloadSegments(
+            entry.relativeDestination ?: entry.displayName,
+            entry.displayName,
+        )
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+            put(MediaStore.MediaColumns.MIME_TYPE, entry.mime?.takeIf { it.isNotBlank() } ?: "application/octet-stream")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, publicDownloadsDirectory(dirSegments, Environment.DIRECTORY_DOWNLOADS))
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val targetUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: throw IOException("Could not create destination in Downloads.")
+        try {
+            copyToOutputUri(targetUri, staged, "w")
+            val publish = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+            resolver.update(targetUri, publish, null, null)
+        } catch (failure: Throwable) {
+            runCatching { resolver.delete(targetUri, null, null) }
+            throw failure
+        }
+    }
+
+    private suspend fun exportToDocumentTree(entry: Transfer, staged: File) {
+        val resolver = applicationContext.contentResolver
+        val treeUri = Uri.parse(entry.uri)
+        val (dirSegments, fileName) = sanitizeDownloadSegments(
+            entry.relativeDestination ?: entry.displayName,
+            entry.displayName,
+        )
+        val mime = entry.mime?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
+        val createdUri = drive.transfersCoordinator.treeDirLock.withLock {
+            var parentDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            for (segment in dirSegments) {
+                currentCoroutineContext().ensureActive()
+                parentDocId = findOrCreateTreeDirectory(treeUri, parentDocId, segment)
+            }
+            val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+            DocumentsContract.createDocument(resolver, parentDocUri, mime, fileName)
+                ?: throw IOException("Could not create $fileName in the chosen folder.")
+        }
+        try {
+            copyToOutputUri(createdUri, staged, "w")
+        } catch (failure: Throwable) {
+            runCatching { DocumentsContract.deleteDocument(resolver, createdUri) }
+            throw failure
+        }
+    }
+
+    private fun findOrCreateTreeDirectory(treeUri: Uri, parentDocId: String, name: String): String {
+        val resolver = applicationContext.contentResolver
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+        )
+        resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            while (cursor.moveToNext()) {
+                val docId = cursor.getString(0) ?: continue
+                val displayName = cursor.getString(1) ?: continue
+                val mime = cursor.getString(2)
+                if (mime == DocumentsContract.Document.MIME_TYPE_DIR && displayName == name) {
+                    return docId
+                }
+            }
+        }
+        val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+        val created = DocumentsContract.createDocument(resolver, parentUri, DocumentsContract.Document.MIME_TYPE_DIR, name)
+            ?: throw IOException("Could not create subfolder $name.")
+        return DocumentsContract.getDocumentId(created)
+    }
+
+    private suspend fun copyToOutputUri(uri: Uri, source: File, mode: String) {
+        val output = applicationContext.contentResolver.openOutputStream(uri, mode)
+            ?: throw IOException("Cannot open the destination.")
+        output.use { out ->
+            source.inputStream().use { input ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    out.write(buffer, 0, count)
+                }
+            }
+        }
+    }
+
+    private companion object {
+        const val PROGRESS_THROTTLE_NANOS = 80_000_000L
+    }
 }
 
 internal fun Quota.checkUpload(bytes: Long) {
@@ -265,7 +410,11 @@ internal suspend fun uploadToDrive(
     siblingItems: List<DriveItem>? = null,
     coordinator: TransferCoordinator? = null,
 ): DriveItem {
-    val siblings = siblingItems ?: repository.listAll(path.substringBeforeLast('/', ""))
+    val siblings = siblingItems ?: try {
+        repository.listAll(path.substringBeforeLast('/', ""))
+    } catch (failure: DriveFailure) {
+        if (failure.status == 404 || failure.code == "ERR_NOT_FOUND") emptyList() else throw failure
+    }
     val target = if (coordinator != null) {
         when (val reservation = coordinator.reserveTarget(path, source.digest.hex, conflictTag, siblings)) {
             is TargetReservation.AlreadyPresent -> return reservation.item

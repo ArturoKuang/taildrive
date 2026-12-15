@@ -102,8 +102,8 @@ export function Workspace({
 
   const selected = items.find((item) => item.path === selection) ?? null;
   const inspected = items.find((item) => item.path === inspectedPath) ?? null;
-  const checkedFiles = useMemo(
-    () => items.filter((item) => item.type === 'file' && checkedPaths.has(item.path)),
+  const checkedItems = useMemo(
+    () => items.filter((item) => checkedPaths.has(item.path)),
     [items, checkedPaths],
   );
 
@@ -257,16 +257,14 @@ export function Workspace({
   }
 
   function toggleCheck(item: FileItem, shiftKey: boolean) {
-    if (item.type !== 'file') return;
-    const fileItems = items.filter((entry) => entry.type === 'file');
     setCheckedPaths((current) => {
       const next = new Set(current);
       if (shiftKey && lastCheckedPath.current) {
-        const startIdx = fileItems.findIndex((entry) => entry.path === lastCheckedPath.current);
-        const endIdx = fileItems.findIndex((entry) => entry.path === item.path);
+        const startIdx = items.findIndex((entry) => entry.path === lastCheckedPath.current);
+        const endIdx = items.findIndex((entry) => entry.path === item.path);
         if (startIdx !== -1 && endIdx !== -1) {
           const [lo, hi] = startIdx < endIdx ? [startIdx, endIdx] : [endIdx, startIdx];
-          for (let i = lo; i <= hi; i++) next.add(fileItems[i].path);
+          for (let i = lo; i <= hi; i++) next.add(items[i].path);
           return next;
         }
       }
@@ -278,11 +276,10 @@ export function Workspace({
   }
 
   function toggleCheckAll() {
-    const fileItems = items.filter((entry) => entry.type === 'file');
     setCheckedPaths((current) => {
-      const allChecked = fileItems.length > 0 && fileItems.every((entry) => current.has(entry.path));
+      const allChecked = items.length > 0 && items.every((entry) => current.has(entry.path));
       if (allChecked) return new Set();
-      return new Set(fileItems.map((entry) => entry.path));
+      return new Set(items.map((entry) => entry.path));
     });
   }
 
@@ -479,15 +476,67 @@ export function Workspace({
     }
   }
 
+  async function expandItemsToFiles(targets: FileItem[]): Promise<FileItem[]> {
+    const collected: FileItem[] = [];
+    const seen = new Set<string>();
+    const folderQueue: string[] = [];
+    for (const target of targets) {
+      if (target.type === 'folder') {
+        folderQueue.push(target.path);
+      } else if (!seen.has(target.path)) {
+        seen.add(target.path);
+        collected.push(target);
+      }
+    }
+    while (folderQueue.length > 0) {
+      const dir = folderQueue.shift()!;
+      const children = await listAllFilesInFolder(dir);
+      for (const child of children) {
+        if (child.type === 'folder') {
+          folderQueue.push(child.path);
+        } else if (!seen.has(child.path)) {
+          seen.add(child.path);
+          collected.push(child);
+        }
+      }
+    }
+    return collected;
+  }
+
   function download(item: FileItem) {
     if (!online) return;
-    downloadQueue.enqueueItems([item]);
+    if (item.type === 'file') {
+      downloadQueue.enqueueItems([item]);
+      return;
+    }
+    void expandItemsToFiles([item])
+      .then((files) => {
+        if (files.length === 0) {
+          setNotice({ text: `${item.name} contains no files to download.`, tone: 'ok' });
+          return;
+        }
+        downloadQueue.enqueueItems(files);
+      })
+      .catch(reportError);
   }
 
   function downloadSelected() {
-    if (!online || checkedFiles.length === 0) return;
-    downloadQueue.enqueueItems(checkedFiles);
+    if (!online || checkedItems.length === 0) return;
+    const targets = checkedItems;
     setCheckedPaths(new Set());
+    if (targets.every((entry) => entry.type === 'file')) {
+      downloadQueue.enqueueItems(targets);
+      return;
+    }
+    void expandItemsToFiles(targets)
+      .then((files) => {
+        if (files.length === 0) {
+          setNotice({ text: 'No files found in the selected folders.', tone: 'ok' });
+          return;
+        }
+        downloadQueue.enqueueItems(files);
+      })
+      .catch(reportError);
   }
 
   function startUpload(files: FileList) {
@@ -620,9 +669,9 @@ export function Workspace({
               >
                 <div className="folder-toolbar">
                   <div className="folder-toolbar-left">
-                    {checkedFiles.length > 0 ? (
+                    {checkedItems.length > 0 ? (
                       <>
-                        <span className="folder-count tabular">{checkedFiles.length} selected</span>
+                        <span className="folder-count tabular">{checkedItems.length} selected</span>
                         <button
                           type="button"
                           className="btn btn-primary btn-sm"
@@ -630,8 +679,17 @@ export function Workspace({
                           onClick={downloadSelected}
                         >
                           <Download size={13} aria-hidden="true" />
-                          <span>Download ({checkedFiles.length})</span>
+                          <span>Download ({checkedItems.length})</span>
                         </button>
+                        {checkedItems.length < items.length && (
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            onClick={toggleCheckAll}
+                          >
+                            Select all
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="btn btn-ghost btn-sm"

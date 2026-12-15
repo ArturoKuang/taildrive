@@ -54,7 +54,10 @@ export function Inspector({
         )}
         <div className="inspector-actions">
           {folder ? (
-            <button className="btn btn-primary full-span" onClick={() => onOpen(item)}><FolderOpen size={14} /> Open Folder</button>
+            <>
+              <button className="btn btn-primary full-span" onClick={() => onOpen(item)}><FolderOpen size={14} /> Open Folder</button>
+              <button className="btn full-span" disabled={!online} onClick={() => onDownload(item)}><Download size={14} /> Download Folder</button>
+            </>
           ) : (
             <>
               <button className="btn btn-primary full-span" disabled={!online} onClick={() => onView(item)}><Eye size={14} /> Preview</button>

@@ -12,9 +12,15 @@ const MAX_CONCURRENT_DOWNLOADS = 4;
 const STRIPE_CONCURRENCY = 4;
 const PARALLEL_DOWNLOAD_MIN_BYTES = 4 * 1024 * 1024;
 const PARALLEL_DOWNLOAD_MAX_BLOB_BYTES = 256 * 1024 * 1024;
+const MOBILE_PARALLEL_DOWNLOAD_MAX_BLOB_BYTES = 64 * 1024 * 1024;
 const BACKOFF_MS = [1000, 2000, 4000];
 const PROGRESS_THROTTLE_MS = 80;
 const SAVE_DISPATCH_SPACING_MS = 160;
+const MOBILE_SAVE_DISPATCH_SPACING_MS = 260;
+
+function isCoarsePointerDevice(): boolean {
+  return typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)').matches);
+}
 
 export type DownloadPhase =
   | 'queued'
@@ -80,7 +86,8 @@ function triggerBrowserSave(href: string, filename: string, revokeAfterMs?: numb
         if (revokeAfterMs) {
           window.setTimeout(() => URL.revokeObjectURL(href), revokeAfterMs);
         }
-        window.setTimeout(resolve, SAVE_DISPATCH_SPACING_MS);
+        const spacing = isCoarsePointerDevice() ? MOBILE_SAVE_DISPATCH_SPACING_MS : SAVE_DISPATCH_SPACING_MS;
+        window.setTimeout(resolve, spacing);
       }),
   );
   saveChain = next.catch(() => {});
@@ -302,9 +309,12 @@ export function useDownloadQueue(options: UseDownloadQueueOptions) {
     try {
       updateTask(id, { phase: 'downloading', errorMessage: null, downloadedBytes: 0, progress: 0 });
 
-      // Very large files (> 256 MiB) stream directly via the browser's native C++ download manager
-      // using a signed stream ticket so multi-GB files never exhaust browser tab RAM.
-      if (sizeBytes > PARALLEL_DOWNLOAD_MAX_BLOB_BYTES) {
+      // Very large files stream directly via the browser's native download manager using a
+      // signed stream ticket so multi-file downloads never exhaust desktop or mobile browser RAM.
+      const maxBlobBytes = isCoarsePointerDevice()
+        ? MOBILE_PARALLEL_DOWNLOAD_MAX_BLOB_BYTES
+        : PARALLEL_DOWNLOAD_MAX_BLOB_BYTES;
+      if (sizeBytes > maxBlobBytes) {
         await runNativeStreamDownload(item, signal);
         updateTask(id, { phase: 'done', downloadedBytes: sizeBytes, progress: 1 });
         return;

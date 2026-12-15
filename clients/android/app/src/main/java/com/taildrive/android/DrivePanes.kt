@@ -1,11 +1,15 @@
 package com.taildrive.android
 
 import android.graphics.Bitmap
+import android.os.Build
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -48,6 +52,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -266,6 +271,22 @@ internal fun SetupPane(
     }
 }
 
+internal fun visibleDriveItems(state: BrowserState): List<DriveItem> {
+    val sourceItems = if (state.filter == FilesFilter.Offline) {
+        state.offlineItems
+    } else {
+        state.files
+    }
+    val order = when (state.sort) {
+        FileSort.Name -> compareBy<DriveItem> { it.name.lowercase() }
+        FileSort.Largest -> compareByDescending<DriveItem> { if (it.isFolder) it.folderBytes ?: 0L else it.sizeBytes }
+            .thenBy { it.name.lowercase() }
+        FileSort.Modified -> compareByDescending<DriveItem> { it.updatedAt }.thenBy { it.name.lowercase() }
+    }
+    return sourceItems.filter { it.name.contains(state.query.trim(), ignoreCase = true) }
+        .sortedWith(compareByDescending<DriveItem> { it.isFolder }.then(order))
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun FilesPane(
@@ -286,27 +307,24 @@ internal fun FilesPane(
     enableSharedStorage: () -> Unit,
     obsidianTargetForFolder: (String) -> ObsidianVaultTarget?,
     openInObsidian: (ObsidianVaultTarget) -> Unit,
+    enterSelection: (String?) -> Unit,
+    toggleSelect: (String) -> Unit,
+    downloadSelected: (List<DriveItem>) -> Unit,
+    downloadSelectedToFolder: (List<DriveItem>) -> Unit,
+    pinSelected: (List<DriveItem>) -> Unit,
+    deleteSelected: (List<DriveItem>) -> Unit,
+    uploadIncomingShared: () -> Unit,
+    discardIncomingShared: () -> Unit,
     clearOffline: () -> Unit,
     refresh: () -> Unit,
     upload: () -> Unit,
     loadThumbnail: suspend (DriveItem, Int) -> Bitmap?,
 ) {
-    val sourceItems = remember(state.files, state.offlineItems, state.filter) {
-        if (state.filter == FilesFilter.Offline) {
-            state.offlineItems
-        } else {
-            state.files
-        }
+    val visible = remember(state.files, state.offlineItems, state.filter, state.query, state.sort) {
+        visibleDriveItems(state)
     }
-    val visible = remember(sourceItems, state.query, state.sort) {
-        val order = when (state.sort) {
-            FileSort.Name -> compareBy<DriveItem> { it.name.lowercase() }
-            FileSort.Largest -> compareByDescending<DriveItem> { if (it.isFolder) it.folderBytes ?: 0L else it.sizeBytes }
-                .thenBy { it.name.lowercase() }
-            FileSort.Modified -> compareByDescending<DriveItem> { it.updatedAt }.thenBy { it.name.lowercase() }
-        }
-        sourceItems.filter { it.name.contains(state.query.trim(), ignoreCase = true) }
-            .sortedWith(compareByDescending<DriveItem> { it.isFolder }.then(order))
+    val selectedItems = remember(visible, state.selectedPaths) {
+        visible.filter { it.path in state.selectedPaths }
     }
     val activeOfflineFolder = when {
         state.filter == FilesFilter.Offline -> state.offlinePath
@@ -319,6 +337,18 @@ internal fun FilesPane(
 
     Column(Modifier.fillMaxSize()) {
         state.health?.let { QuotaHeader(it) }
+        if (state.incomingShared.isNotEmpty()) {
+            IncomingSharedBanner(
+                count = state.incomingShared.size,
+                destination = state.path.ifEmpty { "My Drive" },
+                online = online && !state.batchBusy,
+                onUpload = uploadIncomingShared,
+                onCancel = discardIncomingShared,
+            )
+        }
+        if (state.batchBusy) {
+            LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
+        }
         if (showSearch) {
             val focus = remember { FocusRequester() }
             OutlinedTextField(
@@ -330,7 +360,7 @@ internal fun FilesPane(
             LaunchedEffect(Unit) { focus.requestFocus() }
         }
 
-        // Dropbox-style All / Offline filter strip + Sort selector.
+        // Dropbox-style All / Offline filter strip + Select trigger.
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -353,6 +383,8 @@ internal fun FilesPane(
             if (state.filter == FilesFilter.Offline && offlineIndex.hasPinnedTargets) {
                 Text(formatSize(offlineIndex.totalBytes), style = monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 TextButton(onClick = clearOffline) { Text("Clear") }
+            } else if (!state.selectionMode && visible.isNotEmpty() && state.filter == FilesFilter.All) {
+                TextButton(onClick = { enterSelection(null) }) { Text("Select") }
             }
         }
 
@@ -391,11 +423,12 @@ internal fun FilesPane(
             onRefresh = refresh,
             modifier = Modifier.weight(1f),
         ) {
+            val bottomPadding = if (state.selectionMode) 16.dp else 84.dp
             if (state.gridView && !(state.loading && state.files.isEmpty() && state.filter == FilesFilter.All)) {
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(3),
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 84.dp),
+                    contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 10.dp, bottom = bottomPadding),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -408,11 +441,15 @@ internal fun FilesPane(
                             FileGridTile(
                                 item = item,
                                 isPinned = offlineIndex.isPinned(item),
+                                selectionMode = state.selectionMode,
+                                isSelected = item.path in state.selectedPaths,
                                 loadThumbnail = loadThumbnail,
                                 onClick = {
-                                    if (item.isFolder) openFolder(item.path)
+                                    if (state.selectionMode) toggleSelect(item.path)
+                                    else if (item.isFolder) openFolder(item.path)
                                     else openFile(item, visible)
                                 },
+                                onLongClick = { enterSelection(item.path) },
                                 onMore = { openActions(item) },
                             )
                         }
@@ -421,7 +458,7 @@ internal fun FilesPane(
             } else {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 16.dp, end = 12.dp, bottom = 84.dp),
+                    contentPadding = PaddingValues(start = 16.dp, end = 12.dp, bottom = bottomPadding),
                 ) {
                     if (state.loading && state.files.isEmpty() && state.filter == FilesFilter.All) {
                         items(6) { LoadingRow() }
@@ -433,19 +470,164 @@ internal fun FilesPane(
                                 item = item,
                                 isPinned = offlineIndex.isPinned(item),
                                 isPinning = item.path in state.pinningPaths,
+                                selectionMode = state.selectionMode,
+                                isSelected = item.path in state.selectedPaths,
                                 showPathSubtitle = state.filter == FilesFilter.Offline && state.offlinePath.isEmpty() && !item.isFolder,
                                 loadThumbnail = loadThumbnail,
                                 onOpen = {
-                                    if (item.isFolder) openFolder(item.path)
+                                    if (state.selectionMode) toggleSelect(item.path)
+                                    else if (item.isFolder) openFolder(item.path)
                                     else openFile(item, visible)
                                 },
                                 onOpenLocally = { openLocally(item) },
+                                onLongClick = { enterSelection(item.path) },
                                 onMore = { openActions(item) },
                             )
                         }
                     }
                 }
             }
+        }
+
+        if (state.selectionMode) {
+            SelectionActionBar(
+                selectedCount = selectedItems.size,
+                enabled = online && selectedItems.isNotEmpty() && !state.batchBusy,
+                onDownload = { downloadSelected(selectedItems) },
+                onDownloadToFolder = { downloadSelectedToFolder(selectedItems) },
+                onOffline = { pinSelected(selectedItems) },
+                onDelete = { deleteSelected(selectedItems) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun IncomingSharedBanner(
+    count: Int,
+    destination: String,
+    online: Boolean,
+    onUpload: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    Surface(color = MaterialTheme.colorScheme.primaryContainer) {
+        Column(Modifier.fillMaxWidth()) {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    painterResource(R.drawable.ic_upload),
+                    null,
+                    Modifier.size(18.dp),
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+                Column(Modifier.weight(1f).padding(start = 10.dp, end = 4.dp)) {
+                    Text(
+                        if (count == 1) "1 shared file ready" else "$count shared files ready",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                    Text(
+                        "Upload to $destination",
+                        style = monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
+                    )
+                }
+                TextButton(enabled = online, onClick = onUpload) { Text("Upload") }
+                TextButton(onClick = onCancel) { Text("Cancel") }
+            }
+            HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
+        }
+    }
+}
+
+@Composable
+private fun SelectionActionBar(
+    selectedCount: Int,
+    enabled: Boolean,
+    onDownload: () -> Unit,
+    onDownloadToFolder: () -> Unit,
+    onOffline: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 2.dp) {
+        Column(Modifier.fillMaxWidth()) {
+            HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SelectionActionItem(
+                    label = if (selectedCount > 0) "Download ($selectedCount)" else "Download",
+                    enabled = enabled,
+                    icon = { Icon(painterResource(R.drawable.ic_download), null, Modifier.size(20.dp)) },
+                    onClick = onDownload,
+                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    SelectionActionItem(
+                        label = "Folder…",
+                        enabled = enabled,
+                        icon = { Icon(painterResource(R.drawable.ic_folder), null, Modifier.size(20.dp)) },
+                        onClick = onDownloadToFolder,
+                    )
+                }
+                SelectionActionItem(
+                    label = "Offline",
+                    enabled = enabled,
+                    icon = { Icon(painterResource(R.drawable.ic_offline_pin), null, Modifier.size(20.dp)) },
+                    onClick = onOffline,
+                )
+                SelectionActionItem(
+                    label = "Delete",
+                    enabled = enabled,
+                    danger = true,
+                    icon = {
+                        Icon(
+                            Icons.Default.Delete,
+                            null,
+                            Modifier.size(20.dp),
+                            tint = if (enabled) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    },
+                    onClick = onDelete,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SelectionActionItem(
+    label: String,
+    enabled: Boolean,
+    danger: Boolean = false,
+    icon: @Composable () -> Unit,
+    onClick: () -> Unit,
+) {
+    val contentColor = when {
+        !enabled -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+        danger -> MaterialTheme.colorScheme.error
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    Column(
+        Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        androidx.compose.runtime.CompositionLocalProvider(
+            androidx.compose.material3.LocalContentColor provides contentColor,
+        ) {
+            icon()
+            Text(label, style = MaterialTheme.typography.labelSmall, color = contentColor, maxLines = 1)
         }
     }
 }
@@ -537,7 +719,7 @@ private fun EmptyFolderContent(state: BrowserState, online: Boolean, upload: () 
         },
     ) {
         if (state.filter == FilesFilter.All && state.query.isBlank() && online) {
-            TextButton(onClick = upload) { Text("Upload first file") }
+            TextButton(onClick = upload) { Text("Upload files") }
         }
     }
 }
@@ -680,21 +862,37 @@ private fun ItemThumbnailBox(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FileRow(
     item: DriveItem,
     isPinned: Boolean,
     isPinning: Boolean,
+    selectionMode: Boolean,
+    isSelected: Boolean,
     showPathSubtitle: Boolean,
     loadThumbnail: suspend (DriveItem, Int) -> Bitmap?,
     onOpen: () -> Unit,
     onOpenLocally: () -> Unit,
+    onLongClick: () -> Unit,
     onMore: () -> Unit,
 ) {
+    val rowBackground = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f) else Color.Transparent
     Row(
-        Modifier.fillMaxWidth().height(62.dp).clickable(onClick = onOpen),
+        Modifier
+            .fillMaxWidth()
+            .height(62.dp)
+            .background(rowBackground)
+            .combinedClickable(onClick = onOpen, onLongClick = onLongClick),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        if (selectionMode) {
+            Checkbox(
+                checked = isSelected,
+                onCheckedChange = { onOpen() },
+                modifier = Modifier.padding(end = 4.dp),
+            )
+        }
         ItemThumbnailBox(
             item = item,
             modifier = Modifier.size(44.dp).clip(RoundedCornerShape(8.dp)),
@@ -750,36 +948,45 @@ private fun FileRow(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        if (isPinned && !isPinning) {
-            IconButton(onClick = onOpenLocally, modifier = Modifier.size(36.dp)) {
-                Icon(
-                    painterResource(R.drawable.ic_open_in_new),
-                    "Open ${item.name} locally",
-                    Modifier.size(18.dp),
-                    tint = LocalDriveColors.current.online,
-                )
+        if (!selectionMode) {
+            if (isPinned && !isPinning) {
+                IconButton(onClick = onOpenLocally, modifier = Modifier.size(36.dp)) {
+                    Icon(
+                        painterResource(R.drawable.ic_open_in_new),
+                        "Open ${item.name} locally",
+                        Modifier.size(18.dp),
+                        tint = LocalDriveColors.current.online,
+                    )
+                }
             }
-        }
-        IconButton(onClick = onMore) {
-            Icon(Icons.Default.MoreVert, "Actions for ${item.name}", Modifier.size(18.dp))
+            IconButton(onClick = onMore) {
+                Icon(Icons.Default.MoreVert, "Actions for ${item.name}", Modifier.size(18.dp))
+            }
         }
     }
     HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FileGridTile(
     item: DriveItem,
     isPinned: Boolean,
+    selectionMode: Boolean,
+    isSelected: Boolean,
     loadThumbnail: suspend (DriveItem, Int) -> Bitmap?,
     onClick: () -> Unit,
+    onLongClick: () -> Unit,
     onMore: () -> Unit,
 ) {
     Surface(
         shape = RoundedCornerShape(10.dp),
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(Dp.Hairline, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
+        color = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f) else MaterialTheme.colorScheme.surface,
+        border = BorderStroke(
+            width = if (isSelected) 2.dp else Dp.Hairline,
+            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+        ),
+        modifier = Modifier.fillMaxWidth().combinedClickable(onClick = onClick, onLongClick = onLongClick),
     ) {
         Column {
             Box(Modifier.fillMaxWidth().aspectRatio(1f)) {
@@ -789,6 +996,33 @@ private fun FileGridTile(
                     thumbPx = 256,
                     loadThumbnail = loadThumbnail,
                 )
+                if (selectionMode) {
+                    Box(
+                        Modifier
+                            .align(Alignment.TopStart)
+                            .padding(6.dp)
+                            .size(22.dp)
+                            .background(
+                                if (isSelected) MaterialTheme.colorScheme.primary else Color(0x880F172A),
+                                CircleShape,
+                            )
+                            .border(
+                                width = 1.5.dp,
+                                color = if (isSelected) MaterialTheme.colorScheme.primary else Color.White,
+                                shape = CircleShape,
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (isSelected) {
+                            Icon(
+                                painterResource(R.drawable.ic_check),
+                                "Selected",
+                                Modifier.size(14.dp),
+                                tint = MaterialTheme.colorScheme.onPrimary,
+                            )
+                        }
+                    }
+                }
                 if (isPinned) {
                     Box(
                         Modifier
@@ -818,8 +1052,10 @@ private fun FileGridTile(
                     style = MaterialTheme.typography.labelSmall,
                     modifier = Modifier.weight(1f),
                 )
-                IconButton(onClick = onMore, modifier = Modifier.size(28.dp)) {
-                    Icon(Icons.Default.MoreVert, "Actions for ${item.name}", Modifier.size(15.dp))
+                if (!selectionMode) {
+                    IconButton(onClick = onMore, modifier = Modifier.size(28.dp)) {
+                        Icon(Icons.Default.MoreVert, "Actions for ${item.name}", Modifier.size(15.dp))
+                    }
                 }
             }
         }
@@ -955,130 +1191,232 @@ internal fun TransfersPane(
     entries: List<Transfer>,
     offlinePins: List<OfflinePinJob>,
     retry: (Transfer) -> Unit,
+    retryAllFailed: () -> Unit,
+    cancel: (Transfer) -> Unit,
+    cancelAll: () -> Unit,
     dismiss: (Transfer) -> Unit,
+    clearCompleted: () -> Unit,
     retryPin: (OfflinePinJob) -> Unit,
     cancelPin: (OfflinePinJob) -> Unit,
     dismissPin: (OfflinePinJob) -> Unit,
 ) {
-    val ordered = remember(entries) { entries.sortedBy { it.phase == TransferPhase.Done } }
+    val ordered = remember(entries) { entries.orderedForDisplay() }
     val orderedPins = remember(offlinePins) { offlinePins.sortedBy { it.phase == OfflinePinPhase.Done } }
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 16.dp)) {
-        if (ordered.isEmpty() && orderedPins.isEmpty()) item { EmptyPane("No transfers") {} }
-        items(orderedPins, key = { "pin-${it.id}" }) { job ->
-            Column(
-                Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        painterResource(R.drawable.ic_offline_pin), null, Modifier.size(20.dp),
-                        tint = when (job.phase) {
-                            OfflinePinPhase.Done -> LocalDriveColors.current.online
-                            OfflinePinPhase.Failed -> LocalDriveColors.current.danger
-                            else -> MaterialTheme.colorScheme.primary
-                        },
-                    )
-                    Column(Modifier.weight(1f).padding(start = 10.dp)) {
-                        Text(
-                            job.name, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            style = MaterialTheme.typography.titleSmall,
-                        )
-                        val label = when (job.phase) {
-                            OfflinePinPhase.Queued -> "Waiting to resume…"
-                            OfflinePinPhase.Scanning -> "Scanning folder…"
-                            OfflinePinPhase.Downloading -> if (job.isFolder && job.totalFiles > 0) {
-                                "${job.completedFiles} / ${job.totalFiles} files"
-                            } else {
-                                "Downloading…"
-                            }
-                            OfflinePinPhase.Failed -> "Failed"
-                            OfflinePinPhase.Done -> if (job.isFolder) {
-                                "${job.totalFiles} ${if (job.totalFiles == 1) "file" else "files"} offline"
-                            } else {
-                                "Available offline"
-                            }
-                        }
-                        val color = when (job.phase) {
-                            OfflinePinPhase.Failed -> LocalDriveColors.current.danger
-                            OfflinePinPhase.Done -> LocalDriveColors.current.online
-                            else -> MaterialTheme.colorScheme.onSurfaceVariant
-                        }
-                        Text("Offline sync · $label", style = monospace, color = color)
-                    }
-                    if (job.active) {
-                        TextButton(onClick = { cancelPin(job) }) { Text("Cancel") }
-                    } else {
-                        if (job.phase == OfflinePinPhase.Failed) {
-                            TextButton(onClick = { retryPin(job) }) { Text("Retry") }
-                        }
-                        TextButton(onClick = { dismissPin(job) }) { Text("Dismiss") }
-                    }
-                }
-                if (job.phase == OfflinePinPhase.Downloading && job.totalFiles > 0) {
-                    LinearProgressIndicator(
-                        progress = { (job.completedFiles.toFloat() / job.totalFiles.toFloat()).coerceIn(0f, 1f) },
-                        modifier = Modifier.fillMaxWidth().padding(start = 30.dp).height(3.dp),
-                    )
-                } else if (job.phase == OfflinePinPhase.Scanning) {
-                    LinearProgressIndicator(
-                        modifier = Modifier.fillMaxWidth().padding(start = 30.dp).height(3.dp),
-                    )
-                }
-                job.errorMessage?.let {
-                    Text(it, Modifier.padding(start = 30.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-            HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
+    val summary = remember(entries) { entries.summarize() }
+    Column(Modifier.fillMaxSize()) {
+        if (ordered.isNotEmpty()) {
+            TransferSummaryHeader(
+                summary = summary,
+                onRetryAll = retryAllFailed,
+                onCancelAll = cancelAll,
+                onClearDone = clearCompleted,
+            )
         }
-        items(ordered, key = { it.id }) { entry ->
-            Column(
-                Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        painterResource(R.drawable.ic_transfers), null, Modifier.size(20.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Column(Modifier.weight(1f).padding(start = 10.dp)) {
-                        Text(
-                            entry.path.substringAfterLast('/'), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            style = MaterialTheme.typography.titleSmall,
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(horizontal = 16.dp)) {
+            if (ordered.isEmpty() && orderedPins.isEmpty()) item { EmptyPane("No transfers") {} }
+            items(orderedPins, key = { "pin-${it.id}" }) { job ->
+                Column(
+                    Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            painterResource(R.drawable.ic_offline_pin), null, Modifier.size(20.dp),
+                            tint = when (job.phase) {
+                                OfflinePinPhase.Done -> LocalDriveColors.current.online
+                                OfflinePinPhase.Failed -> LocalDriveColors.current.danger
+                                else -> MaterialTheme.colorScheme.primary
+                            },
                         )
-                        val verb = if (entry.kind == TransferKind.Upload) "Upload" else "Download"
-                        val label = when (entry.phase) {
-                            TransferPhase.Queued -> "Queued"
-                            TransferPhase.Preparing -> if (entry.kind == TransferKind.Upload) "Hashing…" else "Preparing…"
-                            TransferPhase.Transferring -> "${formatSize(entry.bytes)} / ${formatSize(entry.size)}"
-                            TransferPhase.Backoff -> "Retrying (${entry.attempt}/3)…"
-                            TransferPhase.Failed -> if (entry.needsRehash) "Integrity mismatch" else "Failed"
-                            TransferPhase.Done -> "Complete"
+                        Column(Modifier.weight(1f).padding(start = 10.dp)) {
+                            Text(
+                                job.name, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.titleSmall,
+                            )
+                            val label = when (job.phase) {
+                                OfflinePinPhase.Queued -> "Waiting to resume…"
+                                OfflinePinPhase.Scanning -> "Scanning folder…"
+                                OfflinePinPhase.Downloading -> if (job.isFolder && job.totalFiles > 0) {
+                                    "${job.completedFiles} / ${job.totalFiles} files"
+                                } else {
+                                    "Downloading…"
+                                }
+                                OfflinePinPhase.Failed -> "Failed"
+                                OfflinePinPhase.Done -> if (job.isFolder) {
+                                    "${job.totalFiles} ${if (job.totalFiles == 1) "file" else "files"} offline"
+                                } else {
+                                    "Available offline"
+                                }
+                            }
+                            val color = when (job.phase) {
+                                OfflinePinPhase.Failed -> LocalDriveColors.current.danger
+                                OfflinePinPhase.Done -> LocalDriveColors.current.online
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                            Text("Offline sync · $label", style = monospace, color = color)
                         }
-                        val color = when (entry.phase) {
+                        if (job.active) {
+                            TextButton(onClick = { cancelPin(job) }) { Text("Cancel") }
+                        } else {
+                            if (job.phase == OfflinePinPhase.Failed) {
+                                TextButton(onClick = { retryPin(job) }) { Text("Retry") }
+                            }
+                            TextButton(onClick = { dismissPin(job) }) { Text("Dismiss") }
+                        }
+                    }
+                    if (job.phase == OfflinePinPhase.Downloading && job.totalFiles > 0) {
+                        LinearProgressIndicator(
+                            progress = { (job.completedFiles.toFloat() / job.totalFiles.toFloat()).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth().padding(start = 30.dp).height(3.dp),
+                        )
+                    } else if (job.phase == OfflinePinPhase.Scanning) {
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth().padding(start = 30.dp).height(3.dp),
+                        )
+                    }
+                    job.errorMessage?.let {
+                        Text(it, Modifier.padding(start = 30.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
+            }
+            items(ordered, key = { it.id }) { entry ->
+                Column(
+                    Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        val dirIcon = if (entry.kind == TransferKind.Upload) R.drawable.ic_upload else R.drawable.ic_download
+                        val dirTint = when (entry.phase) {
                             TransferPhase.Failed -> LocalDriveColors.current.danger
-                            TransferPhase.Backoff -> LocalDriveColors.current.warning
                             TransferPhase.Done -> LocalDriveColors.current.online
-                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            TransferPhase.Queued -> MaterialTheme.colorScheme.onSurfaceVariant
+                            else -> MaterialTheme.colorScheme.primary
                         }
-                        Text("$verb · $label", style = monospace, color = color)
-                    }
-                    if (entry.phase == TransferPhase.Failed) {
-                        TextButton(onClick = { retry(entry) }) {
-                            Text(if (entry.needsRehash) "Re-hash & Retry" else "Retry")
+                        Icon(
+                            painterResource(dirIcon),
+                            if (entry.kind == TransferKind.Upload) "Upload" else "Download",
+                            Modifier.size(20.dp),
+                            tint = dirTint,
+                        )
+                        Column(Modifier.weight(1f).padding(start = 10.dp)) {
+                            Text(
+                                entry.displayName, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.titleSmall,
+                            )
+                            val location = when {
+                                entry.kind == TransferKind.Upload -> entry.path.substringBeforeLast('/', "").ifEmpty { "My Drive" }
+                                entry.downloadTarget == DownloadTargetKind.PublicDownloads -> {
+                                    val sub = entry.relativeDestination?.substringBeforeLast('/', "")
+                                    if (!sub.isNullOrEmpty() && sub != entry.relativeDestination) "Downloads/$PUBLIC_DOWNLOADS_ROOT/$sub"
+                                    else "Downloads/$PUBLIC_DOWNLOADS_ROOT"
+                                }
+                                entry.downloadTarget == DownloadTargetKind.DocumentTree -> {
+                                    val sub = entry.relativeDestination?.substringBeforeLast('/', "")
+                                    if (!sub.isNullOrEmpty() && sub != entry.relativeDestination) "Folder/$sub" else "Chosen folder"
+                                }
+                                else -> null
+                            }
+                            if (location != null) {
+                                Text(
+                                    location,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            val verb = if (entry.kind == TransferKind.Upload) "Upload" else "Download"
+                            val label = when (entry.phase) {
+                                TransferPhase.Queued -> "Queued"
+                                TransferPhase.Preparing -> if (entry.kind == TransferKind.Upload) "Hashing…" else "Preparing…"
+                                TransferPhase.Transferring -> if (entry.size > 0) {
+                                    "${formatSize(entry.bytes)} / ${formatSize(entry.size)}"
+                                } else {
+                                    formatSize(entry.bytes)
+                                }
+                                TransferPhase.Backoff -> "Retrying (${entry.attempt}/3)…"
+                                TransferPhase.Failed -> if (entry.needsRehash) "Integrity mismatch" else "Failed"
+                                TransferPhase.Done -> "Complete"
+                            }
+                            val color = when (entry.phase) {
+                                TransferPhase.Failed -> LocalDriveColors.current.danger
+                                TransferPhase.Backoff -> LocalDriveColors.current.warning
+                                TransferPhase.Done -> LocalDriveColors.current.online
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                            Text("$verb · $label", style = monospace, color = color)
+                        }
+                        if (entry.pending) {
+                            TextButton(onClick = { cancel(entry) }) { Text("Cancel") }
+                        }
+                        if (entry.phase == TransferPhase.Failed) {
+                            TextButton(onClick = { retry(entry) }) {
+                                Text(if (entry.needsRehash) "Re-hash & Retry" else "Retry")
+                            }
+                        }
+                        if (!entry.pending) {
+                            TextButton(onClick = { dismiss(entry) }) { Text("Dismiss") }
                         }
                     }
-                    if (!entry.pending) {
-                        TextButton(onClick = { dismiss(entry) }) { Text("Dismiss") }
+                    when {
+                        entry.phase == TransferPhase.Transferring && entry.size > 0 -> {
+                            LinearProgressIndicator(
+                                progress = { (entry.bytes.toDouble() / entry.size).toFloat().coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth().padding(start = 30.dp).height(3.dp),
+                            )
+                        }
+                        entry.phase == TransferPhase.Preparing || (entry.phase == TransferPhase.Transferring && entry.size <= 0) -> {
+                            LinearProgressIndicator(
+                                modifier = Modifier.fillMaxWidth().padding(start = 30.dp).height(3.dp),
+                            )
+                        }
+                    }
+                    entry.errorMessage?.let {
+                        Text(it, Modifier.padding(start = 30.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
-                if (entry.phase == TransferPhase.Transferring && entry.size > 0) {
-                    LinearProgressIndicator(
-                        progress = { (entry.bytes.toDouble() / entry.size).toFloat().coerceIn(0f, 1f) },
-                        modifier = Modifier.fillMaxWidth().padding(start = 30.dp).height(3.dp),
-                    )
+                HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
+            }
+        }
+    }
+}
+
+@Composable
+private fun TransferSummaryHeader(
+    summary: TransferSummary,
+    onRetryAll: () -> Unit,
+    onCancelAll: () -> Unit,
+    onClearDone: () -> Unit,
+) {
+    val parts = buildList {
+        if (summary.activeUploads > 0) add("${summary.activeUploads} uploading")
+        if (summary.activeDownloads > 0) add("${summary.activeDownloads} downloading")
+        if (summary.queuedTotal > 0) add("${summary.queuedTotal} queued")
+        if (summary.failed > 0) add("${summary.failed} failed")
+        if (isEmpty() && summary.done > 0) add("${summary.done} completed")
+    }
+    Surface(color = MaterialTheme.colorScheme.surface) {
+        Column(Modifier.fillMaxWidth()) {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    parts.joinToString(" · "),
+                    Modifier.weight(1f),
+                    style = monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (summary.failed > 0) {
+                    TextButton(onClick = onRetryAll) { Text("Retry failed") }
                 }
-                entry.errorMessage?.let {
-                    Text(it, Modifier.padding(start = 30.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (summary.pendingTotal > 0) {
+                    TextButton(onClick = onCancelAll) { Text("Cancel all") }
+                } else if (summary.done > 0) {
+                    TextButton(onClick = onClearDone) { Text("Clear done") }
                 }
             }
             HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
@@ -1105,6 +1443,8 @@ internal fun FileActionSheet(
     onOpenInObsidian: (ObsidianVaultTarget) -> Unit,
     onSyncNow: (DriveItem) -> Unit,
     onDownload: (DriveItem) -> Unit,
+    onDownloadDirect: (DriveItem) -> Unit,
+    onDownloadToFolder: (DriveItem) -> Unit,
     onShare: (DriveItem) -> Unit,
     onToggleMacSync: (DriveItem, Boolean) -> Unit,
     onDetails: (DriveItem) -> Unit,
@@ -1214,18 +1554,55 @@ internal fun FileActionSheet(
             }
 
             if (!item.isFolder) {
-                SheetActionRow(
-                    label = "Save copy to device",
-                    enabled = online || isPinned,
-                    icon = { Icon(painterResource(R.drawable.ic_download), null, Modifier.size(20.dp)) },
-                    onClick = { dismiss(); onDownload(item) },
-                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    SheetActionRow(
+                        label = "Save to Downloads",
+                        enabled = online,
+                        icon = { Icon(painterResource(R.drawable.ic_download), null, Modifier.size(20.dp)) },
+                        onClick = { dismiss(); onDownloadDirect(item) },
+                    )
+                    SheetActionRow(
+                        label = "Save copy as…",
+                        enabled = online || isPinned,
+                        icon = { Icon(painterResource(R.drawable.ic_folder), null, Modifier.size(20.dp)) },
+                        onClick = { dismiss(); onDownload(item) },
+                    )
+                } else {
+                    SheetActionRow(
+                        label = "Save copy to device",
+                        enabled = online || isPinned,
+                        icon = { Icon(painterResource(R.drawable.ic_download), null, Modifier.size(20.dp)) },
+                        onClick = { dismiss(); onDownload(item) },
+                    )
+                }
                 SheetActionRow(
                     label = "Copy share link",
                     enabled = online,
                     icon = { Icon(Icons.Default.Share, null, Modifier.size(20.dp)) },
                     onClick = { onShare(item) },
                 )
+            } else {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    SheetActionRow(
+                        label = "Download folder",
+                        enabled = online,
+                        icon = { Icon(painterResource(R.drawable.ic_download), null, Modifier.size(20.dp)) },
+                        onClick = { dismiss(); onDownloadDirect(item) },
+                    )
+                    SheetActionRow(
+                        label = "Save folder to…",
+                        enabled = online,
+                        icon = { Icon(painterResource(R.drawable.ic_folder), null, Modifier.size(20.dp)) },
+                        onClick = { dismiss(); onDownloadToFolder(item) },
+                    )
+                } else {
+                    SheetActionRow(
+                        label = "Download folder…",
+                        enabled = online,
+                        icon = { Icon(painterResource(R.drawable.ic_download), null, Modifier.size(20.dp)) },
+                        onClick = { dismiss(); onDownloadToFolder(item) },
+                    )
+                }
             }
 
             SheetActionRow(

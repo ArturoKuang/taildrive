@@ -650,6 +650,21 @@
   opacity: 1;
 }
 
+@media (hover: none), (pointer: coarse) {
+  .media-card-check {
+    opacity: 1;
+    width: 34px;
+    height: 34px;
+    top: 6px;
+    left: 6px;
+  }
+
+  .file-check {
+    width: 18px;
+    height: 18px;
+  }
+}
+
 .sort-btn {
   border: none;
   background: transparent;
@@ -1965,7 +1980,7 @@
     min-width: 0;
   }
 
-  .file-table :is(th, td):nth-child(3) {
+  .file-table :is(th, td):nth-child(4) {
     display: none;
   }
 
@@ -1973,12 +1988,21 @@
     display: none;
   }
 
+  .file-table .col-check {
+    width: 42px;
+  }
+
+  .file-table .col-check-cell {
+    padding-left: 12px;
+    padding-right: 4px;
+  }
+
   .file-table .col-name {
     width: auto;
   }
 
   .file-table .col-size {
-    width: 84px;
+    width: 80px;
   }
 
   .file-table .col-actions {
@@ -1986,7 +2010,21 @@
   }
 
   .folder-toolbar {
+    flex-wrap: wrap;
+    row-gap: 6px;
     padding: 6px 12px;
+  }
+
+  .folder-toolbar-left {
+    flex-wrap: wrap;
+  }
+
+  .upload-tray {
+    left: 12px;
+    right: 12px;
+    width: auto;
+    max-width: none;
+    bottom: calc(12px + env(safe-area-inset-bottom, 0px));
   }
 
   .viewer-btn-label {
@@ -2374,14 +2412,21 @@
   box-shadow: 0 0 0 1px var(--accent-primary);
 }
 
-.media-card-thumb {
+.media-card-media {
   position: relative;
   width: 100%;
   aspect-ratio: 4 / 3;
-  padding: 0;
-  border: none;
   border-bottom: 1px solid var(--border-hairline);
   background: var(--bg-subtle);
+  overflow: hidden;
+}
+
+.media-card-thumb {
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
   display: flex;
   align-items: center;
   justify-content: center;

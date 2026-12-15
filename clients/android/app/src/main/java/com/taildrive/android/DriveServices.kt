@@ -12,10 +12,12 @@ import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import android.webkit.MimeTypeMap
 import androidx.work.WorkManager
 import com.taildrive.ffi.TailDriveFfiClient
 import com.taildrive.ffi.uniffiEnsureInitialized
@@ -276,34 +278,218 @@ internal class TailnetMonitor(context: Context) {
     }
 }
 
-internal class TransferStore(context: Context) {
+internal data class PendingUploadSpec(
+    val uri: String,
+    val path: String,
+    val mime: String?,
+    val size: Long,
+    val permissionUri: String? = null,
+    val stagedSource: Boolean = false,
+)
+
+internal data class PendingDownloadSpec(
+    val path: String,
+    val mime: String?,
+    val size: Long,
+    val downloadTarget: DownloadTargetKind,
+    val uri: String = "",
+    val relativeDestination: String? = null,
+    val permissionUri: String? = null,
+)
+
+internal interface TransferPlatform {
+    fun takePermission(uri: String, flags: Int): Boolean
+    fun releasePermission(uri: String, flags: Int)
+    fun stageUpload(uri: String, id: String): String
+    fun deleteStagedFile(uri: String)
+}
+
+internal class AndroidTransferPlatform(private val context: Context) : TransferPlatform {
     private val resolver = context.contentResolver
-    private val prefs = context.getSharedPreferences("transfers", Context.MODE_PRIVATE)
+    private val stagingDir get() = File(context.filesDir, "pending-uploads").apply { mkdirs() }
+
+    override fun takePermission(uri: String, flags: Int): Boolean = try {
+        resolver.takePersistableUriPermission(Uri.parse(uri), flags)
+        true
+    } catch (_: SecurityException) {
+        false
+    } catch (_: IllegalArgumentException) {
+        false
+    }
+
+    override fun releasePermission(uri: String, flags: Int) {
+        runCatching { resolver.releasePersistableUriPermission(Uri.parse(uri), flags) }
+    }
+
+    override fun stageUpload(uri: String, id: String): String {
+        val target = File(stagingDir, "$id.stage")
+        try {
+            resolver.openInputStream(Uri.parse(uri))?.use { input ->
+                target.outputStream().use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        output.write(buffer, 0, count)
+                    }
+                }
+            } ?: throw IOException("The source file could not be opened.")
+            return Uri.fromFile(target).toString()
+        } catch (failure: Throwable) {
+            target.delete()
+            throw failure
+        }
+    }
+
+    override fun deleteStagedFile(uri: String) {
+        runCatching {
+            val parsed = Uri.parse(uri)
+            if (parsed.scheme == "file") parsed.path?.let(::File)?.delete()
+        }
+    }
+}
+
+internal class TransferStore(
+    private val prefs: SharedPreferences,
+    private val platform: TransferPlatform,
+    private val clock: () -> Long = System::currentTimeMillis,
+    private val idFactory: () -> String = { UUID.randomUUID().toString() },
+) {
+    constructor(context: Context) : this(
+        context.getSharedPreferences("transfers", Context.MODE_PRIVATE),
+        AndroidTransferPlatform(context),
+    )
+
+    private val lock = Any()
     private val mutable = MutableStateFlow(
         prefs.getString("queue", null)?.let { driveJson.decodeFromString<List<Transfer>>(it) }.orEmpty(),
     )
     val entries = mutable.asStateFlow()
 
-    @Synchronized
-    fun add(connection: Connection, uri: Uri, path: String, mime: String?, kind: TransferKind, size: Long): Transfer {
-        val grant = kind.grant
-        resolver.takePersistableUriPermission(uri, grant)
-        val task = Transfer(UUID.randomUUID().toString(), connection.accountKey,
-            uri.toString(), path, mime, kind, size, createdAt = System.currentTimeMillis())
+    fun add(connection: Connection, uri: Uri, path: String, mime: String?, kind: TransferKind, size: Long): Transfer =
+        if (kind == TransferKind.Upload) {
+            addUploads(connection, listOf(PendingUploadSpec(uri.toString(), path, mime, size))).single()
+        } else {
+            addDownloads(
+                connection,
+                listOf(PendingDownloadSpec(path, mime, size, DownloadTargetKind.DocumentUri, uri = uri.toString())),
+            ).single()
+        }
+
+    fun addUploads(connection: Connection, specs: List<PendingUploadSpec>): List<Transfer> {
+        if (specs.isEmpty()) return emptyList()
+        val now = clock()
+        val created = mutableListOf<Transfer>()
+        val grantedPermissions = mutableSetOf<String>()
         try {
-            save(listOf(task) + mutable.value)
-        } catch (failure: IOException) {
-            release(task)
+            for ((index, spec) in specs.withIndex()) {
+                val id = idFactory()
+                val resolvedUri: String
+                val staged: Boolean
+                val permUri: String?
+                if (spec.stagedSource) {
+                    resolvedUri = spec.uri
+                    staged = true
+                    permUri = null
+                } else {
+                    val candidateGrant = spec.permissionUri ?: spec.uri
+                    val hasGrant = candidateGrant in grantedPermissions ||
+                        platform.takePermission(candidateGrant, GRANT_READ)
+                    if (hasGrant) {
+                        grantedPermissions += candidateGrant
+                        resolvedUri = spec.uri
+                        staged = false
+                        permUri = candidateGrant
+                    } else {
+                        resolvedUri = platform.stageUpload(spec.uri, id)
+                        staged = true
+                        permUri = null
+                    }
+                }
+                created += Transfer(
+                    id = id,
+                    account = connection.accountKey,
+                    uri = resolvedUri,
+                    path = spec.path,
+                    mime = spec.mime,
+                    kind = TransferKind.Upload,
+                    size = spec.size,
+                    createdAt = now + index,
+                    stagedSource = staged,
+                    permissionUri = permUri,
+                )
+            }
+            synchronized(lock) {
+                save(created.reversed() + mutable.value)
+            }
+            return created
+        } catch (failure: Throwable) {
+            val current = synchronized(lock) { mutable.value }
+            for (task in created) releaseIfUnreferenced(task, current)
             throw failure
         }
-        return task
     }
 
-    @Synchronized
-    fun update(id: String, event: TransferEvent): Transfer? {
-        val previous = mutable.value.firstOrNull { it.id == id } ?: return null
+    fun addDownloads(connection: Connection, specs: List<PendingDownloadSpec>): List<Transfer> {
+        if (specs.isEmpty()) return emptyList()
+        val now = clock()
+        val created = mutableListOf<Transfer>()
+        val grantedPermissions = mutableSetOf<String>()
+        try {
+            for ((index, spec) in specs.withIndex()) {
+                val id = idFactory()
+                val permUri: String? = when (spec.downloadTarget) {
+                    DownloadTargetKind.PublicDownloads -> null
+                    DownloadTargetKind.DocumentUri -> {
+                        val target = spec.permissionUri ?: spec.uri
+                        if (target !in grantedPermissions) {
+                            if (!platform.takePermission(target, GRANT_WRITE)) {
+                                throw IOException("Cannot persist write permission for the chosen file.")
+                            }
+                            grantedPermissions += target
+                        }
+                        target
+                    }
+                    DownloadTargetKind.DocumentTree -> {
+                        val tree = spec.permissionUri ?: spec.uri
+                        if (tree !in grantedPermissions) {
+                            if (!platform.takePermission(tree, GRANT_READ or GRANT_WRITE)) {
+                                throw IOException("Cannot persist access to the chosen download folder.")
+                            }
+                            grantedPermissions += tree
+                        }
+                        tree
+                    }
+                }
+                created += Transfer(
+                    id = id,
+                    account = connection.accountKey,
+                    uri = spec.uri,
+                    path = spec.path,
+                    mime = spec.mime,
+                    kind = TransferKind.Download,
+                    size = spec.size,
+                    createdAt = now + index,
+                    downloadTarget = spec.downloadTarget,
+                    relativeDestination = spec.relativeDestination,
+                    permissionUri = permUri,
+                )
+            }
+            synchronized(lock) {
+                save(created.reversed() + mutable.value)
+            }
+            return created
+        } catch (failure: Throwable) {
+            val current = synchronized(lock) { mutable.value }
+            for (task in created) releaseIfUnreferenced(task, current)
+            throw failure
+        }
+    }
+
+    fun update(id: String, event: TransferEvent): Transfer? = synchronized(lock) {
+        val previous = mutable.value.firstOrNull { it.id == id } ?: return@synchronized null
         val next = previous.advance(event)
-        if (next == previous) return next
+        if (next == previous) return@synchronized next
         val entries = mutable.value.map { if (it.id == id) next else it }
         if (event is TransferEvent.Update && event.progress is TransferProgress.Bytes &&
             previous.phase == next.phase) {
@@ -311,15 +497,54 @@ internal class TransferStore(context: Context) {
         } else {
             save(entries)
         }
-        if (next.phase == TransferPhase.Done) release(next)
-        return next
+        if (next.phase == TransferPhase.Done) releaseIfUnreferenced(next, mutable.value)
+        next
     }
 
-    @Synchronized
-    fun dismiss(id: String) {
-        val entry = mutable.value.firstOrNull { it.id == id && !it.pending } ?: return
-        save(mutable.value.filterNot { it.id == id })
-        if (entry.phase == TransferPhase.Failed) release(entry)
+    fun cancel(id: String): Transfer? = synchronized(lock) {
+        val entry = mutable.value.firstOrNull { it.id == id && it.pending } ?: return@synchronized null
+        val remaining = mutable.value.filterNot { it.id == id }
+        save(remaining)
+        releaseIfUnreferenced(entry, remaining)
+        entry
+    }
+
+    fun cancelAllPending(account: String): List<Transfer> = synchronized(lock) {
+        val cancelled = mutable.value.filter { it.account == account && it.pending }
+        if (cancelled.isEmpty()) return@synchronized emptyList()
+        val ids = cancelled.mapTo(mutableSetOf()) { it.id }
+        val remaining = mutable.value.filterNot { it.id in ids }
+        save(remaining)
+        cancelled.forEach { releaseIfUnreferenced(it, remaining) }
+        cancelled
+    }
+
+    fun retryAllFailed(account: String): List<Transfer> = synchronized(lock) {
+        val requeued = mutableListOf<Transfer>()
+        val updated = mutable.value.map { entry ->
+            if (entry.account == account && entry.phase == TransferPhase.Failed) {
+                entry.advance(TransferEvent.Retry).also { requeued += it }
+            } else {
+                entry
+            }
+        }
+        if (requeued.isEmpty()) return@synchronized emptyList()
+        save(updated)
+        requeued
+    }
+
+    fun clearCompleted(account: String): Int = synchronized(lock) {
+        val removed = mutable.value.count { it.account == account && it.phase == TransferPhase.Done }
+        if (removed == 0) return@synchronized 0
+        save(mutable.value.filterNot { it.account == account && it.phase == TransferPhase.Done })
+        removed
+    }
+
+    fun dismiss(id: String) = synchronized(lock) {
+        val entry = mutable.value.firstOrNull { it.id == id && !it.pending } ?: return@synchronized
+        val remaining = mutable.value.filterNot { it.id == id }
+        save(remaining)
+        if (entry.phase == TransferPhase.Failed) releaseIfUnreferenced(entry, remaining)
     }
 
     private fun save(entries: List<Transfer>) {
@@ -329,18 +554,35 @@ internal class TransferStore(context: Context) {
         mutable.value = entries
     }
 
-    private fun release(entry: Transfer) {
-        if (mutable.value.none {
-                it.id != entry.id && it.uri == entry.uri && it.kind == entry.kind &&
-                    it.phase != TransferPhase.Done
-            }) {
-            runCatching { resolver.releasePersistableUriPermission(Uri.parse(entry.uri), entry.kind.grant) }
+    private fun releaseIfUnreferenced(entry: Transfer, activeEntries: List<Transfer>) {
+        if (entry.stagedSource && activeEntries.none {
+                it.id != entry.id && it.stagedSource && it.uri == entry.uri && it.phase != TransferPhase.Done
+            }
+        ) {
+            platform.deleteStagedFile(entry.uri)
+        }
+        val permUri = entry.effectivePermissionUri ?: return
+        val flags = entry.releaseGrantFlags()
+        val stillNeeded = activeEntries.any { other ->
+            other.id != entry.id &&
+                other.phase != TransferPhase.Done &&
+                other.effectivePermissionUri == permUri &&
+                (other.releaseGrantFlags() and flags) != 0
+        }
+        if (!stillNeeded) {
+            platform.releasePermission(permUri, flags)
         }
     }
 
-    private val TransferKind.grant: Int get() = when (this) {
-        TransferKind.Upload -> Intent.FLAG_GRANT_READ_URI_PERMISSION
-        TransferKind.Download -> Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+    private fun Transfer.releaseGrantFlags(): Int = when {
+        kind == TransferKind.Upload -> GRANT_READ
+        downloadTarget == DownloadTargetKind.DocumentTree -> GRANT_READ or GRANT_WRITE
+        else -> GRANT_WRITE
+    }
+
+    companion object {
+        const val GRANT_READ: Int = Intent.FLAG_GRANT_READ_URI_PERMISSION
+        const val GRANT_WRITE: Int = Intent.FLAG_GRANT_WRITE_URI_PERMISSION
     }
 }
 
@@ -385,15 +627,132 @@ internal class BrowserPreferences(private val prefs: SharedPreferences) {
 
 internal data class DocumentInfo(val name: String, val mime: String?, val size: Long)
 
+internal data class StagedSharedFile(
+    val stagedUri: String,
+    val name: String,
+    val mime: String?,
+    val size: Long,
+)
+
+internal data class TreeUploadFile(
+    val uri: Uri,
+    val relativePath: String,
+    val mime: String?,
+    val size: Long,
+)
+
+internal data class TreeUploadPlan(
+    val rootFolderName: String,
+    val files: List<TreeUploadFile>,
+    val emptyFolders: List<String>,
+)
+
 internal fun ContentResolver.documentInfo(uri: Uri): DocumentInfo {
     val type = getType(uri)
     query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
         if (cursor.moveToFirst()) {
-            val name = cursor.getString(0) ?: throw IOException("The document has no filename.")
-            return DocumentInfo(name, type, if (cursor.isNull(1)) -1 else cursor.getLong(1))
+            val name = cursor.getString(0)?.takeIf { it.isNotBlank() }
+            val size = if (cursor.isNull(1)) -1L else cursor.getLong(1)
+            if (name != null) return DocumentInfo(sanitizeFileSegment(name).ifEmpty { "file" }, type, size)
         }
     }
-    throw IOException("The document could not be opened.")
+    val rawLeaf = uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':')
+    var fallback = rawLeaf?.let(::sanitizeFileSegment).orEmpty()
+    if (fallback.isEmpty()) fallback = "shared-file"
+    if ('.' !in fallback && type != null) {
+        val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(type)
+        if (!ext.isNullOrBlank()) fallback = "$fallback.$ext"
+    }
+    return DocumentInfo(fallback, type, -1L)
+}
+
+internal fun Context.stageIncomingShare(uri: Uri): StagedSharedFile {
+    val info = contentResolver.documentInfo(uri)
+    val stagingDir = File(filesDir, "pending-uploads").apply { mkdirs() }
+    val target = File(stagingDir, "share-${UUID.randomUUID()}.stage")
+    var bytes = 0L
+    try {
+        contentResolver.openInputStream(uri)?.use { input ->
+            target.outputStream().use { output ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    output.write(buffer, 0, count)
+                    bytes += count
+                }
+            }
+        } ?: throw IOException("Could not read shared file.")
+        return StagedSharedFile(
+            stagedUri = Uri.fromFile(target).toString(),
+            name = info.name,
+            mime = info.mime,
+            size = if (bytes > 0 || info.size < 0) bytes else info.size,
+        )
+    } catch (failure: Throwable) {
+        target.delete()
+        throw failure
+    }
+}
+
+internal fun deleteStagedUploadUri(uri: String) {
+    runCatching {
+        val parsed = Uri.parse(uri)
+        if (parsed.scheme == "file") parsed.path?.let(::File)?.delete()
+    }
+}
+
+internal fun Context.collectDocumentTreeUploads(treeUri: Uri): TreeUploadPlan {
+    val resolver = contentResolver
+    val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+    val rootDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+    var rootName = ""
+    resolver.query(rootDocUri, arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null)?.use { c ->
+        if (c.moveToFirst()) rootName = sanitizeFileSegment(c.getString(0).orEmpty())
+    }
+    if (rootName.isEmpty()) {
+        rootName = sanitizeFileSegment(rootDocId.substringAfterLast(':').substringAfterLast('/')).ifEmpty { "Folder" }
+    }
+
+    val files = mutableListOf<TreeUploadFile>()
+    val emptyFolders = mutableListOf<String>()
+    val visited = mutableSetOf(rootDocId)
+    val projection = arrayOf(
+        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+        DocumentsContract.Document.COLUMN_MIME_TYPE,
+        DocumentsContract.Document.COLUMN_SIZE,
+    )
+
+    fun walk(dirDocId: String, relativeDir: String, depth: Int) {
+        if (depth > 64) return
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, dirDocId)
+        var childCount = 0
+        resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            while (cursor.moveToNext()) {
+                val childId = cursor.getString(0) ?: continue
+                val rawName = cursor.getString(1) ?: continue
+                val safeName = sanitizeFileSegment(rawName)
+                if (safeName.isEmpty()) continue
+                val mime = cursor.getString(2)
+                val size = if (cursor.isNull(3)) -1L else cursor.getLong(3)
+                childCount++
+                val relPath = "$relativeDir/$safeName"
+                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    if (visited.add(childId)) {
+                        walk(childId, relPath, depth + 1)
+                    }
+                } else {
+                    val fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                    files += TreeUploadFile(fileUri, relPath, mime, size)
+                }
+            }
+        }
+        if (childCount == 0) emptyFolders += relativeDir
+    }
+
+    walk(rootDocId, rootName, 0)
+    return TreeUploadPlan(rootFolderName = rootName, files = files, emptyFolders = emptyFolders)
 }
 
 internal suspend fun <T> Context.withStagedUpload(
@@ -401,6 +760,14 @@ internal suspend fun <T> Context.withStagedUpload(
     mime: String?,
     action: suspend (UploadSource) -> T,
 ): T = withContext(Dispatchers.IO) {
+    if (uri.scheme == "file") {
+        val localFile = uri.path?.let(::File)?.takeIf { it.isFile }
+            ?: throw IOException("The staged source file is no longer available.")
+        val digest = localFile.inputStream().use { input ->
+            sha256(input) { ensureActive() }
+        }
+        return@withContext action(UploadSource(localFile, digest, mime))
+    }
     val staged = File.createTempFile("upload-", ".stage", cacheDir)
     try {
         val digest = contentResolver.openInputStream(uri)?.use { input ->

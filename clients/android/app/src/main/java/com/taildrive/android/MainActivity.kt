@@ -17,6 +17,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -47,6 +48,8 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -59,8 +62,10 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -79,20 +84,66 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.core.content.IntentCompat
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.receiveAsFlow
 
 class MainActivity : ComponentActivity() {
+    private val sharedUrisChannel = Channel<List<Uri>>(Channel.BUFFERED)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        setContent { TailDriveTheme { TailDriveApp() } }
+        if (savedInstanceState == null) {
+            dispatchSharedIntent(intent)
+        }
+        setContent { TailDriveTheme { TailDriveApp(sharedBatches = sharedUrisChannel.receiveAsFlow()) } }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        dispatchSharedIntent(intent)
+    }
+
+    private fun dispatchSharedIntent(intent: Intent?) {
+        val uris = extractSharedUris(intent)
+        if (uris.isNotEmpty()) {
+            sharedUrisChannel.trySend(uris)
+        }
+    }
+
+    private fun extractSharedUris(intent: Intent?): List<Uri> {
+        if (intent == null) return emptyList()
+        val collected = linkedSetOf<Uri>()
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)?.let(collected::add)
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+                    ?.forEach(collected::add)
+            }
+            else -> return emptyList()
+        }
+        intent.clipData?.let { clip ->
+            for (index in 0 until clip.itemCount) {
+                clip.getItemAt(index)?.uri?.let(collected::add)
+            }
+        }
+        return collected.toList()
     }
 }
 
 @Composable
-private fun TailDriveApp(model: DriveViewModel = viewModel()) {
+private fun TailDriveApp(
+    sharedBatches: Flow<List<Uri>>,
+    model: DriveViewModel = viewModel(),
+) {
     val state by model.state.collectAsStateWithLifecycle()
     val network by model.network.collectAsStateWithLifecycle()
     val transfers by model.transfers.collectAsStateWithLifecycle()
@@ -103,11 +154,17 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
     val account = state.connection?.accountKey
-    val accountTransfers = transfers.filter { it.account == account }
-    val accountOfflinePins = offlinePins.filter { it.account == account }
+    val accountTransfers = remember(transfers, account) { transfers.filter { it.account == account } }
+    val accountOfflinePins = remember(offlinePins, account) { offlinePins.filter { it.account == account } }
+    val pendingTransfersCount = remember(accountTransfers, accountOfflinePins) {
+        accountTransfers.count { it.pending } + accountOfflinePins.count { it.active }
+    }
     val backup = backups[account] ?: BackupStatus()
     val offlineIndex = offlineIndices[account] ?: OfflineIndex()
     val offlineSync = offlineSyncStates[account] ?: OfflineSyncState()
+    val visibleItems = remember(state.files, state.offlineItems, state.filter, state.query, state.sort) {
+        visibleDriveItems(state)
+    }
     val online = network == NetworkState.Connected && state.folderError == null
     var batteryUnrestricted by remember { mutableStateOf(context.isIgnoringBatteryOptimizations()) }
     var promptedNotifications by rememberSaveable { mutableStateOf(false) }
@@ -117,7 +174,10 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
     var folderName by rememberSaveable { mutableStateOf("") }
     var uploadParent by rememberSaveable { mutableStateOf("") }
     var downloadId by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingTreeDownloadItems by remember { mutableStateOf<List<DriveItem>>(emptyList()) }
+    var pendingTreeDownloadPaths by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
     var deleting by remember { mutableStateOf<DriveItem?>(null) }
+    var deletingBatch by remember { mutableStateOf<List<DriveItem>?>(null) }
     var pendingCameraAction by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingDeleteCount by rememberSaveable { mutableStateOf(0) }
     var pendingDeleteBytes by rememberSaveable { mutableStateOf(0L) }
@@ -135,6 +195,18 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
             model.queueUploads(uris, uploadParent)
         }
     }
+    val pickMedia = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { uris ->
+        if (uris.isNotEmpty()) {
+            requestNotificationsOnce()
+            model.queueUploads(uris, uploadParent)
+        }
+    }
+    val openUploadFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri ->
+        if (treeUri != null) {
+            requestNotificationsOnce()
+            model.queueFolderUpload(treeUri, uploadParent)
+        }
+    }
     val saveFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         val selected = state.actionSheetItem?.takeIf { it.id == downloadId }
             ?: state.viewer?.items?.firstOrNull { it.id == downloadId }
@@ -148,6 +220,18 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
     }
     val legacyStoragePermissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
         model.onLegacyStoragePermissionResult(results.values.all { it })
+    }
+    val chooseDownloadFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri ->
+        val items = pendingTreeDownloadItems.ifEmpty {
+            val lookup = (state.files + state.offlineItems).associateBy { it.path }
+            pendingTreeDownloadPaths.mapNotNull(lookup::get)
+        }
+        pendingTreeDownloadItems = emptyList()
+        pendingTreeDownloadPaths = emptyList()
+        if (treeUri != null && items.isNotEmpty()) {
+            requestNotificationsOnce()
+            model.queueDownloadsToTree(treeUri, items)
+        }
     }
     val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         val action = pendingCameraAction
@@ -216,13 +300,57 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
         openFiles.launch(arrayOf("*/*"))
     }
 
+    fun uploadPhotosAndVideos() {
+        uploadParent = state.path
+        pickMedia.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+    }
+
+    fun uploadFolder() {
+        uploadParent = state.path
+        openUploadFolder.launch(null)
+    }
+
     fun download(item: DriveItem) {
         downloadId = item.id
         saveFile.launch(item.name)
     }
 
+    fun downloadToChosenFolder(items: List<DriveItem>) {
+        if (items.isEmpty()) return
+        pendingTreeDownloadItems = items
+        pendingTreeDownloadPaths = ArrayList(items.map { it.path })
+        chooseDownloadFolder.launch(null)
+    }
+
+    fun downloadBatch(items: List<DriveItem>) {
+        if (items.isEmpty()) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            requestNotificationsOnce()
+            model.queueDownloadsToPublicDownloads(items)
+        } else {
+            downloadToChosenFolder(items)
+        }
+    }
+
+    LaunchedEffect(sharedBatches, model) {
+        sharedBatches.collect { uris -> model.receiveSharedUris(uris) }
+    }
     LaunchedEffect(model) {
-        model.messages.collect { snackbar.showSnackbar(it) }
+        model.messages.collect { notice ->
+            val actionLabel = if (notice.showTransfersAction && model.state.value.tab != DriveTab.Transfers) {
+                "Transfers"
+            } else {
+                null
+            }
+            val result = snackbar.showSnackbar(
+                message = notice.message,
+                actionLabel = actionLabel,
+                duration = SnackbarDuration.Short,
+            )
+            if (result == SnackbarResult.ActionPerformed) {
+                model.tab(DriveTab.Transfers)
+            }
+        }
     }
     LaunchedEffect(model) {
         model.localOpenRequests.collect { request ->
@@ -257,6 +385,9 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
         onPauseOrDispose {}
     }
     BackHandler(state.showSetup && state.connection != null) { model.cancelSetup() }
+    BackHandler(!state.showSetup && state.viewer == null && state.tab == DriveTab.Files && state.selectionMode) {
+        model.clearSelection()
+    }
     BackHandler(!state.showSetup && state.viewer == null && state.tab == DriveTab.Files && (search || state.filter == FilesFilter.Offline || state.path.isNotEmpty())) {
         when {
             search -> {
@@ -276,43 +407,68 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
             contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal),
             snackbarHost = { SnackbarHost(snackbar) },
             topBar = {
-                val title = if (state.showSetup || state.initializing) "TailDrive" else state.tab.title
-                Surface(color = MaterialTheme.colorScheme.surface) {
+                val selecting = !state.showSetup && !state.initializing && state.tab == DriveTab.Files && state.selectionMode
+                val selectedCount = state.selectedPaths.count { path -> visibleItems.any { it.path == path } }
+                val allVisibleSelected = visibleItems.isNotEmpty() && visibleItems.all { it.path in state.selectedPaths }
+                Surface(color = if (selecting) MaterialTheme.colorScheme.surfaceContainer else MaterialTheme.colorScheme.surface) {
                     Column(Modifier.statusBarsPadding()) {
-                        Row(
-                            Modifier.fillMaxWidth().height(56.dp).padding(start = 16.dp, end = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            if (state.showSetup && state.connection != null) {
-                                IconButton(onClick = model::cancelSetup) {
-                                    Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back")
+                        if (selecting) {
+                            Row(
+                                Modifier.fillMaxWidth().height(56.dp).padding(start = 4.dp, end = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                IconButton(onClick = model::clearSelection) {
+                                    Icon(Icons.Default.Close, "Exit selection")
+                                }
+                                Text(
+                                    if (selectedCount == 0) "Select items" else "$selectedCount selected",
+                                    Modifier.weight(1f).padding(start = 4.dp),
+                                    style = MaterialTheme.typography.titleLarge,
+                                )
+                                TextButton(
+                                    enabled = visibleItems.isNotEmpty(),
+                                    onClick = { model.toggleSelectAll(visibleItems) },
+                                ) {
+                                    Text(if (allVisibleSelected) "Clear all" else "Select all")
                                 }
                             }
-                            Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-                            StatusDot(network)
-                            if (!state.showSetup && !state.initializing) {
-                                if (state.tab == DriveTab.Files) {
-                                    IconButton(onClick = model::toggleGridView) {
-                                        if (state.gridView) {
-                                            Icon(Icons.AutoMirrored.Filled.List, "Switch to list view")
-                                        } else {
-                                            Icon(painterResource(R.drawable.ic_grid), "Switch to grid view", Modifier.size(20.dp))
+                        } else {
+                            val title = if (state.showSetup || state.initializing) "TailDrive" else state.tab.title
+                            Row(
+                                Modifier.fillMaxWidth().height(56.dp).padding(start = 16.dp, end = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (state.showSetup && state.connection != null) {
+                                    IconButton(onClick = model::cancelSetup) {
+                                        Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back")
+                                    }
+                                }
+                                Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                                StatusDot(network)
+                                if (!state.showSetup && !state.initializing) {
+                                    if (state.tab == DriveTab.Files) {
+                                        IconButton(onClick = model::toggleGridView) {
+                                            if (state.gridView) {
+                                                Icon(Icons.AutoMirrored.Filled.List, "Switch to list view")
+                                            } else {
+                                                Icon(painterResource(R.drawable.ic_grid), "Switch to grid view", Modifier.size(20.dp))
+                                            }
+                                        }
+                                        IconButton(onClick = {
+                                            search = !search
+                                            if (!search) model.query("")
+                                        }) {
+                                            Icon(
+                                                if (search) Icons.Default.Close else Icons.Default.Search,
+                                                if (search) "Close search" else "Search",
+                                            )
                                         }
                                     }
-                                    IconButton(onClick = {
-                                        search = !search
-                                        if (!search) model.query("")
-                                    }) {
-                                        Icon(
-                                            if (search) Icons.Default.Close else Icons.Default.Search,
-                                            if (search) "Close search" else "Search",
-                                        )
+                                    IconButton(onClick = { model.editConnection() }) {
+                                        Icon(Icons.Default.Settings, "Connection settings")
                                     }
-                                }
-                                IconButton(onClick = { model.editConnection() }) {
-                                    Icon(Icons.Default.Settings, "Connection settings")
-                                }
-                            } else Spacer(Modifier.width(8.dp))
+                                } else Spacer(Modifier.width(8.dp))
+                            }
                         }
                         HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
                     }
@@ -339,7 +495,19 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
                                                 DriveTab.Backup -> R.drawable.ic_backup
                                                 DriveTab.Transfers -> R.drawable.ic_transfers
                                             }
-                                            Icon(painterResource(icon), null, Modifier.size(22.dp))
+                                            if (tab == DriveTab.Transfers && pendingTransfersCount > 0) {
+                                                BadgedBox(
+                                                    badge = {
+                                                        Badge {
+                                                            Text(if (pendingTransfersCount > 99) "99+" else "$pendingTransfersCount")
+                                                        }
+                                                    },
+                                                ) {
+                                                    Icon(painterResource(icon), null, Modifier.size(22.dp))
+                                                }
+                                            } else {
+                                                Icon(painterResource(icon), null, Modifier.size(22.dp))
+                                            }
                                         },
                                         label = { Text(tab.title, style = MaterialTheme.typography.labelMedium) },
                                     )
@@ -350,7 +518,7 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
                 }
             },
             floatingActionButton = {
-                if (online && !state.showSetup && !state.initializing && state.tab == DriveTab.Files && state.filter == FilesFilter.All) {
+                if (online && !state.showSetup && !state.initializing && !state.selectionMode && state.tab == DriveTab.Files && state.filter == FilesFilter.All) {
                     Box {
                         FloatingActionButton(
                             onClick = { fabOpen = true },
@@ -362,6 +530,14 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
                             DropdownMenuItem(text = { Text("Upload files") }, onClick = {
                                 fabOpen = false
                                 upload()
+                            })
+                            DropdownMenuItem(text = { Text("Upload photos & videos") }, onClick = {
+                                fabOpen = false
+                                uploadPhotosAndVideos()
+                            })
+                            DropdownMenuItem(text = { Text("Upload folder") }, onClick = {
+                                fabOpen = false
+                                uploadFolder()
                             })
                             DropdownMenuItem(text = { Text("New folder") }, onClick = {
                                 fabOpen = false
@@ -417,6 +593,23 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
                                 },
                                 obsidianTargetForFolder = model::obsidianTargetForFolder,
                                 openInObsidian = model::openInObsidian,
+                                enterSelection = model::enterSelection,
+                                toggleSelect = model::toggleSelection,
+                                downloadSelected = { items ->
+                                    requestNotificationsOnce()
+                                    downloadBatch(items)
+                                },
+                                downloadSelectedToFolder = ::downloadToChosenFolder,
+                                pinSelected = { items ->
+                                    requestNotificationsOnce()
+                                    model.pinSelectedOffline(items)
+                                },
+                                deleteSelected = { items -> deletingBatch = items },
+                                uploadIncomingShared = {
+                                    requestNotificationsOnce()
+                                    model.uploadIncomingShared()
+                                },
+                                discardIncomingShared = model::discardIncomingShared,
                                 clearOffline = model::clearOfflineFiles,
                                 refresh = model::refresh,
                                 upload = ::upload,
@@ -459,7 +652,11 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
                                 entries = accountTransfers,
                                 offlinePins = accountOfflinePins,
                                 retry = model::retry,
+                                retryAllFailed = model::retryAllFailed,
+                                cancel = model::cancel,
+                                cancelAll = model::cancelAllPending,
                                 dismiss = model::dismiss,
+                                clearCompleted = model::clearCompletedTransfers,
                                 retryPin = model::retryOfflinePin,
                                 cancelPin = model::cancelOfflinePin,
                                 dismissPin = model::dismissOfflinePin,
@@ -522,6 +719,8 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
                 onOpenInObsidian = model::openInObsidian,
                 onSyncNow = { target -> model.syncOfflineNow(onlyFolder = target.path, silent = false) },
                 onDownload = ::download,
+                onDownloadDirect = { target -> downloadBatch(listOf(target)) },
+                onDownloadToFolder = { target -> downloadToChosenFolder(listOf(target)) },
                 onShare = model::share,
                 onToggleMacSync = model::setMacSyncMode,
                 onDetails = model::showDetails,
@@ -594,6 +793,25 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
                     }
                 },
                 dismissButton = { TextButton(onClick = { deleting = null }) { Text("Cancel") } },
+            )
+        }
+        deletingBatch?.let { items ->
+            val hasFolders = items.any { it.isFolder }
+            AlertDialog(
+                onDismissRequest = { deletingBatch = null },
+                title = { Text("Delete ${items.size} ${if (items.size == 1) "item" else "items"}?") },
+                text = {
+                    Text(
+                        if (hasFolders) "This permanently deletes the selected files and folders along with all folder contents."
+                        else "This permanently deletes the selected files.",
+                    )
+                },
+                confirmButton = {
+                    TextButton(enabled = online, onClick = { deletingBatch = null; model.deleteSelected(items) }) {
+                        Text("Delete", color = MaterialTheme.colorScheme.error)
+                    }
+                },
+                dismissButton = { TextButton(onClick = { deletingBatch = null }) { Text("Cancel") } },
             )
         }
         state.share?.let { link ->
