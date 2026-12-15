@@ -33,7 +33,8 @@ impl ClientError {
                 error.is_connect()
                     || error.is_timeout()
                     || error.is_body()
-                    || error.is_request() && !error.is_builder()
+                    || is_retryable_decode(error)
+                    || (error.is_request() && !error.is_builder())
             }
             Self::Api { status, body } => {
                 body.error.retryable || *status == StatusCode::TOO_MANY_REQUESTS
@@ -44,6 +45,24 @@ impl ClientError {
             Self::InvalidBaseUrl => false,
         }
     }
+}
+
+/// In reqwest 0.13+, mid-stream response body I/O errors (`bytes_stream()`, `bytes()`,
+/// `chunk()`) are tagged `Kind::Decode` ("error decoding response body") rather than
+/// `Kind::Body`. Distinguish transient transport/truncation errors from JSON schema
+/// errors by checking whether the source chain contains `serde_json::Error`.
+fn is_retryable_decode(error: &reqwest::Error) -> bool {
+    if !error.is_decode() {
+        return false;
+    }
+    let mut source = std::error::Error::source(error);
+    while let Some(err) = source {
+        if err.is::<serde_json::Error>() {
+            return false;
+        }
+        source = err.source();
+    }
+    true
 }
 
 /// Minimum read timeout for `complete_upload`, which streams all multipart chunks from object
@@ -166,23 +185,26 @@ impl TailDriveClient {
         }
         let http = builder
             .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(30))
             .http2_adaptive_window(true)
             .pool_max_idle_per_host(16)
-            .pool_idle_timeout(Duration::from_secs(60))
+            .pool_idle_timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let bulk_http = bulk_builder
             .http1_only()
             .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(30))
             .pool_max_idle_per_host(32)
-            .pool_idle_timeout(Duration::from_secs(60))
+            .pool_idle_timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let complete_http = complete_builder
             .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(30))
             .http2_adaptive_window(true)
             .pool_max_idle_per_host(8)
-            .pool_idle_timeout(Duration::from_secs(60))
+            .pool_idle_timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self {
@@ -548,6 +570,63 @@ mod tests {
         // complete_upload waits 250ms cleanly under the extended 2s read timeout.
         let completed = client.complete_upload("u_test", "abc", None).await.unwrap();
         assert_eq!(completed.item.path, "a.m4b");
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn truncated_body_stream_is_retryable_but_invalid_json_is_not() {
+        use futures_util::StreamExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // Request 1: truncated file body (simulates Android cutting a socket mid-download).
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\npartial",
+                )
+                .await;
+            drop(sock);
+
+            // Request 2: malformed JSON body (non-retryable decode error).
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot-json!",
+                )
+                .await;
+        });
+
+        let client = TailDriveClient::new(&format!("http://{addr}"), None).unwrap();
+
+        let resp = client.download("clip.bin", None).await.unwrap();
+        let mut stream = resp.bytes_stream();
+        let mut body_err = None;
+        while let Some(item) = stream.next().await {
+            if let Err(err) = item {
+                body_err = Some(ClientError::from(err));
+                break;
+            }
+        }
+        let body_err = body_err.expect("truncated body must fail");
+        assert!(
+            body_err.is_retryable(),
+            "truncated body read should be retryable: {body_err}"
+        );
+
+        let json_err = client.health().await.unwrap_err();
+        assert!(
+            !json_err.is_retryable(),
+            "malformed JSON must not be retryable: {json_err}"
+        );
 
         server.await.unwrap();
     }

@@ -99,8 +99,10 @@ import java.time.format.DateTimeFormatter
 internal fun SetupPane(
     state: BrowserState,
     network: NetworkState,
+    batteryUnrestricted: Boolean,
     connect: (String, String) -> Unit,
     openTailscale: () -> Unit,
+    openBatterySettings: () -> Unit,
     checkForUpdates: () -> Unit,
     openUrl: (String) -> Unit,
 ) {
@@ -173,6 +175,24 @@ internal fun SetupPane(
                     Spacer(Modifier.width(8.dp))
                 }
                 Text(if (state.testing) "Testing connection…" else "Test connection")
+            }
+            HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Background sync", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    if (batteryUnrestricted) {
+                        "Unrestricted battery usage is enabled. Uploads, downloads, offline sync, and camera backup continue reliably in the background."
+                    } else {
+                        "Allow unrestricted battery usage so Android does not pause background transfers or offline folder downloads when the screen is off."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (!batteryUnrestricted) {
+                    TextButton(onClick = openBatterySettings) {
+                        Text("Allow unrestricted background use")
+                    }
+                }
             }
             HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -670,6 +690,8 @@ internal fun BackupPane(
     freeUp: FreeUpState,
     network: NetworkState,
     permitted: Boolean,
+    batteryUnrestricted: Boolean,
+    openBatterySettings: () -> Unit,
     toggle: (Boolean) -> Unit,
     run: () -> Unit,
     freeUpSpace: () -> Unit,
@@ -705,7 +727,7 @@ internal fun BackupPane(
                 HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
                 Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "Uploads new photos and videos over unmetered Wi-Fi with Tailscale.",
+                        "Uploads new photos and videos automatically in the background over unmetered Wi-Fi with Tailscale.",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     if (backup.enabled) {
@@ -717,7 +739,12 @@ internal fun BackupPane(
                             },
                             style = MaterialTheme.typography.labelMedium,
                         )
-                        TextButton(onClick = run) { Text(if (permitted) "Back up now" else "Allow access") }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(onClick = run) { Text(if (permitted) "Back up now" else "Allow access") }
+                            if (!batteryUnrestricted) {
+                                TextButton(onClick = openBatterySettings) { Text("Allow background") }
+                            }
+                        }
                     }
                 }
             }
@@ -759,10 +786,85 @@ internal fun BackupPane(
 }
 
 @Composable
-internal fun TransfersPane(entries: List<Transfer>, retry: (Transfer) -> Unit, dismiss: (Transfer) -> Unit) {
+internal fun TransfersPane(
+    entries: List<Transfer>,
+    offlinePins: List<OfflinePinJob>,
+    retry: (Transfer) -> Unit,
+    dismiss: (Transfer) -> Unit,
+    retryPin: (OfflinePinJob) -> Unit,
+    cancelPin: (OfflinePinJob) -> Unit,
+    dismissPin: (OfflinePinJob) -> Unit,
+) {
     val ordered = remember(entries) { entries.sortedBy { it.phase == TransferPhase.Done } }
+    val orderedPins = remember(offlinePins) { offlinePins.sortedBy { it.phase == OfflinePinPhase.Done } }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 16.dp)) {
-        if (ordered.isEmpty()) item { EmptyPane("No transfers") {} }
+        if (ordered.isEmpty() && orderedPins.isEmpty()) item { EmptyPane("No transfers") {} }
+        items(orderedPins, key = { "pin-${it.id}" }) { job ->
+            Column(
+                Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        painterResource(R.drawable.ic_offline_pin), null, Modifier.size(20.dp),
+                        tint = when (job.phase) {
+                            OfflinePinPhase.Done -> LocalDriveColors.current.online
+                            OfflinePinPhase.Failed -> LocalDriveColors.current.danger
+                            else -> MaterialTheme.colorScheme.primary
+                        },
+                    )
+                    Column(Modifier.weight(1f).padding(start = 10.dp)) {
+                        Text(
+                            job.name, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        val label = when (job.phase) {
+                            OfflinePinPhase.Queued -> "Waiting to resume…"
+                            OfflinePinPhase.Scanning -> "Scanning folder…"
+                            OfflinePinPhase.Downloading -> if (job.isFolder && job.totalFiles > 0) {
+                                "${job.completedFiles} / ${job.totalFiles} files"
+                            } else {
+                                "Downloading…"
+                            }
+                            OfflinePinPhase.Failed -> "Failed"
+                            OfflinePinPhase.Done -> if (job.isFolder) {
+                                "${job.totalFiles} ${if (job.totalFiles == 1) "file" else "files"} offline"
+                            } else {
+                                "Available offline"
+                            }
+                        }
+                        val color = when (job.phase) {
+                            OfflinePinPhase.Failed -> LocalDriveColors.current.danger
+                            OfflinePinPhase.Done -> LocalDriveColors.current.online
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                        Text("Offline sync · $label", style = monospace, color = color)
+                    }
+                    if (job.active) {
+                        TextButton(onClick = { cancelPin(job) }) { Text("Cancel") }
+                    } else {
+                        if (job.phase == OfflinePinPhase.Failed) {
+                            TextButton(onClick = { retryPin(job) }) { Text("Retry") }
+                        }
+                        TextButton(onClick = { dismissPin(job) }) { Text("Dismiss") }
+                    }
+                }
+                if (job.phase == OfflinePinPhase.Downloading && job.totalFiles > 0) {
+                    LinearProgressIndicator(
+                        progress = { (job.completedFiles.toFloat() / job.totalFiles.toFloat()).coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth().padding(start = 30.dp).height(3.dp),
+                    )
+                } else if (job.phase == OfflinePinPhase.Scanning) {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth().padding(start = 30.dp).height(3.dp),
+                    )
+                }
+                job.errorMessage?.let {
+                    Text(it, Modifier.padding(start = 30.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
+        }
         items(ordered, key = { it.id }) { entry ->
             Column(
                 Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 8.dp),
@@ -825,6 +927,7 @@ internal fun FileActionSheet(
     item: DriveItem,
     isPinned: Boolean,
     isPinning: Boolean,
+    pinJob: OfflinePinJob? = null,
     online: Boolean,
     dismiss: () -> Unit,
     onToggleOffline: (DriveItem) -> Unit,
@@ -859,7 +962,7 @@ internal fun FileActionSheet(
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .clickable(enabled = !isPinning && (online || isPinned)) { onToggleOffline(item) }
+                    .clickable(enabled = online || isPinned || isPinning) { onToggleOffline(item) }
                     .padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -872,10 +975,15 @@ internal fun FileActionSheet(
                 )
                 Column(Modifier.weight(1f)) {
                     Text("Make available offline", style = MaterialTheme.typography.bodyLarge)
+                    val subtitle = when {
+                        isPinning && pinJob != null && pinJob.isFolder && pinJob.totalFiles > 0 ->
+                            "Downloading in background (${pinJob.completedFiles}/${pinJob.totalFiles} files) · Tap to cancel"
+                        isPinning -> "Downloading offline copy in background… Tap to cancel"
+                        isPinned -> "Stored locally on this phone"
+                        else -> "Online-only on this phone"
+                    }
                     Text(
-                        if (isPinning) "Downloading offline copy…"
-                        else if (isPinned) "Stored locally on this phone"
-                        else "Online-only on this phone",
+                        subtitle,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

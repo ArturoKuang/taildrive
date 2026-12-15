@@ -13,6 +13,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -32,11 +33,15 @@ private class NativeTailDriveRepository(
     private val connection: Connection,
     private val clients: FfiClientCache,
 ) : TailDriveRepository {
-    override suspend fun health(): Health = call { health().let { Health(it.node, it.quota.model()) } }
+    override suspend fun health(): Health = retryRead {
+        call { health().let { Health(it.node, it.quota.model()) } }
+    }
 
-    override suspend fun list(path: String, cursor: String?): FilePage = call {
-        val page = listFiles(DrivePaths.normalize(path, allowRoot = true), cursor, 100u)
-        FilePage(page.items.map { it.model() }, page.nextCursor)
+    override suspend fun list(path: String, cursor: String?): FilePage = retryRead {
+        call {
+            val page = listFiles(DrivePaths.normalize(path, allowRoot = true), cursor, 100u)
+            FilePage(page.items.map { it.model() }, page.nextCursor)
+        }
     }
 
     override suspend fun createFolder(path: String): DriveItem = call {
@@ -89,14 +94,18 @@ private class NativeTailDriveRepository(
         }
     }
 
-    override suspend fun fetchThumbnail(path: String, size: Int): ByteArray = call {
-        fetchThumbnail(DrivePaths.normalize(path), size.coerceIn(64, 1600).toUInt())
+    override suspend fun fetchThumbnail(path: String, size: Int): ByteArray = retryRead {
+        call {
+            fetchThumbnail(DrivePaths.normalize(path), size.coerceIn(64, 1600).toUInt())
+        }
     }
 
-    override suspend fun createMediaTicket(path: String, ttlSeconds: Long): MediaTicket = call {
-        val res = createMediaTicket(DrivePaths.normalize(path), ttlSeconds.coerceIn(60L, 3600L).toULong())
-        MediaTicket(res.ticket, res.contentUrl, res.previewUrl, res.expiresAt)
-            .absolute(connection.url.toHttpUrl())
+    override suspend fun createMediaTicket(path: String, ttlSeconds: Long): MediaTicket = retryRead {
+        call {
+            val res = createMediaTicket(DrivePaths.normalize(path), ttlSeconds.coerceIn(60L, 3600L).toULong())
+            MediaTicket(res.ticket, res.contentUrl, res.previewUrl, res.expiresAt)
+                .absolute(connection.url.toHttpUrl())
+        }
     }
 
     override suspend fun setSyncMode(path: String, onlineOnly: Boolean): DriveItem = call {
@@ -112,6 +121,16 @@ private class NativeTailDriveRepository(
                 callback(TransferProgress.Bytes(bytes.toLong(), total.toLong()))
                 return true
             }
+        }
+    }
+
+    private suspend fun <T> retryRead(action: suspend () -> T): T {
+        return try {
+            action()
+        } catch (failure: DriveFailure) {
+            if (!failure.retryable) throw failure
+            delay(250L)
+            action()
         }
     }
 

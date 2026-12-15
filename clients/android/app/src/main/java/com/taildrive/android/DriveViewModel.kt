@@ -7,21 +7,16 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import java.io.File
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 internal enum class DriveTab(val title: String) { Files("Files"), Backup("Backup"), Transfers("Transfers") }
@@ -85,6 +80,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
     val state = mutable.asStateFlow()
     val network = drive.network.state
     val transfers = drive.transfers.entries
+    val offlinePins = drive.offlinePins.jobs
     val backups = drive.backup.states
     val offlineIndices = drive.offline.indices
     private val notices = Channel<String>(Channel.BUFFERED)
@@ -102,7 +98,13 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                 if (existing != null) {
                     withContext(Dispatchers.IO) { drive.offline.load(existing.accountKey) }
                 }
-                mutable.update { it.copy(connection = existing, initializing = false) }
+                val activePinPaths = drive.offlinePins.jobs.value
+                    .filter { it.account == existing?.accountKey && it.active }
+                    .map { it.path }
+                    .toSet()
+                mutable.update {
+                    it.copy(connection = existing, initializing = false, pinningPaths = activePinPaths)
+                }
                 if (existing != null) {
                     resumeWork(existing)
                     refresh()
@@ -141,6 +143,33 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                 previous = entries.associate { it.id to it.phase }
             }
         }
+        viewModelScope.launch {
+            var previous = offlinePins.value.associate { it.id to it.phase }
+            offlinePins.collect { jobs ->
+                val account = state.value.connection?.accountKey
+                val activePaths = jobs.filter { it.account == account && it.active }.map { it.path }.toSet()
+                mutable.update { if (it.pinningPaths == activePaths) it else it.copy(pinningPaths = activePaths) }
+                val changed = jobs.filter { it.account == account && previous[it.id] != it.phase }
+                changed.forEach { job ->
+                    when (job.phase) {
+                        OfflinePinPhase.Done -> {
+                            val message = if (job.isFolder) {
+                                val count = job.totalFiles
+                                "Made ${job.name} available offline ($count ${if (count == 1) "file" else "files"})"
+                            } else {
+                                "${job.name} is now available offline"
+                            }
+                            notices.trySend(message)
+                        }
+                        OfflinePinPhase.Failed -> {
+                            notices.trySend(job.errorMessage ?: "Offline download failed for ${job.name}.")
+                        }
+                        else -> Unit
+                    }
+                }
+                previous = jobs.associate { it.id to it.phase }
+            }
+        }
     }
 
     fun connect(host: String, token: String) {
@@ -161,11 +190,16 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                 if (previous != null && previous.accountKey != connection.accountKey) {
                     drive.stopBackup(previous.accountKey)
                 }
+                val activePinPaths = drive.offlinePins.jobs.value
+                    .filter { it.account == connection.accountKey && it.active }
+                    .map { it.path }
+                    .toSet()
                 mutable.value = BrowserState(
                     initializing = false,
                     connection = connection,
                     health = health,
                     gridView = drive.uiPrefs.gridView,
+                    pinningPaths = activePinPaths,
                 )
                 resumeWork(connection)
                 refresh()
@@ -194,7 +228,11 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
 
     fun onResume() {
         drive.network.update()
-        state.value.connection?.let { resumeWork(it) }
+        val connection = state.value.connection ?: return
+        resumeWork(connection)
+        if (state.value.folderError != null && drive.network.current() == NetworkState.Connected) {
+            refresh()
+        }
     }
 
     fun tab(tab: DriveTab) { mutable.update { it.copy(tab = tab) } }
@@ -325,54 +363,87 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
 
     fun toggleOfflinePin(item: DriveItem) {
         val connection = state.value.connection ?: return
-        if (item.path in state.value.pinningPaths) return
         val account = connection.accountKey
+        val currentlyPinning = item.path in state.value.pinningPaths
         val currentlyPinned = drive.offline.load(account).isPinned(item)
-        if (currentlyPinned) {
+        if (currentlyPinned || currentlyPinning) {
             viewModelScope.launch {
-                withContext(Dispatchers.IO) {
-                    if (item.isFolder) drive.offline.unpinFolder(account, item.path)
-                    else drive.offline.unpinFile(account, item.path)
+                try {
+                    withContext(Dispatchers.IO) {
+                        val cancelled = drive.offlinePins.cancelForPath(account, item.path, item.isFolder)
+                        drive.cancelOfflinePinJobs(cancelled)
+                        if (item.isFolder) drive.offline.unpinFolder(account, item.path)
+                        else drive.offline.unpinFile(account, item.path)
+                    }
+                    notices.trySend(
+                        if (currentlyPinning && !currentlyPinned) "Canceled offline download for ${item.name}"
+                        else "Removed ${item.name} from offline storage",
+                    )
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    showFailure(failure)
                 }
-                notices.trySend("Removed ${item.name} from offline storage")
             }
             return
         }
         viewModelScope.launch {
-            mutable.update { it.copy(pinningPaths = it.pinningPaths + item.path) }
             try {
                 if (drive.network.current() != NetworkState.Connected) {
                     throw DriveFailure("ERR_NO_VPN", "Connect Tailscale to download offline copies.")
                 }
-                val repository = drive.repositories.open(connection)
-                if (item.isFolder) {
-                    val filesToPin = collectFolderFiles(repository, item.path)
-                    val saved = AtomicInteger(0)
-                    coroutineScope {
-                        filesToPin.map { child ->
-                            async(Dispatchers.IO) {
-                                drive.transfersCoordinator.downloadPermits.withPermit {
-                                    downloadAndPinFile(repository, account, child)
-                                    saved.incrementAndGet()
-                                }
-                            }
-                        }.awaitAll()
-                    }
-                    withContext(Dispatchers.IO) { drive.offline.markFolderPinned(account, item.path) }
-                    val count = saved.get()
-                    notices.trySend("Made ${item.name} available offline ($count ${if (count == 1) "file" else "files"})")
-                } else {
-                    drive.transfersCoordinator.downloadPermits.withPermit {
-                        downloadAndPinFile(repository, account, item)
-                    }
-                    notices.trySend("${item.name} is now available offline")
+                val job = withContext(Dispatchers.IO) { drive.offlinePins.enqueue(account, item) }
+                drive.scheduleOfflinePin(job)
+                notices.trySend("Downloading ${item.name} offline in background…")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                showFailure(failure)
+            }
+        }
+    }
+
+    fun retryOfflinePin(job: OfflinePinJob) {
+        viewModelScope.launch {
+            try {
+                val queued = withContext(Dispatchers.IO) {
+                    drive.offlinePins.update(job.id, OfflinePinEvent.Retry)
+                }
+                queued?.takeIf { it.phase == OfflinePinPhase.Queued }?.let {
+                    drive.scheduleOfflinePin(it, replace = true)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
                 showFailure(failure)
-            } finally {
-                mutable.update { it.copy(pinningPaths = it.pinningPaths - item.path) }
+            }
+        }
+    }
+
+    fun cancelOfflinePin(job: OfflinePinJob) {
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val cancelled = drive.offlinePins.cancelForPath(job.account, job.path, job.isFolder)
+                    drive.cancelOfflinePinJobs(cancelled)
+                }
+                notices.trySend("Canceled offline download for ${job.name}")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                showFailure(failure)
+            }
+        }
+    }
+
+    fun dismissOfflinePin(job: OfflinePinJob) {
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { drive.offlinePins.dismiss(job.id) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                showFailure(failure)
             }
         }
     }
@@ -380,7 +451,10 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
     fun clearOfflineFiles() {
         val account = state.value.connection?.accountKey ?: return
         viewModelScope.launch {
-            withContext(Dispatchers.IO) { drive.offline.clearAccount(account) }
+            withContext(Dispatchers.IO) {
+                drive.cancelOfflinePinJobs(drive.offlinePins.clearAccount(account))
+                drive.offline.clearAccount(account)
+            }
             notices.trySend("Cleared offline files on this device")
         }
     }
@@ -400,37 +474,6 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
         )
     }
 
-    private suspend fun collectFolderFiles(repository: TailDriveRepository, rootPath: String): List<DriveItem> {
-        val out = mutableListOf<DriveItem>()
-        val queue = ArrayDeque<String>()
-        queue.add(rootPath)
-        while (queue.isNotEmpty()) {
-            val dir = queue.removeFirst()
-            for (child in repository.listAll(dir)) {
-                if (child.isFolder) queue.add(child.path)
-                else out.add(child)
-            }
-        }
-        return out
-    }
-
-    private suspend fun downloadAndPinFile(
-        repository: TailDriveRepository,
-        accountKey: String,
-        item: DriveItem,
-    ) {
-        withContext(Dispatchers.IO) {
-            if (drive.offline.localFile(accountKey, item) != null) return@withContext
-            val tmp = File.createTempFile("pin-", ".part", drive.context.cacheDir)
-            try {
-                repository.download(item.path, tmp)
-                drive.offline.installPinnedFile(accountKey, item, tmp)
-            } finally {
-                tmp.delete()
-            }
-        }
-    }
-
     fun addFolder(parent: String, name: String, onSuccess: () -> Unit) = action {
         it.createFolder(DrivePaths.child(parent, name))
         onSuccess()
@@ -442,6 +485,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
         val quota = it.delete(item.path, recursive = item.isFolder)
         if (account != null) {
             withContext(Dispatchers.IO) {
+                drive.cancelOfflinePinJobs(drive.offlinePins.cancelForPath(account, item.path, item.isFolder))
                 if (item.isFolder) drive.offline.unpinFolder(account, item.path)
                 else drive.offline.unpinFile(account, item.path)
             }
@@ -700,10 +744,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
     }
 
     private fun resumeWork(connection: Connection, reconnecting: Boolean = false) {
-        transfers.value.filter { it.account == connection.accountKey && it.pending }.forEach {
-            drive.schedule(it, replace = reconnecting && it.phase == TransferPhase.Queued)
-        }
-        if (backups.value[connection.accountKey]?.enabled == true) drive.scheduleBackup(connection, runNow = false)
+        drive.resumePendingWork(connection, reconnecting)
     }
 
     private fun action(block: suspend (TailDriveRepository) -> Unit) {

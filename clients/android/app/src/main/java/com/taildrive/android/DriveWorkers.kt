@@ -7,11 +7,12 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
-import androidx.work.Constraints
 import androidx.work.BackoffPolicy
+import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
+import androidx.work.ForegroundInfo
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
@@ -27,6 +28,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -110,15 +112,42 @@ internal fun DriveServices.schedule(transfer: Transfer, replace: Boolean = false
 internal class DocumentTransferWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     private val drive = context.drive
 
+    override suspend fun getForegroundInfo(): ForegroundInfo {
+        val id = inputData.getString("id")
+        val entry = id?.let { targetId -> drive.transfers.entries.value.firstOrNull { it.id == targetId } }
+        val verb = if (entry?.kind == TransferKind.Download) "Downloading" else "Uploading"
+        val name = entry?.path?.substringAfterLast('/') ?: "file"
+        return BackgroundNotifications.foregroundInfo(
+            context = applicationContext,
+            notificationId = BackgroundNotifications.NOTIFICATION_ID_TRANSFER,
+            title = "$verb $name",
+            text = "Preparing transfer…",
+            indeterminate = true,
+        )
+    }
+
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val id = inputData.getString("id") ?: return@withContext Result.failure()
         val entry = drive.transfers.entries.value.firstOrNull { it.id == id && it.pending }
             ?: return@withContext Result.success()
+        val verb = if (entry.kind == TransferKind.Upload) "Uploading" else "Downloading"
+        val fileName = entry.path.substringAfterLast('/')
+        val title = "$verb $fileName"
+        val throttler = NotificationThrottler()
         try {
             val connection = drive.activeConnection()
             if (connection?.accountKey != entry.account) {
                 throw DriveFailure("ERR_CONNECTION_CHANGED", "Reconnect to the original drive to retry.")
             }
+            trySetForeground(
+                BackgroundNotifications.foregroundInfo(
+                    context = applicationContext,
+                    notificationId = BackgroundNotifications.NOTIFICATION_ID_TRANSFER,
+                    title = title,
+                    text = if (entry.kind == TransferKind.Upload) "Preparing upload…" else "Starting download…",
+                    indeterminate = true,
+                ),
+            )
             if (drive.network.current() != NetworkState.Connected) {
                 drive.transfers.update(id, TransferEvent.WaitForNetwork)
                 return@withContext Result.retry()
@@ -128,6 +157,35 @@ internal class DocumentTransferWorker(context: Context, params: WorkerParameters
             val uri = Uri.parse(entry.uri)
             val progress: (TransferProgress) -> Unit = { value ->
                 drive.transfers.update(id, TransferEvent.Update(value))
+                when (value) {
+                    is TransferProgress.Bytes -> if (throttler.shouldPost()) {
+                        val total = value.total.takeIf { it > 0L } ?: entry.size
+                        val pct = if (total > 0L) ((value.sent * 100L) / total).toInt().coerceIn(0, 100) else 0
+                        val subtitle = if (total > 0L) {
+                            "${formatSize(value.sent)} / ${formatSize(total)}"
+                        } else {
+                            formatSize(value.sent)
+                        }
+                        BackgroundNotifications.updateIfPermitted(
+                            context = applicationContext,
+                            notificationId = BackgroundNotifications.NOTIFICATION_ID_TRANSFER,
+                            title = title,
+                            text = subtitle,
+                            progress = pct,
+                            max = if (total > 0L) 100 else 0,
+                            indeterminate = total <= 0L,
+                        )
+                    }
+                    is TransferProgress.Backoff -> if (throttler.shouldPost(force = true)) {
+                        BackgroundNotifications.updateIfPermitted(
+                            context = applicationContext,
+                            notificationId = BackgroundNotifications.NOTIFICATION_ID_TRANSFER,
+                            title = title,
+                            text = "Retrying (${value.attempt}/3)…",
+                            indeterminate = true,
+                        )
+                    }
+                }
             }
             if (entry.kind == TransferKind.Upload) {
                 drive.transfersCoordinator.uploadPermits.withPermit {
@@ -169,9 +227,13 @@ internal class DocumentTransferWorker(context: Context, params: WorkerParameters
             drive.transfers.update(id, TransferEvent.Finish)
             Result.success()
         } catch (cancelled: CancellationException) {
+            withContext(NonCancellable) {
+                drive.transfers.update(id, TransferEvent.WaitForNetwork)
+            }
             throw cancelled
         } catch (failure: Exception) {
-            if (failure is DriveFailure && failure.retryable && drive.network.current() != NetworkState.Connected) {
+            val connected = drive.network.current() == NetworkState.Connected
+            if (shouldRetryBackgroundFailure(failure, connected, runAttemptCount)) {
                 drive.transfers.update(id, TransferEvent.WaitForNetwork)
                 return@withContext Result.retry()
             }
@@ -252,17 +314,40 @@ internal fun DriveServices.scheduleBackup(connection: Connection, runNow: Boolea
     work.enqueueUniquePeriodicWork(name, ExistingPeriodicWorkPolicy.KEEP,
         PeriodicWorkRequestBuilder<CameraBackupWorker>(6, TimeUnit.HOURS)
             .setInitialDelay(6, TimeUnit.HOURS).setConstraints(constraints).setInputData(data).build())
+    scheduleBackupWatcher(connection, replace = false)
     if (runNow) {
         val immediate = OneTimeWorkRequestBuilder<CameraBackupWorker>()
-            .setConstraints(constraints).setInputData(data).build()
-        work.enqueueUniqueWork("$name-now", ExistingWorkPolicy.KEEP, immediate)
+            .setConstraints(constraints)
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
+            .setInputData(data)
+            .build()
+        work.enqueueUniqueWork("$name-now", ExistingWorkPolicy.REPLACE, immediate)
     }
+}
+
+internal fun DriveServices.scheduleBackupWatcher(connection: Connection, replace: Boolean = true) {
+    val name = backupWorkName(connection.accountKey)
+    val watchConstraints = Constraints.Builder()
+        .setRequiredNetworkType(NetworkType.UNMETERED)
+        .addContentUriTrigger(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true)
+        .addContentUriTrigger(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true)
+        .setTriggerContentUpdateDelay(15, TimeUnit.SECONDS)
+        .setTriggerContentMaxDelay(5, TimeUnit.MINUTES)
+        .build()
+    val request = OneTimeWorkRequestBuilder<CameraBackupWorker>()
+        .setConstraints(watchConstraints)
+        .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+        .setInputData(workDataOf("account" to connection.accountKey))
+        .build()
+    val policy = if (replace) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP
+    work.enqueueUniqueWork("$name-watch", policy, request)
 }
 
 internal fun DriveServices.stopBackup(account: String) {
     val name = backupWorkName(account)
     work.cancelUniqueWork(name)
     work.cancelUniqueWork("$name-now")
+    work.cancelUniqueWork("$name-watch")
 }
 
 private fun backupWorkName(account: String) = "camera-backup-$account"
@@ -296,8 +381,29 @@ internal class BackupStore(context: Context) {
     fun uploaded(account: String, hash: String): Boolean = prefs.contains("hash:$account:$hash")
 
     @Synchronized
+    fun uploadedMedia(account: String, uri: Uri, size: Long, modified: Long): Boolean {
+        if (size < 0L || modified <= 0L) return false
+        val cached = prefs.getString("media:$account:$uri", null) ?: return false
+        val prefix = "$size:$modified:"
+        if (!cached.startsWith(prefix)) return false
+        val hash = cached.removePrefix(prefix)
+        return hash.isNotEmpty() && uploaded(account, hash)
+    }
+
+    @Synchronized
     fun record(account: String, hash: String) {
         if (!prefs.edit().putBoolean("hash:$account:$hash", true).commit()) {
+            throw IOException("Camera backup history could not be saved.")
+        }
+    }
+
+    @Synchronized
+    fun recordMedia(account: String, uri: Uri, size: Long, modified: Long, hash: String) {
+        val editor = prefs.edit().putBoolean("hash:$account:$hash", true)
+        if (size >= 0L && modified > 0L) {
+            editor.putString("media:$account:$uri", "$size:$modified:$hash")
+        }
+        if (!editor.commit()) {
             throw IOException("Camera backup history could not be saved.")
         }
     }
@@ -305,6 +411,14 @@ internal class BackupStore(context: Context) {
 
 internal class CameraBackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     private val drive = context.drive
+
+    override suspend fun getForegroundInfo(): ForegroundInfo = BackgroundNotifications.foregroundInfo(
+        context = applicationContext,
+        notificationId = BackgroundNotifications.NOTIFICATION_ID_CAMERA_BACKUP,
+        title = "Camera backup",
+        text = "Checking for new photos and videos…",
+        indeterminate = true,
+    )
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val account = inputData.getString("account") ?: return@withContext Result.failure()
@@ -317,18 +431,41 @@ internal class CameraBackupWorker(context: Context, params: WorkerParameters) : 
             return@withContext Result.success()
         }
         if (drive.network.current() != NetworkState.Connected) return@withContext Result.retry()
+        val throttler = NotificationThrottler()
         drive.backup.scanLock.withLock {
             try {
                 val repository = drive.repositories.open(connection)
-                val media = applicationContext.queryCameraMedia()
+                val allMedia = applicationContext.queryCameraMedia()
+                val pending = allMedia.filterNot { item ->
+                    drive.backup.uploadedMedia(account, item.uri, item.size, item.modified)
+                }
+                if (pending.isEmpty()) {
+                    drive.backup.update(account) { it.copy(message = "Up to date") }
+                    if (drive.backup.states.value[account]?.enabled == true) {
+                        drive.scheduleBackupWatcher(connection, replace = true)
+                    }
+                    return@withLock Result.success()
+                }
+                val totalPending = pending.size
+                trySetForeground(
+                    BackgroundNotifications.foregroundInfo(
+                        context = applicationContext,
+                        notificationId = BackgroundNotifications.NOTIFICATION_ID_CAMERA_BACKUP,
+                        title = "Backing up camera",
+                        text = "0 of $totalPending items",
+                        progress = 0,
+                        max = totalPending,
+                    ),
+                )
                 val siblingsLock = Mutex()
                 var siblings: MutableList<DriveItem>? = null
+                val processed = AtomicInteger(0)
                 val uploaded = AtomicInteger(0)
                 val unreadable = AtomicInteger(0)
                 val disconnected = AtomicBoolean(false)
 
                 coroutineScope {
-                    media.map { item ->
+                    pending.map { item ->
                         async(Dispatchers.IO) {
                             drive.transfersCoordinator.uploadPermits.withPermit {
                                 ensureActive()
@@ -339,12 +476,15 @@ internal class CameraBackupWorker(context: Context, params: WorkerParameters) : 
                                 try {
                                     applicationContext.withStagedUpload(item.uri, item.mime) { source ->
                                         val hash = source.digest.hex
-                                        if (drive.backup.uploaded(account, hash)) return@withStagedUpload
+                                        if (drive.backup.uploaded(account, hash)) {
+                                            drive.backup.recordMedia(account, item.uri, item.size, item.modified, hash)
+                                            return@withStagedUpload
+                                        }
                                         val snapshot = siblingsLock.withLock {
                                             val entries = siblings ?: cameraFolder(repository).toMutableList()
                                                 .also { siblings = it }
                                             if (entries.any { it.sha256.equals(hash, ignoreCase = true) }) {
-                                                drive.backup.record(account, hash)
+                                                drive.backup.recordMedia(account, item.uri, item.size, item.modified, hash)
                                                 return@withLock null
                                             }
                                             entries.toList()
@@ -366,13 +506,25 @@ internal class CameraBackupWorker(context: Context, params: WorkerParameters) : 
                                         siblingsLock.withLock {
                                             siblings?.add(itemUploaded)
                                         }
-                                        drive.backup.record(account, hash)
+                                        drive.backup.recordMedia(account, item.uri, item.size, item.modified, hash)
                                         uploaded.incrementAndGet()
                                     }
                                 } catch (_: IOException) {
                                     unreadable.incrementAndGet()
                                 } catch (_: IllegalArgumentException) {
                                     unreadable.incrementAndGet()
+                                } finally {
+                                    val done = processed.incrementAndGet()
+                                    if (throttler.shouldPost()) {
+                                        BackgroundNotifications.updateIfPermitted(
+                                            context = applicationContext,
+                                            notificationId = BackgroundNotifications.NOTIFICATION_ID_CAMERA_BACKUP,
+                                            title = "Backing up camera",
+                                            text = "$done of $totalPending items (${uploaded.get()} uploaded)",
+                                            progress = done,
+                                            max = totalPending,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -383,12 +535,22 @@ internal class CameraBackupWorker(context: Context, params: WorkerParameters) : 
                 val unreadCount = unreadable.get()
                 val result = "$upCount new uploads" + if (unreadCount > 0) " · $unreadCount unreadable files" else ""
                 drive.backup.update(account) { it.copy(message = result) }
+                if (drive.backup.states.value[account]?.enabled == true) {
+                    drive.scheduleBackupWatcher(connection, replace = true)
+                }
                 Result.success()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                drive.backup.update(account) { it.copy(message = failure.message ?: "Camera backup failed.") }
-                if (failure is DriveFailure && failure.retryable) Result.retry() else Result.success()
+                val connected = drive.network.current() == NetworkState.Connected
+                val willRetry = shouldRetryBackgroundFailure(failure, connected, runAttemptCount)
+                val msg = if (willRetry) {
+                    if (connected) "Interrupted — retrying in background…" else "Waiting for Tailscale"
+                } else {
+                    failure.message ?: "Camera backup failed."
+                }
+                drive.backup.update(account) { it.copy(message = msg) }
+                if (willRetry) Result.retry() else Result.success()
             }
         }
     }
@@ -406,7 +568,13 @@ internal class CameraBackupWorker(context: Context, params: WorkerParameters) : 
 internal const val CAMERA_BACKUP_FOLDER = "Camera Uploads"
 internal const val FREE_UP_DELETE_BATCH_SIZE = 200
 
-internal data class CameraMedia(val uri: Uri, val name: String, val mime: String?, val modified: Long)
+internal data class CameraMedia(
+    val uri: Uri,
+    val name: String,
+    val mime: String?,
+    val modified: Long,
+    val size: Long = -1L,
+)
 
 internal data class VerifiedMediaCandidate(
     val uri: Uri,
@@ -449,15 +617,27 @@ internal fun Context.queryCameraMedia(): List<CameraMedia> = buildList {
     val path = if (Build.VERSION.SDK_INT >= 29) MediaStore.MediaColumns.RELATIVE_PATH else "_data"
     val selection = if (Build.VERSION.SDK_INT >= 29) "$path = ?" else "$path LIKE ?"
     val arguments = arrayOf(if (Build.VERSION.SDK_INT >= 29) "DCIM/Camera/" else "%/DCIM/Camera/%")
-    val columns = arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME,
-        MediaStore.MediaColumns.MIME_TYPE, MediaStore.MediaColumns.DATE_MODIFIED)
+    val columns = arrayOf(
+        MediaStore.MediaColumns._ID,
+        MediaStore.MediaColumns.DISPLAY_NAME,
+        MediaStore.MediaColumns.MIME_TYPE,
+        MediaStore.MediaColumns.DATE_MODIFIED,
+        MediaStore.MediaColumns.SIZE,
+    )
     val collections = listOf(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
     for (collection in collections) {
         resolver.query(collection, columns, selection, arguments, "${MediaStore.MediaColumns._ID} ASC")?.use { rows ->
             while (rows.moveToNext()) {
                 val name = rows.getString(1) ?: continue
-                add(CameraMedia(ContentUris.withAppendedId(collection, rows.getLong(0)), name,
-                    rows.getString(2), rows.getLong(3)))
+                add(
+                    CameraMedia(
+                        uri = ContentUris.withAppendedId(collection, rows.getLong(0)),
+                        name = name,
+                        mime = rows.getString(2),
+                        modified = rows.getLong(3),
+                        size = if (rows.isNull(4)) -1L else rows.getLong(4),
+                    ),
+                )
             }
         }
     }

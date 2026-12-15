@@ -1,5 +1,6 @@
 package com.taildrive.android
 
+import android.Manifest
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ClipData
@@ -9,6 +10,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -95,15 +97,19 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
     val state by model.state.collectAsStateWithLifecycle()
     val network by model.network.collectAsStateWithLifecycle()
     val transfers by model.transfers.collectAsStateWithLifecycle()
+    val offlinePins by model.offlinePins.collectAsStateWithLifecycle()
     val backups by model.backups.collectAsStateWithLifecycle()
     val offlineIndices by model.offlineIndices.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
     val account = state.connection?.accountKey
     val accountTransfers = transfers.filter { it.account == account }
+    val accountOfflinePins = offlinePins.filter { it.account == account }
     val backup = backups[account] ?: BackupStatus()
     val offlineIndex = offlineIndices[account] ?: OfflineIndex()
     val online = network == NetworkState.Connected && state.folderError == null
+    var batteryUnrestricted by remember { mutableStateOf(context.isIgnoringBatteryOptimizations()) }
+    var promptedNotifications by rememberSaveable { mutableStateOf(false) }
     var search by rememberSaveable { mutableStateOf(false) }
     var fabOpen by remember { mutableStateOf(false) }
     var folderDialog by rememberSaveable { mutableStateOf(false) }
@@ -114,14 +120,28 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
     var pendingCameraAction by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingDeleteCount by rememberSaveable { mutableStateOf(0) }
     var pendingDeleteBytes by rememberSaveable { mutableStateOf(0L) }
+    val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    fun requestNotificationsOnce() {
+        if (Build.VERSION.SDK_INT >= 33 && !promptedNotifications && !context.hasNotificationPermission()) {
+            promptedNotifications = true
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
     val openFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        if (uris.isNotEmpty()) model.queueUploads(uris, uploadParent)
+        if (uris.isNotEmpty()) {
+            requestNotificationsOnce()
+            model.queueUploads(uris, uploadParent)
+        }
     }
     val saveFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         val selected = state.actionSheetItem?.takeIf { it.id == downloadId }
             ?: state.viewer?.items?.firstOrNull { it.id == downloadId }
             ?: state.files.firstOrNull { it.id == downloadId }
-        if (uri != null && selected != null) model.queueDownload(uri, selected)
+        if (uri != null && selected != null) {
+            requestNotificationsOnce()
+            model.queueDownload(uri, selected)
+        }
         downloadId = null
     }
     val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -129,7 +149,10 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
         pendingCameraAction = null
         if (action != null && context.hasCameraPermissions()) {
             when (action) {
-                "backup" -> model.backup(true)
+                "backup" -> {
+                    requestNotificationsOnce()
+                    model.backup(true)
+                }
                 "freeUp" -> model.scanFreeUpSpace()
             }
         } else if (action != null) {
@@ -160,6 +183,27 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
         } catch (_: ActivityNotFoundException) {
             model.notify("No browser found to open $url")
         }
+    }
+
+    fun openBatterySettings() {
+        val batteryIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+        val appDetailsIntent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", context.packageName, null),
+        )
+        try {
+            context.startActivity(batteryIntent)
+        } catch (_: ActivityNotFoundException) {
+            runCatching { context.startActivity(appDetailsIntent) }
+                .onFailure { model.notify("Open Android Settings → Apps → TailDrive → Battery to allow unrestricted background usage.") }
+        }
+    }
+
+    fun toggleOffline(item: DriveItem) {
+        if (!offlineIndex.isPinned(item) && item.path !in state.pinningPaths) {
+            requestNotificationsOnce()
+        }
+        model.toggleOfflinePin(item)
     }
 
     fun upload() {
@@ -193,6 +237,7 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
         }
     }
     LifecycleResumeEffect(model) {
+        batteryUnrestricted = context.isIgnoringBatteryOptimizations()
         model.onResume()
         onPauseOrDispose {}
     }
@@ -314,7 +359,16 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
             Box(Modifier.fillMaxSize().padding(padding)) {
                 when {
                     state.initializing -> CircularProgressIndicator(Modifier.size(28.dp).align(Alignment.Center))
-                    state.showSetup -> SetupPane(state, network, model::connect, ::openTailscale, model::checkForUpdates, ::openUrl)
+                    state.showSetup -> SetupPane(
+                        state = state,
+                        network = network,
+                        batteryUnrestricted = batteryUnrestricted,
+                        connect = model::connect,
+                        openTailscale = ::openTailscale,
+                        openBatterySettings = ::openBatterySettings,
+                        checkForUpdates = model::checkForUpdates,
+                        openUrl = ::openUrl,
+                    )
                     else -> Column(Modifier.fillMaxSize()) {
                         if (network != NetworkState.Connected) {
                             NetworkBanner(network, model::refresh, ::openTailscale)
@@ -341,15 +395,22 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
                                 freeUp = state.freeUp,
                                 network = network,
                                 permitted = context.hasCameraPermissions(),
+                                batteryUnrestricted = batteryUnrestricted,
+                                openBatterySettings = ::openBatterySettings,
                                 toggle = { enabled ->
                                     if (enabled && !context.hasCameraPermissions()) {
                                         pendingCameraAction = "backup"
                                         permissions.launch(cameraPermissionRequest())
-                                    } else model.backup(enabled)
+                                    } else {
+                                        if (enabled) requestNotificationsOnce()
+                                        model.backup(enabled)
+                                    }
                                 },
                                 run = {
-                                    if (context.hasCameraPermissions()) model.backup(true)
-                                    else {
+                                    if (context.hasCameraPermissions()) {
+                                        requestNotificationsOnce()
+                                        model.backup(true)
+                                    } else {
                                         pendingCameraAction = "backup"
                                         permissions.launch(cameraPermissionRequest())
                                     }
@@ -362,7 +423,15 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
                                     }
                                 },
                             )
-                            DriveTab.Transfers -> TransfersPane(accountTransfers, model::retry, model::dismiss)
+                            DriveTab.Transfers -> TransfersPane(
+                                entries = accountTransfers,
+                                offlinePins = accountOfflinePins,
+                                retry = model::retry,
+                                dismiss = model::dismiss,
+                                retryPin = model::retryOfflinePin,
+                                cancelPin = model::cancelOfflinePin,
+                                dismissPin = model::dismissOfflinePin,
+                            )
                         }
                     }
                 }
@@ -382,7 +451,7 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
                     onLoadThumbnail = model::loadThumbnailBitmap,
                     onResolveStreamUri = model::resolveStreamUri,
                     onResolveLocalFile = model::resolveLocalFile,
-                    onToggleOffline = model::toggleOfflinePin,
+                    onToggleOffline = ::toggleOffline,
                     onOpenWith = model::openWithExternalApp,
                     onDownload = ::download,
                     onShare = model::share,
@@ -395,13 +464,15 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
 
     if (!state.showSetup) {
         state.actionSheetItem?.let { item ->
+            val activePinJob = accountOfflinePins.firstOrNull { it.path == item.path && it.active }
             FileActionSheet(
                 item = item,
                 isPinned = offlineIndex.isPinned(item),
                 isPinning = item.path in state.pinningPaths,
+                pinJob = activePinJob,
                 online = online,
                 dismiss = model::dismissActionSheet,
-                onToggleOffline = model::toggleOfflinePin,
+                onToggleOffline = ::toggleOffline,
                 onOpenWith = model::openWithExternalApp,
                 onDownload = ::download,
                 onShare = model::share,

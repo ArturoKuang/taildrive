@@ -12,7 +12,7 @@ use std::{
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
 use taildrive_core::{
-    client::{ClientError, Response, TailDriveClient, retry},
+    client::{ClientError, RETRY_BACKOFF, Response, TailDriveClient},
     hash::Sha256Hasher,
 };
 use tokio::{
@@ -378,78 +378,32 @@ async fn download_parallel_striped(
         handles.push(tokio::spawn(async move {
             if let Some((resp, first_permit)) = first {
                 let (start, end) = stripes[0];
-                let bytes = drain_stripe(resp, (end - start) as usize, &state).await;
+                let res = fetch_and_drain_stripe(&client, &remote, &etag, start, end, Some(resp), &state).await;
                 drop(first_permit);
-                let bytes = bytes.inspect_err(|_| state.abort())?;
+                let Some(bytes) = res.inspect_err(|_| state.abort())? else { return Ok(()); };
                 if write_tx.send((0, start, bytes)).await.is_err() {
                     state.abort();
-                    return Err(FfiError::Io {
-                        message: "download disk writer closed".into(),
-                    });
+                    return Err(FfiError::Io { message: "download disk writer closed".into() });
                 }
             }
 
             loop {
-                if state.cancelled.load(Ordering::Acquire) {
-                    return Err(FfiError::Cancelled);
-                }
-                if state.aborted.load(Ordering::Acquire)
-                    || next_idx.load(Ordering::Relaxed) >= stripes.len()
-                {
+                if state.cancelled.load(Ordering::Acquire) { return Err(FfiError::Cancelled); }
+                if state.aborted.load(Ordering::Acquire) || next_idx.load(Ordering::Relaxed) >= stripes.len() {
                     return Ok(());
                 }
                 let Some(stripe_permit) = acquire_transfer_permit(
-                    &permits,
-                    &state.cancelled,
-                    Some(&state.aborted),
-                    &state.stop_notify,
-                )
-                .await?
-                else {
-                    return Ok(());
-                };
+                    &permits, &state.cancelled, Some(&state.aborted), &state.stop_notify,
+                ).await? else { return Ok(()); };
                 let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                if idx >= stripes.len() {
-                    return Ok(());
-                }
+                if idx >= stripes.len() { return Ok(()); }
                 let (start, end) = stripes[idx];
-                let range_hdr = format!("bytes={start}-{}", end - 1);
-                let resp = retry(|| {
-                    let client = client.clone();
-                    let remote = remote.clone();
-                    let range_hdr = range_hdr.clone();
-                    let etag = etag.clone();
-                    let state = state.clone();
-                    async move {
-                        if state.cancelled.load(Ordering::Acquire)
-                            || state.aborted.load(Ordering::Acquire)
-                        {
-                            return Err(ClientError::InvalidBaseUrl);
-                        }
-                        client.download_if_range(&remote, &range_hdr, &etag).await
-                    }
-                })
-                .await;
-
-                if state.cancelled.load(Ordering::Acquire) {
-                    return Err(FfiError::Cancelled);
-                }
-                if state.aborted.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-                let resp = resp.map_err(FfiError::from).inspect_err(|_| state.abort())?;
-                if resp.status().as_u16() != 206 {
-                    state.mark_mutated();
-                    return Ok(());
-                }
-                let bytes = drain_stripe(resp, (end - start) as usize, &state).await;
+                let res = fetch_and_drain_stripe(&client, &remote, &etag, start, end, None, &state).await;
                 drop(stripe_permit);
-                let bytes = bytes.inspect_err(|_| state.abort())?;
+                let Some(bytes) = res.inspect_err(|_| state.abort())? else { return Ok(()); };
                 if write_tx.send((idx, start, bytes)).await.is_err() {
                     state.abort();
-                    return Err(FfiError::Io {
-                        message: "download disk writer closed".into(),
-                    });
+                    return Err(FfiError::Io { message: "download disk writer closed".into() });
                 }
             }
         }));
@@ -514,6 +468,52 @@ async fn download_parallel_striped(
 }
 
 #[cfg(unix)]
+async fn fetch_and_drain_stripe(
+    client: &TailDriveClient,
+    remote: &str,
+    etag: &str,
+    start: u64,
+    end: u64,
+    mut initial: Option<Response>,
+    state: &DownloadState,
+) -> Result<Option<Bytes>, FfiError> {
+    let range_hdr = format!("bytes={start}-{}", end - 1);
+    let expected_len = (end - start) as usize;
+    let mut attempt = 0usize;
+    loop {
+        if state.cancelled.load(Ordering::Acquire) { return Err(FfiError::Cancelled); }
+        if state.aborted.load(Ordering::Acquire) { return Ok(None); }
+        let resp = match initial.take() {
+            Some(resp) => Ok(resp),
+            None => client.download_if_range(remote, &range_hdr, etag).await.map_err(FfiError::from),
+        };
+        let outcome = match resp {
+            Ok(resp) if resp.status().as_u16() != 206 => {
+                state.mark_mutated();
+                return Ok(None);
+            }
+            Ok(resp) => drain_stripe(resp, expected_len, state).await,
+            Err(err) => Err(err),
+        };
+        match outcome {
+            Ok(bytes) => return Ok(Some(bytes)),
+            Err(err)
+                if matches!(err, FfiError::Transport { retryable: true, .. } | FfiError::Http { retryable: true, .. })
+                    && attempt < RETRY_BACKOFF.len() =>
+            {
+                let delay = RETRY_BACKOFF[attempt];
+                attempt += 1;
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = state.stop_notify.notified() => {}
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[cfg(unix)]
 async fn drain_stripe(
     resp: Response,
     expected_len: usize,
@@ -521,24 +521,30 @@ async fn drain_stripe(
 ) -> Result<Bytes, FfiError> {
     let mut buf = BytesMut::with_capacity(expected_len);
     let mut stream = resp.bytes_stream();
+    let mut attempt_received = 0u64;
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(ClientError::from)?;
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(err) => {
+                if attempt_received > 0 {
+                    let _ = state.received.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                        Some(cur.saturating_sub(attempt_received))
+                    });
+                }
+                return Err(ClientError::from(err).into());
+            }
+        };
+        let len = chunk.len() as u64;
         buf.extend_from_slice(&chunk);
-        let done =
-            state.received.fetch_add(chunk.len() as u64, Ordering::Relaxed) + chunk.len() as u64;
-        if state
-            .observer
-            .as_deref()
-            .is_some_and(|obs| !obs.progress(done.min(state.total), state.total))
-        {
+        attempt_received += len;
+        let done = state.received.fetch_add(len, Ordering::Relaxed) + len;
+        if state.observer.as_deref().is_some_and(|obs| !obs.progress(done.min(state.total), state.total)) {
             state.cancel();
             return Err(FfiError::Cancelled);
         }
     }
     if buf.len() != expected_len {
-        return Err(FfiError::Integrity {
-            message: "partial download stripe length mismatch".into(),
-        });
+        return Err(FfiError::Integrity { message: "partial download stripe length mismatch".into() });
     }
     Ok(buf.freeze())
 }
@@ -725,5 +731,66 @@ mod tests {
         assert!(matches!(err, FfiError::Cancelled));
         assert!(!dest3.exists());
         assert_eq!(permits.available_permits(), 8);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_striped_download_recovers_from_mid_body_truncation() {
+        let size = 5 * 1024 * 1024 + 97;
+        let payload: Arc<Vec<u8>> = Arc::new((0..size).map(|i| ((i * 19) % 251) as u8).collect());
+        let sha = sha256_hex(payload.as_slice());
+        let etag = format!("\"{sha}\"");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let truncated_once = Arc::new(AtomicBool::new(false));
+        let server_payload = payload.clone();
+        let flag = truncated_once.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let payload = server_payload.clone();
+                let sha = sha.clone();
+                let etag = etag.clone();
+                let flag = flag.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = sock.read(&mut buf).await else { return };
+                    if n == 0 { return }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let range = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .and_then(|l| l.split_once(':'))
+                        .map(|(_, v)| v.trim().to_owned())
+                        .unwrap();
+                    let (s, e) = range.strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                    let start: usize = s.parse().unwrap();
+                    let end: usize = e.parse::<usize>().unwrap().min(payload.len() - 1);
+                    let slice = &payload[start..=end];
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nETag: {etag}\r\nX-Content-SHA256: {sha}\r\nConnection: close\r\n\r\n",
+                        slice.len(),
+                        payload.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    // Truncate stripe 1 once mid-body to simulate a background socket reset.
+                    if start > 0 && !flag.swap(true, Ordering::SeqCst) {
+                        let _ = sock.write_all(&slice[..4096]).await;
+                        return;
+                    }
+                    let _ = sock.write_all(slice).await;
+                });
+            }
+        });
+
+        let client = TailDriveClient::new(&format!("http://{addr}"), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("recovered.bin");
+        let permits = Arc::new(Semaphore::new(8));
+        download(&client, "recovered.bin", &dest, None, &permits)
+            .await
+            .unwrap();
+        assert!(truncated_once.load(Ordering::SeqCst));
+        assert_eq!(std::fs::read(&dest).unwrap(), *payload);
     }
 }

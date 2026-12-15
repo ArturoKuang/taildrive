@@ -27,10 +27,13 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -44,6 +47,7 @@ internal val Context.drive: DriveServices
     get() = (applicationContext as TailDriveApplication).drive
 
 internal class DriveServices(val context: Context) {
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val credentials = CredentialStore(context)
     val network = TailnetMonitor(context)
     val ffiClients = FfiClientCache(context)
@@ -52,12 +56,43 @@ internal class DriveServices(val context: Context) {
     val backup = BackupStore(context)
     val cache = DirectoryCache(context)
     val offline = OfflineStore(context)
+    val offlinePins = OfflinePinStore(context)
     val mediaCache = MediaCache(context)
     val uiPrefs = BrowserPreferences(context)
     val work by lazy { WorkManager.getInstance(context) }
     val transfersCoordinator = TransferCoordinator()
 
+    init {
+        BackgroundNotifications.ensureChannel(context)
+        appScope.launch {
+            var previous = network.state.value
+            network.state.collect { status ->
+                if (status != previous) {
+                    if (status == NetworkState.Connected) {
+                        runCatching { activeConnection() }.getOrNull()?.let { connection ->
+                            resumePendingWork(connection, reconnecting = true)
+                        }
+                    }
+                    previous = status
+                }
+            }
+        }
+    }
+
     suspend fun activeConnection(): Connection? = withContext(Dispatchers.IO) { credentials.load() }
+
+    fun resumePendingWork(connection: Connection, reconnecting: Boolean = false) {
+        val account = connection.accountKey
+        transfers.entries.value.filter { it.account == account && it.pending }.forEach {
+            schedule(it, replace = reconnecting && it.phase == TransferPhase.Queued)
+        }
+        offlinePins.jobs.value.filter { it.account == account && it.active }.forEach {
+            scheduleOfflinePin(it, replace = reconnecting && it.phase == OfflinePinPhase.Queued)
+        }
+        if (backup.states.value[account]?.enabled == true) {
+            scheduleBackup(connection, runNow = false)
+        }
+    }
 }
 
 // TailDriveFfiClient methods block on a multi-thread Tokio runtime, so calls from
