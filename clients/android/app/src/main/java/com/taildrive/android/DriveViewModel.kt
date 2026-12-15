@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -80,7 +81,7 @@ internal data class BrowserState(
 
 internal class DriveViewModel(application: Application) : AndroidViewModel(application) {
     private val drive = application.drive
-    private val mutable = MutableStateFlow(BrowserState())
+    private val mutable = MutableStateFlow(BrowserState(gridView = drive.uiPrefs.gridView))
     val state = mutable.asStateFlow()
     val network = drive.network.state
     val transfers = drive.transfers.entries
@@ -160,7 +161,12 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                 if (previous != null && previous.accountKey != connection.accountKey) {
                     drive.stopBackup(previous.accountKey)
                 }
-                mutable.value = BrowserState(initializing = false, connection = connection, health = health)
+                mutable.value = BrowserState(
+                    initializing = false,
+                    connection = connection,
+                    health = health,
+                    gridView = drive.uiPrefs.gridView,
+                )
                 resumeWork(connection)
                 refresh()
             } catch (cancelled: CancellationException) {
@@ -195,7 +201,10 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
     fun query(query: String) { mutable.update { it.copy(query = query) } }
     fun sort(sort: FileSort) { mutable.update { it.copy(sort = sort) } }
     fun filter(filter: FilesFilter) { mutable.update { it.copy(filter = filter) } }
-    fun toggleGridView() { mutable.update { it.copy(gridView = !it.gridView) } }
+    fun toggleGridView() {
+        val next = mutable.updateAndGet { it.copy(gridView = !it.gridView) }.gridView
+        drive.uiPrefs.gridView = next
+    }
 
     fun folder(path: String) {
         mutable.update {

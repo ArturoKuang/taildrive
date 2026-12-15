@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -52,6 +53,7 @@ internal class DriveServices(val context: Context) {
     val cache = DirectoryCache(context)
     val offline = OfflineStore(context)
     val mediaCache = MediaCache(context)
+    val uiPrefs = BrowserPreferences(context)
     val work by lazy { WorkManager.getInstance(context) }
     val transfersCoordinator = TransferCoordinator()
 
@@ -325,6 +327,21 @@ internal class DirectoryCache(context: Context) {
 
     private fun key(connection: Connection, path: String) =
         "${connection.accountKey}:${sha256(path.byteInputStream()).hex}"
+}
+
+internal class BrowserPreferences(private val prefs: SharedPreferences) {
+    constructor(context: Context) : this(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+
+    var gridView: Boolean
+        get() = prefs.getBoolean(KEY_GRID_VIEW, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_GRID_VIEW, value).apply()
+        }
+
+    private companion object {
+        const val PREFS_NAME = "browser-ui"
+        const val KEY_GRID_VIEW = "grid_view"
+    }
 }
 
 internal data class DocumentInfo(val name: String, val mime: String?, val size: Long)
