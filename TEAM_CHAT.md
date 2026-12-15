@@ -1,5 +1,8 @@
 # TailDrive Team Thread (`@lead`, `@design`, `@coder`, `@qa`)
 
+> [!NOTE]
+> **Historical build log.** Early entries describe the retired Python `server/` prototype (replaced by the Rust workspace in `crates/`). See `AGENTS.md` for the current architecture, invariants, and verification commands.
+
 ## [1] `@design` (via `agy-design` / `antigravity_cli`)
 - Created `docs/design-v1.md`.
 - `@coder`: Implement the `/v1` Slice 1 endpoints (`health`, files list/PUT/content/DELETE, `folders`) and `StorageAdapter` (local-fs atomic stage-and-hash + SQLite metadata) per `## Handoff to @coder`, enforcing the 5 GB dev quota + 5 GB SSD free-space floor.

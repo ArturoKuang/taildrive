@@ -41,7 +41,7 @@ jobs:
           TLC_META_ROOT: ${{ runner.temp }}
           FORMAL_REPORT_DIR: ${{ runner.temp }}/formal-reports
         run: |
-          chmod +x scripts/formal-verify.sh scripts/static-analysis.sh scripts/code-quality.sh scripts/verify-harness-guard.sh scripts/check-formal-drift.sh
+          chmod +x scripts/formal-verify.sh scripts/static-analysis.sh scripts/code-quality.sh scripts/verify-harness-guard.sh scripts/check-formal-drift.sh scripts/verify-macos-extensions.sh scripts/verify-changed.sh
           ./scripts/formal-verify.sh --mode standard
 
       - name: Upload formal verification report

@@ -6,8 +6,10 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 chmod +x .githooks/pre-commit .githooks/pre-push \
-  scripts/static-analysis.sh scripts/verify-harness-guard.sh \
-  scripts/check-formal-drift.sh scripts/formal-verify.sh
+  scripts/static-analysis.sh scripts/code-quality.sh \
+  scripts/verify-harness-guard.sh scripts/check-formal-drift.sh \
+  scripts/formal-verify.sh scripts/verify-macos-extensions.sh \
+  scripts/verify-changed.sh
 
 git config core.hooksPath .githooks
 echo "Installed git hooks: core.hooksPath=$(git config --get core.hooksPath)"

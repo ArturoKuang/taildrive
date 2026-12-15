@@ -1,30 +1,113 @@
-# TailDrive Agent Guidelines
+# TailDrive Agent Contract (`AGENTS.md`)
 
-## Default Delivery Workflow (Merge to `main`)
+Canonical, agent-agnostic engineering rules for TailDrive. Mechanical checks live in `scripts/code-quality.sh`, `scripts/static-analysis.sh`, `scripts/verify-macos-extensions.sh`, and `scripts/verify-harness-guard.sh` — this file covers only delivery workflow, architecture, and invariants that cannot be enforced purely by scripts.
 
-Paseo and parallel coding sessions run in isolated git worktrees. Unless the user explicitly asks to keep changes local, open a PR instead, or hold off on merging, **every completed code change (feature, bug fix, performance fix, or refactor) MUST be committed, rebased onto `origin/main`, and pushed to `origin/main` before finishing.**
+> `PROJECT_BRIEF.md` and `TEAM_CHAT.md` are historical build logs (they reference superseded `sqlx`, `rust-embed`, and a retired Python `server/`). Treat the code and this file as ground truth.
 
-Follow this checklist before ending a coding session:
+---
 
-1. **Verify affected components:**
-   - Rust (`crates/`): `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`
-   - macOS (`clients/macos/`): `(cd clients/macos && swift build && swift test)`
-   - Android (`clients/android/`): `(cd clients/android && ANDROID_HOME=/opt/homebrew/share/android-commandlinetools JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home gradle testDebugUnitTest assembleDebug)`
-   - Web (`web/`): `(cd web && npm run build)`
-   - Repo gates (when Rust/core/server/formal files change): `./scripts/static-analysis.sh` and `./scripts/code-quality.sh`
-2. **Stage only intended files:**
-   - Never stage or commit `paseo.json`, local build outputs, or scratch files.
-3. **Commit on your current worktree branch:**
-   - Use a concise conventional commit message (`feat(...)`, `fix(...)`, `perf(...)`, `chore(...)`).
-   - If `user.name` / `user.email` are not configured in git, pass `-c user.name="Arturo Kuang" -c user.email="17709843+ArturoKuang@users.noreply.github.com"` to `git commit` and `git rebase`.
-4. **Rebase onto `origin/main` and push directly:**
+## 1. Default Delivery Workflow (Merge to `main`)
+
+Paseo and parallel coding sessions run in isolated git worktrees. Unless the user explicitly asks to keep changes local, open a PR instead, or hold off on merging, **every completed code change (feature, bug fix, performance fix, or refactor) MUST be committed, rebased onto `origin/main`, and pushed to `origin/main` before finishing.** (Read-only questions and investigations with no code changes do not commit or push.)
+
+1. **Verify affected components** (prefer `./scripts/verify-changed.sh`, plus platform commands below).
+2. **Stage only intended files:** never stage or commit `paseo.json` (enforced by `scripts/static-analysis.sh`), local build outputs, or scratch files.
+3. **Commit on your current worktree branch** with a concise conventional commit message (`feat(...)`, `fix(...)`, `perf(...)`, `chore(...)`). If `user.name` / `user.email` are unset in git, pass `-c user.name="Arturo Kuang" -c user.email="17709843+ArturoKuang@users.noreply.github.com"` to `git commit` and `git rebase`.
+4. **Rebase onto `origin/main` and push directly via `HEAD:main`:**
    ```bash
    git fetch origin main
    git -c user.name="Arturo Kuang" -c user.email="17709843+ArturoKuang@users.noreply.github.com" rebase origin/main
    git push origin HEAD:main
    ```
    - Push via `HEAD:main` directly from your linked worktree; do **not** check out or touch local `main` in `/Users/arturo/Projects/taildrive` if it has local work.
-   - If a parallel session pushed first (non-fast-forward rejection) or a rebase resolved conflicts / picked up related changes, re-fetch, rebase cleanly, re-run affected tests, and push again.
-5. **Release awareness:**
-   - Every push to `main` (except changes matching only `**/*.md` or `docs/**`) triggers `.github/workflows/release-main.yml`, which runs formal verification, cuts a new GitHub release (macOS, Android APK, and server), updates `main-latest`, and auto-deploys the server on `macmini-ci`. Only push once tests and builds pass cleanly.
-   - Read-only questions and investigations with no code changes do not commit or push.
+   - If a parallel session pushed first (non-fast-forward rejection) or a rebase resolved conflicts / picked up related changes, re-fetch, rebase cleanly, re-run affected checks, and push again.
+5. **Release awareness (`macmini-ci`):** every push to `main` (except changes matching only `**/*.md` or `docs/**`) triggers `.github/workflows/release-main.yml`, which runs formal verification, cuts a GitHub release (macOS, Android APK, server), updates `main-latest`, and **restarts live `com.local.taildrive-server` via `launchctl kickstart -k`**. Only push once tests and builds pass cleanly.
+
+---
+
+## 2. Ground-Truth Monorepo Map
+
+- `crates/taildrive-core/` — Shared domain models, NFC path safety (`path.rs`), streaming SHA-256 (`hash.rs`), `/v1` HTTP client (`client.rs`), release update verifier (`update.rs`), and Kani CBMC proofs (`kani_proofs.rs`).
+- `crates/taildrive-server/` — `axum` + `tokio` + bundled `rusqlite` + OpenDAL (`local-fs` & Garage `s3`), serving `web/dist` at runtime via `TAILDRIVE_WEB_DIR` (`ServeDir`). Hosts 4 subsystems:
+  1. `/v1` Drive storage, fast tree + `change_seq` (`tree.rs`), resumable `/v1/uploads`, expiring `/v1/shares`, and `/v1/files/sync-mode` (`api.rs`, `drive.rs`, `db.rs`, `sync_mode.rs`, `storage/`).
+  2. `/v1/reader` isolated Reader Sync protocol using its own `reader.db` (`reader/{mod,wire,store,blobs,error}.rs`, spec in `docs/reader-sync/SYNC_SPEC.md`).
+  3. Streaming block cache, media tickets, and thumbnails (`content.rs`, `stream_engine.rs`, `stream_cache.rs`, `media_ticket.rs`, `thumbnails.rs` + macOS helper `scripts/taildrive-media-thumb.swift`).
+  4. Signed continuous update serving & CLI signing (`api.rs`, `update_cli.rs`).
+- `crates/taildrive-ffi/` — UniFFI `0.32.2` Rust core (`staticlib` + `cdylib`) shared by macOS and Android, including `plan_folder_sync` (`sync.rs`) and full-duplex parallel transfer engine (`transfer.rs`, `download.rs`).
+- `web/` — React 19 + TypeScript + Vite Web UI with deterministic `?ui_fixture=1` state harness (`web/src/lib/uiFixture.ts`).
+- `clients/macos/` — SwiftUI menu-bar app (`TailDriveApp`) + `TailDriveSyncKit` statically linked to `libtaildrive_ffi.a`, **plus 3 standalone sandboxed App Extensions** (`ThumbnailExtension`, `PreviewExtension`, `FinderSyncExtension`) compiled outside `Package.swift` by `scripts/package-macos.sh`.
+- `clients/android/` — Kotlin + Jetpack Compose + WorkManager/foreground-service client (`BackgroundSync.kt`, `OfflineSyncEngine.kt`, `LocalMirrorAccess.kt` mirroring offline folders to `Documents/TailDrive`), using `NativeTailDriveRepository.kt` (`libtaildrive_ffi.so`) in production and `HttpTailDriveRepository.kt` (`MockWebServer`) for fast JVM unit tests.
+- `formal/` — Exhaustive TLA+/TLC specs + negative canaries (`formal/tla/*`, manifest in `formal/manifest.json`).
+
+---
+
+## 3. Fast Verification Entrypoints
+
+Prefer the change-aware router first (automatically handles SwiftPM stale-`libtaildrive_ffi.a` relinking, macOS `.appex` typechecks, Android `ANDROID_HOME`/`JAVA_HOME` + `--no-daemon`, `CARGO_TARGET_DIR`, and targeted formal models):
+
+```bash
+./scripts/verify-changed.sh              # auto-routes checks for working/staged/untracked changes
+./scripts/verify-changed.sh --dry-run    # preview planned checks
+./scripts/static-analysis.sh             # G0: rustfmt ratchet, clippy -D warnings, audit, shellcheck, actionlint, gitleaks, .appex typecheck, code-quality ratchet
+./scripts/code-quality.sh                # fast architectural & LOC/unwrap/any ratchet check (~1s)
+./scripts/verify-macos-extensions.sh     # standalone swiftc -typecheck for the 3 .appex targets + taildrive-media-thumb.swift
+./scripts/formal-verify.sh               # full G0 -> G1 (TLC + canaries) -> G1b (Kani) -> G2 (Rust harnesses + validate.py) -> G3 (anti-cheat/drift)
+```
+
+Direct platform commands when needed:
+- **Rust:** `cargo test --workspace --no-fail-fast` and `cargo clippy --workspace --all-targets -- -D warnings`
+- **UniFFI regeneration (ALWAYS use the script — never hand-edit generated Swift/Kotlin or call `uniffi-bindgen` directly; it applies a required Kotlin `FfiException.message` patch):** `./crates/taildrive-ffi/generate-bindings.sh`
+- **macOS SwiftPM (SwiftPM ignores `-Xlinker` static-lib mtimes — rebuild `taildrive-ffi` release and remove stale Swift test/app binaries first):** `cargo build --release -p taildrive-ffi && (cd clients/macos && swift build && swift test)`
+- **Web:** `(cd web && npm run typecheck && npm run build)`
+- **Android:** `(cd clients/android && ANDROID_HOME=/opt/homebrew/share/android-commandlinetools JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home gradle testDebugUnitTest assembleDebug --no-daemon)`
+- **Android native `.so`:** `./clients/android/scripts/build-android-rust.sh` (requires NDK `28.2.13676358` and `aarch64-linux-android` Rust target)
+
+Install repo git hooks once per clone/worktree: `./scripts/install-hooks.sh`.
+
+---
+
+## 4. Non-Negotiable Semantic Invariants
+
+1. **Auth & Error Envelope:** Loopback `Tailscale-User-Login` trusts only true TCP peer `ConnectInfo<SocketAddr>` (never `X-Forwarded-For`); Bearer tokens use constant-time SHA-256 comparison; `/v1/health` requires auth (`401`). All 4xx/5xx responses return `{ error: { code, message, retryable, details } }`.
+2. **Online-Only Delete Safety:** `DELETE /v1/files` blocks outdated clients lacking `X-TailDrive-Client-Capabilities: sync-mode-v1` from deleting any `online_only` file or folder containing `online_only` descendants. Any new client delete path must understand sync modes before declaring `sync-mode-v1`.
+3. **Paths, Quota & Disk Floor:** All drive paths pass through NFC canonicalization & traversal guards (`taildrive_core::path`). Uploads reserve capacity before staging, re-check quota and 5 GiB `free_floor_bytes` at commit, and release retired/failed blobs through `BlobRollback` / SQLite `garbage` GC. Reader `507 disk_full` gates only `Blobs::put`, never record pushes.
+4. **Full-Duplex Concurrency & Timeouts:** Keep upload and download semaphores independent (`12/12` desktop, `8/8` Android, 4x concurrent waves across macOS/Android/Web — never introduce a single lock across both directions). Preserve `COMPLETE_UPLOAD_MIN_READ_TIMEOUT = 600s`.
+5. **macOS Zero-Byte Placeholders & Cache Reset:** Online-only placeholders (`Placeholder.swift`) are 0-byte `<name>.taildrive` files with JSON in `com.taildrive.placeholder` xattr and JPEG preview in `com.taildrive.thumbnail` xattr (keep legacy v1 file-body read fallback). All 3 `.appex` targets run sandboxed (`com.apple.security.app-sandbox = true`, zero network, no `TailDriveFFI`/`TailDriveSyncKit`). Installing/testing extension changes requires `pluginkit` deduplication + `qlmanage -r` / `qlmanage -r cache` + restarting `TailDriveThumbnailExtension`, `ThumbnailsAgent`, and `iconservicesagent` (see `scripts/install-macos-app.sh`).
+6. **Ratchet Headroom Design Habit:** `.ci/quality-ratchet.json` has near-zero headroom (`rust_prod_files_over_600_loc = 2/2`, `drive.rs` near `688` max, `unwrap = 1/1`, `panic = 0/0`, `allow = 3/3`, `ts_any = 0/0`). Extract sibling submodules (like `sync_mode.rs`, `media_ticket.rs`, `tree.rs`) instead of growing files near 600 LOC, and place unit tests at the bottom under `#[cfg(test)]`.
+7. **Live Host Safety:** Never touch live `~/TailDrive`, `~/.taildrive/`, `/Volumes/T9/ci`, invoke `launchctl`, or run `deploy/*.sh` / `scripts/install-*.sh` without explicit user confirmation (test shell scripts with `bash -n` and `--dry-run`). Always bind local test servers to `127.0.0.1:0` so tests never collide with live `127.0.0.1:8787`.
+
+---
+
+## 5. Cross-Platform Contract Propagation Checklist
+
+When adding or changing a `/v1` endpoint, `FileItem`/`HealthResponse` field, or sync behavior, check every layer in order:
+1. `crates/taildrive-core/src/{models,client}.rs`
+2. `crates/taildrive-server/src/{api,db,sync_mode,drive,tree}.rs`
+3. `crates/taildrive-ffi/src/` -> run `./crates/taildrive-ffi/generate-bindings.sh`
+4. `web/src/types/api.ts`, `web/src/lib/api.ts`, and **`web/src/lib/uiFixture.ts`**
+5. `clients/macos/Sources/{TailDriveSyncKit,TailDriveApp}/` (+ `.appex` if placeholder/xattr format changed)
+6. `clients/android/app/src/main/java/.../NativeTailDriveRepository.kt` **and** JVM test mirror `clients/android/app/src/test/java/.../HttpTailDriveRepository.kt`
+
+---
+
+## 6. Formal Verification Trigger Map
+
+Whenever modifying any file in `formal/manifest.json` (`covered_files`), read `.agents/skills/formal-verify-taildrive/SKILL.md` (symlinked from `.cursor/skills/formal-verify-taildrive/SKILL.md`) and run `./scripts/check-formal-drift.sh` + targeted TLC:
+
+| Model (`--model <Name>`) | Covered Files | Rust Formal Harness |
+| --- | --- | --- |
+| `TailDriveQuotaStorage` | `crates/taildrive-server/src/{drive.rs,db.rs,storage/mod.rs}` | `formal_drive_quota` |
+| `TailDriveSync3Way` | `crates/taildrive-ffi/src/sync.rs`, `clients/macos/Sources/TailDriveSyncKit/{SyncWorker.swift,LocalMirror.swift}` | `formal_sync_3way` |
+| `ReaderSyncProtocol` | `docs/reader-sync/SYNC_SPEC.md`, `crates/taildrive-server/src/reader/{wire.rs,store.rs,blobs.rs}` | `formal_reader_sync` |
+| Kani (`cargo kani -p taildrive-core`) | `crates/taildrive-core/src/{path.rs,update.rs}` | `formal_properties` |
+
+- **Anti-cheat (enforced by G3):** Never add `#[ignore]`, `unsafe`, `allow(clippy::all)`, `kani::assume(false)`, or weaken invariants/canaries.
+- **Known audited real-code edge cases (do not mask in specs):** `DeleteRemote` unconditional `DELETE` race, new-file `PUT` without `If-None-Match`, `Blobs::put` per-SHA lock, and `reader/store.rs` fast-forward leaving `conflict_sides` unchanged.
+
+---
+
+## 7. Zero-Backend Web UI Verification (`?ui_fixture=1`)
+
+Verify Web UI states without starting `taildrive-server` or Garage S3:
+1. Run `(cd web && npm run dev)` and open `http://localhost:5173/?ui_fixture=1`.
+2. Switch states via `window.__SET_UI_STATE__(state)` across `'populated'`, `'empty'`, `'loading'`, `'error'`, `'offline'`, and `'extreme'` (long filenames & 21 GB sizes), in both light and dark themes (`document.documentElement.dataset.theme = 'dark' | 'light'`).

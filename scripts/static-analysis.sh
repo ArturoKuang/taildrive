@@ -62,6 +62,13 @@ else
   fi
 fi
 
+# 1b. Worktree hygiene: never stage or commit Paseo metadata (paseo.json)
+if git ls-files --error-unmatch paseo.json >/dev/null 2>&1 || { [[ "$STAGED_ONLY" -eq 1 ]] && has_staged_match '^paseo\.json$'; }; then
+  step_fail "paseo.json must never be staged or committed (run: git reset HEAD -- paseo.json)"
+else
+  step_ok "paseo.json is not tracked or staged"
+fi
+
 # 2. Secret scanning (gitleaks)
 if command -v gitleaks >/dev/null 2>&1; then
   if [[ "$STAGED_ONLY" -eq 1 ]]; then
@@ -96,7 +103,13 @@ if [[ "$STAGED_ONLY" -eq 1 ]]; then
     fi
   done
 else
-  for f in scripts/*.sh deploy/*.sh .githooks/*; do
+  for f in \
+    scripts/*.sh \
+    deploy/*.sh \
+    .githooks/* \
+    crates/taildrive-ffi/generate-bindings.sh \
+    clients/android/scripts/build-android-rust.sh
+  do
     [[ -f "$f" ]] && SHELL_TARGETS+=("$f")
   done
 fi
@@ -173,19 +186,31 @@ if [[ "$RUN_RUST" -eq 1 ]]; then
   fi
 
   if [[ ${#FMT_TARGETS[@]} -gt 0 ]]; then
-    if rustfmt --edition 2024 --check "${FMT_TARGETS[@]}"; then
-      step_ok "rustfmt --edition 2024 --check (${#FMT_TARGETS[@]} changed/formal Rust files)"
+    if command -v rustfmt >/dev/null 2>&1; then
+      if rustfmt --edition 2024 --check "${FMT_TARGETS[@]}"; then
+        step_ok "rustfmt --edition 2024 --check (${#FMT_TARGETS[@]} changed/formal Rust files)"
+      else
+        step_fail "rustfmt check failed on changed/formal Rust files (run: rustfmt --edition 2024 ${FMT_TARGETS[*]})"
+      fi
+    elif [[ "${CI:-}" == "true" ]]; then
+      step_fail "rustfmt is required in CI but not found on PATH"
     else
-      step_fail "rustfmt check failed on changed/formal Rust files (run: rustfmt --edition 2024 ${FMT_TARGETS[*]})"
+      step_warn "rustfmt not installed locally; skipping Rust formatting check (runs on macmini-ci)"
     fi
   else
     step_ok "rustfmt (no changed Rust files)"
   fi
 
-  if cargo clippy --workspace --all-targets -- -D warnings; then
-    step_ok "cargo clippy --workspace --all-targets -- -D warnings"
+  if command -v cargo >/dev/null 2>&1; then
+    if cargo clippy --workspace --all-targets -- -D warnings; then
+      step_ok "cargo clippy --workspace --all-targets -- -D warnings"
+    else
+      step_fail "cargo clippy reported warnings/errors"
+    fi
+  elif [[ "${CI:-}" == "true" ]]; then
+    step_fail "cargo is required in CI but not found on PATH"
   else
-    step_fail "cargo clippy reported warnings/errors"
+    step_warn "cargo not installed locally; skipping cargo clippy (runs on macmini-ci)"
   fi
 fi
 
@@ -198,7 +223,11 @@ if [[ "$RUN_AUDIT" -eq 1 && -f "Cargo.lock" ]]; then
   if command -v cargo-audit >/dev/null 2>&1; then
     AUDIT_DB="${CARGO_AUDIT_DB:-${CI_SSD_ROOT:-${RUNNER_TEMP:-/tmp}}/advisory-db}"
     mkdir -p "$(dirname "$AUDIT_DB")"
-    if cargo audit --db "$AUDIT_DB"; then
+    # macOS /tmp cleanup can prune .git/HEAD inside a cached advisory-db, causing git clone errors.
+    if [[ -d "$AUDIT_DB" && ! -f "$AUDIT_DB/.git/HEAD" && "$(basename "$AUDIT_DB")" == "advisory-db" ]]; then
+      rm -rf "$AUDIT_DB"
+    fi
+    if cargo-audit audit --db "$AUDIT_DB"; then
       step_ok "cargo audit (RustSec advisory scan)"
     else
       step_fail "cargo audit reported security vulnerabilities in Cargo.lock"
@@ -224,6 +253,29 @@ if [[ "$RUN_WEB" -eq 1 && -f "web/package.json" ]]; then
     fi
   else
     step_warn "web/node_modules not present; skipping web tsc (run: cd web && npm ci)"
+  fi
+fi
+
+# 6b. Standalone macOS App Extensions (.appex) & media-thumb Swift typecheck
+RUN_APPEX=0
+if [[ "$STAGED_ONLY" -eq 0 ]] || has_staged_match '^clients/macos/(ThumbnailExtension|PreviewExtension|FinderSyncExtension)/|^scripts/taildrive-media-thumb\.swift$'; then
+  RUN_APPEX=1
+fi
+if [[ "$RUN_APPEX" -eq 1 && "$(uname -s)" == "Darwin" && -f "$ROOT/scripts/verify-macos-extensions.sh" ]]; then
+  if bash "$ROOT/scripts/verify-macos-extensions.sh"; then
+    step_ok "macOS standalone Swift extensions & media-thumb typecheck"
+  else
+    step_fail "macOS standalone Swift extensions typecheck failed"
+  fi
+fi
+
+# 6c. Advisory UniFFI binding freshness guard (staged changes touching uniffi:: exports)
+if [[ "$STAGED_ONLY" -eq 1 ]] && has_staged_match '^crates/taildrive-ffi/src/.*\.rs$'; then
+  if git diff --cached -- crates/taildrive-ffi/src/ | grep -qE '^[+-].*uniffi::'; then
+    if ! has_staged_match '^clients/macos/Sources/TailDriveFFI/TailDriveFFI\.swift$' \
+       || ! has_staged_match '^clients/android/app/src/main/java/com/taildrive/ffi/taildrive_ffi\.kt$'; then
+      step_warn "staged crates/taildrive-ffi/src/ uniffi:: changes without regenerated Swift/Kotlin bindings (run: ./crates/taildrive-ffi/generate-bindings.sh)"
+    fi
   fi
 fi
 

@@ -1,5 +1,8 @@
 # TailDrive — Private Self-Hosted Cloud Storage Data Center (Rust)
 
+> [!NOTE]
+> **Historical Phase-0 brief.** Several details below are superseded (for example, `taildrive-server` uses bundled `rusqlite` rather than `sqlx`, serves `web/dist` at runtime via `TAILDRIVE_WEB_DIR` rather than `rust-embed`, and now includes `/v1/reader`, online-only APFS placeholders + macOS extensions, streaming block cache, and signed self-updates). See `AGENTS.md` for the current codebase contract.
+
 ## Vision
 Build our own custom, private Dropbox-style cloud storage data center anchored on `macmini-ci` (`arturos-mac-mini`, `100.97.87.111`) over Tailscale, engineered to scale horizontally to additional machines/drives later.
 
