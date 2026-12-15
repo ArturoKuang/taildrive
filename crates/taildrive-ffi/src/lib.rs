@@ -118,7 +118,7 @@ impl TailDriveFfiClient {
         let client =
             TailDriveClient::with_io_timeout(&base_url, bearer_token, Duration::from_secs(30))?;
         let threads = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(4, 8))
+            .map(|n| n.get().clamp(2, 4))
             .unwrap_or(4);
         let runtime = Builder::new_multi_thread()
             .worker_threads(threads)
@@ -148,6 +148,16 @@ impl TailDriveFfiClient {
             cursor.as_deref(),
             limit,
         ))?)
+    }
+
+    pub fn list_tree(
+        &self,
+        cursor: Option<String>,
+        limit: Option<u16>,
+    ) -> Result<ListTreeResponse, FfiError> {
+        Ok(self
+            .runtime
+            .block_on(self.client.list_tree(cursor.as_deref(), limit))?)
     }
 
     pub fn create_folder(&self, path: String) -> Result<FileItem, FfiError> {

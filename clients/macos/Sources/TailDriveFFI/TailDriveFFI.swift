@@ -629,6 +629,8 @@ public protocol TailDriveFfiClientProtocol: AnyObject, Sendable {
 
     func listShares() throws  -> [ShareItem]
 
+    func listTree(cursor: String?, limit: UInt16?) throws  -> ListTreeResponse
+
     func revokeShare(id: String) throws
 
     func setSyncMode(path: String, syncMode: SyncMode) throws  -> SetSyncModeResponse
@@ -802,6 +804,17 @@ open func listShares()throws  -> [ShareItem]  {
         uniffiCallStatus in
     uniffi_taildrive_ffi_fn_method_taildrivefficlient_list_shares(
             self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+
+open func listTree(cursor: String?, limit: UInt16?)throws  -> ListTreeResponse  {
+    return try  FfiConverterTypeListTreeResponse_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_taildrive_ffi_fn_method_taildrivefficlient_list_tree(
+            self.uniffiCloneHandle(),
+        FfiConverterOptionString.lower(cursor),
+        FfiConverterOptionUInt16.lower(limit),uniffiCallStatus
     )
 })
 }
@@ -1141,10 +1154,11 @@ public struct HealthResponse: Equatable, Hashable {
     public var quota: QuotaInfo
     public var serverVersion: String?
     public var latestBuildNumber: UInt64?
+    public var changeSeq: UInt64?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(status: String, node: String, tailnetUser: String?, storageDriver: String, quota: QuotaInfo, serverVersion: String?, latestBuildNumber: UInt64?) {
+    public init(status: String, node: String, tailnetUser: String?, storageDriver: String, quota: QuotaInfo, serverVersion: String?, latestBuildNumber: UInt64?, changeSeq: UInt64?) {
         self.status = status
         self.node = node
         self.tailnetUser = tailnetUser
@@ -1152,6 +1166,7 @@ public struct HealthResponse: Equatable, Hashable {
         self.quota = quota
         self.serverVersion = serverVersion
         self.latestBuildNumber = latestBuildNumber
+        self.changeSeq = changeSeq
     }
 
 
@@ -1176,7 +1191,8 @@ public struct FfiConverterTypeHealthResponse: FfiConverterRustBuffer {
                 storageDriver: FfiConverterString.read(from: &buf),
                 quota: FfiConverterTypeQuotaInfo.read(from: &buf),
                 serverVersion: FfiConverterOptionString.read(from: &buf),
-                latestBuildNumber: FfiConverterOptionUInt64.read(from: &buf)
+                latestBuildNumber: FfiConverterOptionUInt64.read(from: &buf),
+                changeSeq: FfiConverterOptionUInt64.read(from: &buf)
         )
     }
 
@@ -1188,6 +1204,7 @@ public struct FfiConverterTypeHealthResponse: FfiConverterRustBuffer {
         FfiConverterTypeQuotaInfo.write(value.quota, into: &buf)
         FfiConverterOptionString.write(value.serverVersion, into: &buf)
         FfiConverterOptionUInt64.write(value.latestBuildNumber, into: &buf)
+        FfiConverterOptionUInt64.write(value.changeSeq, into: &buf)
     }
 }
 
@@ -1262,6 +1279,64 @@ public func FfiConverterTypeListFilesResponse_lift(_ buf: RustBuffer) throws -> 
 #endif
 public func FfiConverterTypeListFilesResponse_lower(_ value: ListFilesResponse) -> RustBuffer {
     return FfiConverterTypeListFilesResponse.lower(value)
+}
+
+
+public struct ListTreeResponse: Equatable, Hashable {
+    public var items: [FileItem]
+    public var nextCursor: String?
+    public var changeSeq: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(items: [FileItem], nextCursor: String?, changeSeq: UInt64) {
+        self.items = items
+        self.nextCursor = nextCursor
+        self.changeSeq = changeSeq
+    }
+
+
+
+
+}
+
+#if compiler(>=6)
+extension ListTreeResponse: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeListTreeResponse: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ListTreeResponse {
+        return
+            try ListTreeResponse(
+                items: FfiConverterSequenceTypeFileItem.read(from: &buf),
+                nextCursor: FfiConverterOptionString.read(from: &buf),
+                changeSeq: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ListTreeResponse, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeFileItem.write(value.items, into: &buf)
+        FfiConverterOptionString.write(value.nextCursor, into: &buf)
+        FfiConverterUInt64.write(value.changeSeq, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeListTreeResponse_lift(_ buf: RustBuffer) throws -> ListTreeResponse {
+    return try FfiConverterTypeListTreeResponse.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeListTreeResponse_lower(_ value: ListTreeResponse) -> RustBuffer {
+    return FfiConverterTypeListTreeResponse.lower(value)
 }
 
 
@@ -2770,6 +2845,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_taildrive_ffi_checksum_method_taildrivefficlient_list_shares() != 54825) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_taildrive_ffi_checksum_method_taildrivefficlient_list_tree() != 23891) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_taildrive_ffi_checksum_method_taildrivefficlient_revoke_share() != 30487) {

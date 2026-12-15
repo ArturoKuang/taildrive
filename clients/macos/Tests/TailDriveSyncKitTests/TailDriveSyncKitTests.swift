@@ -954,6 +954,148 @@ final class TailDriveSyncKitTests: XCTestCase {
             }
         }
     }
+
+    func testFastAsciiPathNormalizationMatchesRustExactly() throws {
+        let cases: [(parent: String, name: String)] = [
+            ("", "notes.md"),
+            ("SecondBrain/books", "README (2026).txt"),
+            ("s23/DCIM", "IMG_0001.JPG"),
+            ("docs", "cafe\u{301}.txt"),
+            ("", "🎉"),
+            ("a", "b\\c"),
+            ("a", "bad\tname"),
+            ("a", ".."),
+            ("a", "."),
+            ("", ""),
+            (String(repeating: "a", count: 1020), "12345"),
+        ]
+        for (parent, name) in cases {
+            let combined = parent.isEmpty ? name : "\(parent)/\(name)"
+            let fastResult = Result { try LocalMirror.normalizeChildPath(parent: parent, name: name) }
+            let rustResult = Result { try TailDriveFFI.normalizeDrivePath(raw: combined) }
+            switch (fastResult, rustResult) {
+            case (.success(let a), .success(let b)):
+                XCTAssertEqual(Array(a.utf8), Array(b.utf8), "mismatch for \(combined)")
+            case (.failure, .failure):
+                break
+            default:
+                XCTFail("Result mismatch for \(combined): fast=\(fastResult) rust=\(rustResult)")
+            }
+        }
+    }
+
+    func testIdleSyncShortCircuitsWithoutRewritingCheckpointOrEmittingPerFileFinishedStorm() throws {
+        try withTestServer { server, root in
+            let files = FileManager.default
+            let folderA = root.appendingPathComponent("client-a", isDirectory: true)
+            let stateA = root.appendingPathComponent("state-a", isDirectory: true)
+            let clientA = try makeClient(server)
+            let clientB = try makeClient(server)
+            let workerA = try SyncWorker(
+                configuration: DriveConfiguration(server: server, folder: folderA),
+                client: clientA, stateDirectory: stateA
+            )
+            workerA.control.setRunning(true)
+
+            try files.createDirectory(at: folderA.appendingPathComponent("docs"), withIntermediateDirectories: true)
+            for idx in 0..<10 {
+                try Data("file-\(idx)".utf8).write(to: folderA.appendingPathComponent("docs/f\(idx).txt"))
+            }
+
+            // First sync uploads everything; second sync converges at the post-upload change_seq.
+            try workerA.sync { _ in }
+            try workerA.sync { _ in }
+            XCTAssertTrue(workerA.supportsRemoteChangeSeq)
+
+            let stateFiles = try files.contentsOfDirectory(at: stateA, includingPropertiesForKeys: nil)
+            let checkpointURL = try XCTUnwrap(stateFiles.first { $0.pathExtension == "json" })
+            var stBefore = stat()
+            XCTAssertEqual(lstat(checkpointURL.path, &stBefore), 0)
+
+            // Idle cycle with assumeLocalClean=true short-circuits immediately (zero folders/reconcile/finished, zero checkpoint rewrite).
+            var idleCleanUpdates: [String] = []
+            try workerA.sync(assumeLocalClean: true) { update in
+                switch update {
+                case .finished(let p): idleCleanUpdates.append("finished:\(p)")
+                case .reconcileFinished: idleCleanUpdates.append("reconcile")
+                case .folders: idleCleanUpdates.append("folders")
+                default: break
+                }
+            }
+            XCTAssertTrue(idleCleanUpdates.isEmpty, "expected idle short-circuit, got \(idleCleanUpdates)")
+
+            // Idle cycle with assumeLocalClean=false scans locally, emits 0 per-file .finished events, and does NOT rewrite checkpoint.json.
+            var idleScanFinishedCount = 0
+            var sawBatchedReconcile = false
+            try workerA.sync(assumeLocalClean: false) { update in
+                switch update {
+                case .finished: idleScanFinishedCount += 1
+                case .reconcileFinished(let keeping):
+                    sawBatchedReconcile = keeping.isEmpty
+                default: break
+                }
+            }
+            XCTAssertEqual(idleScanFinishedCount, 0)
+            XCTAssertTrue(sawBatchedReconcile)
+
+            var stAfter = stat()
+            XCTAssertEqual(lstat(checkpointURL.path, &stAfter), 0)
+            XCTAssertEqual(stBefore.st_ino, stAfter.st_ino, "checkpoint.json must not be rewritten when unchanged")
+            XCTAssertEqual(stBefore.st_mtimespec.tv_sec, stAfter.st_mtimespec.tv_sec)
+            XCTAssertEqual(stBefore.st_mtimespec.tv_nsec, stAfter.st_mtimespec.tv_nsec)
+
+            // Remote mutation by another client bumps change_seq and wakes even an assumeLocalClean=true sync!
+            let remoteTmp = root.appendingPathComponent("from-b.txt")
+            try Data("hello from B".utf8).write(to: remoteTmp)
+            _ = try clientB.uploadFile(remotePath: "docs/from-b.txt", localFilePath: remoteTmp.path, ifMatch: nil)
+
+            try workerA.sync(assumeLocalClean: true) { _ in }
+            XCTAssertEqual(
+                try Data(contentsOf: folderA.appendingPathComponent("docs/from-b.txt")),
+                Data("hello from B".utf8)
+            )
+        }
+    }
+
+    func testRecursiveFolderWatcherDetectsNestedExternalEditsAndIgnoresDSStore() throws {
+        try withTemporaryDirectory { root in
+            let nested = root.appendingPathComponent("a/b/c", isDirectory: true)
+            try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+
+            let expectation = expectation(description: "nested file edit detected")
+            let lock = NSLock()
+            var fireCount = 0
+            let watcher = FolderWatcher(folder: root) {
+                lock.withLock {
+                    fireCount += 1
+                    if fireCount == 1 { expectation.fulfill() }
+                }
+            }
+            XCTAssertNotNil(watcher)
+            // Let FSEvents finish initial stream registration before emitting events.
+            Thread.sleep(forTimeInterval: 0.25)
+
+            func touchExternal(_ url: URL) throws {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/touch")
+                proc.arguments = [url.path]
+                try proc.run()
+                proc.waitUntilExit()
+                XCTAssertEqual(proc.terminationStatus, 0)
+            }
+
+            // Touching .DS_Store in a nested directory must NOT wake sync.
+            try touchExternal(nested.appendingPathComponent(".DS_Store"))
+            Thread.sleep(forTimeInterval: 0.6)
+            XCTAssertEqual(lock.withLock { fireCount }, 0)
+
+            // Touching a real nested file from another process must wake sync promptly.
+            try touchExternal(nested.appendingPathComponent("note.md"))
+            wait(for: [expectation], timeout: 3.0)
+            XCTAssertGreaterThanOrEqual(lock.withLock { fireCount }, 1)
+            withExtendedLifetime(watcher) {}
+        }
+    }
 }
 
 private final class CancelAfterFirstChunk: TransferObserver {

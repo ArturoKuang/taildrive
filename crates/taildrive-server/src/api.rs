@@ -37,6 +37,7 @@ pub(crate) fn router(app: App) -> Router {
     let authenticated = Router::new()
         .route("/health", get(health))
         .route("/files", get(list_files).put(put_file).delete(delete_file))
+        .route("/files/tree", get(crate::tree::handle_list_tree))
         .route(
             "/files/content",
             get(content::get_content).head(content::head_content),
@@ -82,15 +83,20 @@ async fn health(
     Extension(caller): Extension<Principal>,
 ) -> ApiResult<Json<HealthResponse>> {
     let drive = &app.state.drive;
-    let latest_build_number = read_latest_build_number(app.state.releases_dir.as_deref()).await;
+    let (quota, change_seq, latest_build_number) = tokio::join!(
+        drive.quota(),
+        drive.db.run(|conn| crate::tree::current_change_seq(conn)),
+        read_latest_build_number(app.state.releases_dir.as_deref()),
+    );
     Ok(Json(HealthResponse {
         status: "ok".to_owned(),
         node: app.state.node.clone(),
         tailnet_user: caller.tailnet_user,
         storage_driver: drive.storage.driver_name().to_owned(),
-        quota: drive.quota().await?,
+        quota: quota?,
         server_version: Some(current_build_info().version),
         latest_build_number,
+        change_seq: Some(change_seq?),
     }))
 }
 

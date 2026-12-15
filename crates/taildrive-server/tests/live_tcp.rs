@@ -1875,3 +1875,77 @@ async fn media_ticket_enables_inline_range_streaming_and_highres_preview_only() 
 
     server.stop().await;
 }
+
+#[tokio::test]
+async fn health_change_seq_and_tree_endpoint_track_mutations_and_pagination() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(config(&dir, 1024 * 1024), None).await;
+    let client = server.typed();
+
+    let h0 = client.health().await.unwrap();
+    let seq0 = h0.change_seq.expect("health must expose change_seq");
+
+    client.create_folder("s23/DCIM").await.unwrap();
+    put(&client, "s23/DCIM/a.jpg", b"photo-a").await;
+    put(&client, "s23/DCIM/b.jpg", b"photo-b-longer").await;
+    put(&client, "notes/todo.md", b"hello").await;
+    client
+        .set_sync_mode("s23", taildrive_core::models::SyncMode::OnlineOnly)
+        .await
+        .unwrap();
+
+    let h1 = client.health().await.unwrap();
+    let seq1 = h1.change_seq.expect("health must expose change_seq");
+    assert!(seq1 > seq0);
+
+    // Paginate /v1/files/tree with limit=2 and verify complete ordered tree + inherited sync modes.
+    let mut items = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0usize;
+    loop {
+        let page = client.list_tree(cursor.as_deref(), Some(2)).await.unwrap();
+        assert_eq!(page.change_seq, seq1);
+        pages += 1;
+        items.extend(page.items);
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert!(pages >= 3);
+    let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "notes",
+            "notes/todo.md",
+            "s23",
+            "s23/DCIM",
+            "s23/DCIM/a.jpg",
+            "s23/DCIM/b.jpg",
+        ]
+    );
+    let s23 = items.iter().find(|i| i.path == "s23").unwrap();
+    assert_eq!(s23.sync_mode, taildrive_core::models::SyncMode::OnlineOnly);
+    assert!(!s23.sync_mode_inherited);
+    assert_eq!(s23.folder_file_count, Some(2));
+    assert_eq!(
+        s23.folder_bytes,
+        Some((b"photo-a".len() + b"photo-b-longer".len()) as u64)
+    );
+
+    let dcim = items.iter().find(|i| i.path == "s23/DCIM").unwrap();
+    assert_eq!(dcim.sync_mode, taildrive_core::models::SyncMode::OnlineOnly);
+    assert!(dcim.sync_mode_inherited);
+
+    let todo = items.iter().find(|i| i.path == "notes/todo.md").unwrap();
+    assert_eq!(todo.sync_mode, taildrive_core::models::SyncMode::Offline);
+    assert!(todo.sync_mode_inherited);
+
+    // Deleting a file advances change_seq again.
+    client.delete_file("notes/todo.md", false).await.unwrap();
+    let h2 = client.health().await.unwrap();
+    assert!(h2.change_seq.unwrap() > seq1);
+
+    server.stop().await;
+}

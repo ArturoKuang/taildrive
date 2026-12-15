@@ -1,6 +1,6 @@
 pub use taildrive_core::models::{
-    DeleteResponse, FileItem, FileType, HealthResponse, ListFilesResponse, MediaTicketResponse,
-    QuotaInfo, QuotaStatus, SetSyncModeResponse, ShareItem, SyncMode,
+    DeleteResponse, FileItem, FileType, HealthResponse, ListFilesResponse, ListTreeResponse,
+    MediaTicketResponse, QuotaInfo, QuotaStatus, SetSyncModeResponse, ShareItem, SyncMode,
 };
 
 #[uniffi::remote(Enum)]
@@ -65,6 +65,7 @@ struct HealthResponse {
     quota: QuotaInfo,
     server_version: Option<String>,
     latest_build_number: Option<u64>,
+    change_seq: Option<u64>,
 }
 
 #[uniffi::remote(Record)]
@@ -72,6 +73,13 @@ struct ListFilesResponse {
     path: String,
     items: Vec<FileItem>,
     next_cursor: Option<String>,
+}
+
+#[uniffi::remote(Record)]
+struct ListTreeResponse {
+    items: Vec<FileItem>,
+    next_cursor: Option<String>,
+    change_seq: u64,
 }
 
 #[derive(uniffi::Record)]

@@ -737,6 +737,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_taildrive_ffi_checksum_method_taildrivefficlient_list_shares(
     ): Int
+    external fun uniffi_taildrive_ffi_checksum_method_taildrivefficlient_list_tree(
+    ): Int
     external fun uniffi_taildrive_ffi_checksum_method_taildrivefficlient_revoke_share(
     ): Int
     external fun uniffi_taildrive_ffi_checksum_method_taildrivefficlient_set_sync_mode(
@@ -795,6 +797,8 @@ internal object UniffiLib {
     external fun uniffi_taildrive_ffi_fn_method_taildrivefficlient_list_files(`ptr`: Long,`path`: RustBuffer.ByValue,`cursor`: RustBuffer.ByValue,`limit`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
     external fun uniffi_taildrive_ffi_fn_method_taildrivefficlient_list_shares(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    ): RustBuffer.ByValue
+    external fun uniffi_taildrive_ffi_fn_method_taildrivefficlient_list_tree(`ptr`: Long,`cursor`: RustBuffer.ByValue,`limit`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
     external fun uniffi_taildrive_ffi_fn_method_taildrivefficlient_revoke_share(`ptr`: Long,`id`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
     ): Unit
@@ -1003,6 +1007,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_taildrive_ffi_checksum_method_taildrivefficlient_list_shares() and 0xFFFF) != 54825) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_taildrive_ffi_checksum_method_taildrivefficlient_list_tree() and 0xFFFF) != 23891) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_taildrive_ffi_checksum_method_taildrivefficlient_revoke_share() and 0xFFFF) != 30487) {
@@ -1501,6 +1508,8 @@ public interface TailDriveFfiClientInterface {
 
     fun `listShares`(): List<ShareItem>
 
+    fun `listTree`(`cursor`: kotlin.String?, `limit`: kotlin.UShort?): ListTreeResponse
+
     fun `revokeShare`(`id`: kotlin.String)
 
     fun `setSyncMode`(`path`: kotlin.String, `syncMode`: SyncMode): SetSyncModeResponse
@@ -1772,6 +1781,22 @@ open class TailDriveFfiClient: Disposable, AutoCloseable, TailDriveFfiClientInte
     UniffiLib.uniffi_taildrive_ffi_fn_method_taildrivefficlient_list_shares(
         it,
         _status)
+}
+    }
+    )
+    }
+
+
+
+    @Throws(FfiException::class)override fun `listTree`(`cursor`: kotlin.String?, `limit`: kotlin.UShort?): ListTreeResponse {
+            return FfiConverterTypeListTreeResponse.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_taildrive_ffi_fn_method_taildrivefficlient_list_tree(
+        it,
+
+        FfiConverterOptionalString.lower(`cursor`),
+        FfiConverterOptionalUShort.lower(`limit`),_status)
 }
     }
     )
@@ -2101,6 +2126,8 @@ data class HealthResponse (
     var `serverVersion`: kotlin.String?
     ,
     var `latestBuildNumber`: kotlin.ULong?
+    ,
+    var `changeSeq`: kotlin.ULong?
 
 ){
 
@@ -2124,6 +2151,7 @@ public object FfiConverterTypeHealthResponse: FfiConverterRustBuffer<HealthRespo
             FfiConverterTypeQuotaInfo.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalULong.read(buf),
+            FfiConverterOptionalULong.read(buf),
         )
     }
 
@@ -2134,7 +2162,8 @@ public object FfiConverterTypeHealthResponse: FfiConverterRustBuffer<HealthRespo
             FfiConverterString.allocationSize(value.`storageDriver`) +
             FfiConverterTypeQuotaInfo.allocationSize(value.`quota`) +
             FfiConverterOptionalString.allocationSize(value.`serverVersion`) +
-            FfiConverterOptionalULong.allocationSize(value.`latestBuildNumber`)
+            FfiConverterOptionalULong.allocationSize(value.`latestBuildNumber`) +
+            FfiConverterOptionalULong.allocationSize(value.`changeSeq`)
     )
 
     override fun write(value: HealthResponse, buf: ByteBuffer) {
@@ -2145,6 +2174,7 @@ public object FfiConverterTypeHealthResponse: FfiConverterRustBuffer<HealthRespo
             FfiConverterTypeQuotaInfo.write(value.`quota`, buf)
             FfiConverterOptionalString.write(value.`serverVersion`, buf)
             FfiConverterOptionalULong.write(value.`latestBuildNumber`, buf)
+            FfiConverterOptionalULong.write(value.`changeSeq`, buf)
     }
 }
 
@@ -2188,6 +2218,49 @@ public object FfiConverterTypeListFilesResponse: FfiConverterRustBuffer<ListFile
             FfiConverterString.write(value.`path`, buf)
             FfiConverterSequenceTypeFileItem.write(value.`items`, buf)
             FfiConverterOptionalString.write(value.`nextCursor`, buf)
+    }
+}
+
+
+
+data class ListTreeResponse (
+    var `items`: List<FileItem>
+    ,
+    var `nextCursor`: kotlin.String?
+    ,
+    var `changeSeq`: kotlin.ULong
+
+){
+
+
+
+
+
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeListTreeResponse: FfiConverterRustBuffer<ListTreeResponse> {
+    override fun read(buf: ByteBuffer): ListTreeResponse {
+        return ListTreeResponse(
+            FfiConverterSequenceTypeFileItem.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: ListTreeResponse) = (
+            FfiConverterSequenceTypeFileItem.allocationSize(value.`items`) +
+            FfiConverterOptionalString.allocationSize(value.`nextCursor`) +
+            FfiConverterULong.allocationSize(value.`changeSeq`)
+    )
+
+    override fun write(value: ListTreeResponse, buf: ByteBuffer) {
+            FfiConverterSequenceTypeFileItem.write(value.`items`, buf)
+            FfiConverterOptionalString.write(value.`nextCursor`, buf)
+            FfiConverterULong.write(value.`changeSeq`, buf)
     }
 }
 

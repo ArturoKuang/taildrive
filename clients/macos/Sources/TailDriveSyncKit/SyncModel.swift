@@ -105,6 +105,8 @@ public final class SyncModel: ObservableObject {
     private var timer: Timer?
     private var scanDate = Date.distantPast
     private var scanning = false
+    private var localDirty = true
+    private var pendingRescan = false
     private var attempts: [String: Int] = [:]
     private var retryDates: [String: Date] = [:]
     private var cancelledPaths: Set<String> = []
@@ -206,6 +208,8 @@ public final class SyncModel: ObservableObject {
 
     public func syncNow() {
         unblockFailedTransfers()
+        localDirty = true
+        pendingRescan = true
         scanDate = .distantPast
         tick()
     }
@@ -645,11 +649,18 @@ public final class SyncModel: ObservableObject {
         retryDates = [:]
         cancelledPaths = []
         connection = .checking
+        localDirty = true
+        pendingRescan = false
         scanDate = .distantPast
         watcher = FolderWatcher(folder: configuration.folder) { [weak self] in
             Task { @MainActor in
-                guard let self, !self.paused else { return }
-                self.scanDate = min(self.scanDate, Date(timeIntervalSinceNow: 0.5))
+                guard let self else { return }
+                self.localDirty = true
+                self.pendingRescan = true
+                guard !self.paused else { return }
+                if !self.scanning {
+                    self.scanDate = min(self.scanDate, Date(timeIntervalSinceNow: 0.5))
+                }
             }
         }
     }
@@ -660,10 +671,15 @@ public final class SyncModel: ObservableObject {
         for (path, _) in retryDates.filter({ $0.value <= now }) {
             worker.control.unblock(path)
             retryDates.removeValue(forKey: path)
+            localDirty = true
         }
-        scanDate = min(retryDates.values.min() ?? .distantFuture, Date(timeIntervalSinceNow: 15))
-        scanning = true
         let checkOnly = paused
+        let assumeLocalClean = !checkOnly && !localDirty && watcher != nil
+        if !checkOnly {
+            localDirty = false
+            pendingRescan = false
+        }
+        scanning = true
         queue.async { [weak self] in
             let deliver: (SyncUpdate) -> Void = { [weak self] update in
                 DispatchQueue.main.async { [weak self] in self?.receive(update, from: worker) }
@@ -672,7 +688,7 @@ public final class SyncModel: ObservableObject {
                 if checkOnly {
                     try worker.checkHealth(deliver: deliver)
                 } else {
-                    try worker.sync(deliver: deliver)
+                    try worker.sync(assumeLocalClean: assumeLocalClean, deliver: deliver)
                 }
             }
             DispatchQueue.main.async { [weak self] in
@@ -680,11 +696,20 @@ public final class SyncModel: ObservableObject {
                 scanning = false
                 if self.worker === worker {
                     switch run {
-                    case .success: syncError = nil
-                    case .failure(let error): record(error)
+                    case .success:
+                        if syncError != nil { syncError = nil }
+                    case .failure(let error):
+                        localDirty = true
+                        record(error)
+                    }
+                    let nextRetry = retryDates.values.min() ?? .distantFuture
+                    let idleInterval: TimeInterval = (checkOnly || worker.supportsRemoteChangeSeq) ? 15 : 30
+                    if pendingRescan || localDirty {
+                        scanDate = min(nextRetry, Date(timeIntervalSinceNow: 1.0))
+                    } else {
+                        scanDate = min(nextRetry, Date(timeIntervalSinceNow: idleInterval))
                     }
                 }
-                tick()
             }
         }
     }
@@ -694,22 +719,23 @@ public final class SyncModel: ObservableObject {
         switch update {
         case .health(let health):
             let recovered = connection != .online && connection != .setup
-            connection = .online
-            node = health.node
-            quota = health.quota
-            serverVersion = health.serverVersion
-            serverLatestBuild = health.latestBuildNumber
+            if connection != .online { connection = .online }
+            if node != health.node { node = health.node }
+            if quota != health.quota { quota = health.quota }
+            if serverVersion != health.serverVersion { serverVersion = health.serverVersion }
+            if serverLatestBuild != health.latestBuildNumber { serverLatestBuild = health.latestBuildNumber }
             if recovered {
+                localDirty = true
                 unblockFailedTransfers()
             }
         case .quota(let value):
-            quota = value
+            if quota != value { quota = value }
         case .recent(let paths):
-            recent = paths
+            if recent != paths { recent = paths }
         case .folders(let summaries, let localBytes, let cloudBytes):
-            folders = summaries
-            localTotalBytes = localBytes
-            cloudTotalBytes = cloudBytes
+            if folders != summaries { folders = summaries }
+            if localTotalBytes != localBytes { localTotalBytes = localBytes }
+            if cloudTotalBytes != cloudBytes { cloudTotalBytes = cloudBytes }
         case .transfer(let transfer):
             if sender.control.permitsHydration(transfer.path) { updateTransfer(transfer) }
         case .finished(let path):
@@ -718,6 +744,23 @@ public final class SyncModel: ObservableObject {
             attempts.removeValue(forKey: path)
             retryDates.removeValue(forKey: path)
             removeTransfer(path)
+        case .reconcileFinished(let planned):
+            let tracked = Set(transfers.map(\.path))
+                .union(attempts.keys)
+                .union(retryDates.keys)
+                .union(cancelledPaths)
+            guard !tracked.isEmpty else { return }
+            let settled = tracked.subtracting(planned)
+            guard !settled.isEmpty else { return }
+            for path in settled {
+                cancelledPaths.remove(path)
+                sender.control.unblock(path)
+                attempts.removeValue(forKey: path)
+                retryDates.removeValue(forKey: path)
+            }
+            if transfers.contains(where: { settled.contains($0.path) }) {
+                transfers.removeAll { settled.contains($0.path) }
+            }
         case .blocked(let path, let error, let direction):
             guard sender.control.permits(path) else { return }
             let attempts = self.attempts[path, default: 0]
@@ -735,7 +778,10 @@ public final class SyncModel: ObservableObject {
             sender.control.block(path)
             updateTransfer(Transfer(path: path, progress: nil, bytesPerSecond: 0, state: state, direction: direction))
         case .rescan:
-            scanDate = min(scanDate, Date(timeIntervalSinceNow: 0.5))
+            pendingRescan = true
+            if !scanning {
+                scanDate = min(scanDate, Date(timeIntervalSinceNow: 1.0))
+            }
         }
     }
 
@@ -766,6 +812,7 @@ public final class SyncModel: ObservableObject {
     }
 
     private func removeTransfer(_ path: String) {
+        guard transfers.contains(where: { $0.path == path }) else { return }
         transfers.removeAll { $0.path == path }
     }
 

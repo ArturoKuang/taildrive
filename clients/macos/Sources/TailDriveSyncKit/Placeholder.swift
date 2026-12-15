@@ -83,13 +83,13 @@ public struct PlaceholderStub: Codable, Equatable, Sendable {
     }
 
     public static func read(from url: URL, expectedPath: String? = nil) -> PlaceholderStub? {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let fileType = attrs[.type] as? FileAttributeType,
-              fileType == .typeRegular,
-              let size = (attrs[.size] as? NSNumber)?.int64Value,
-              size >= 0, size <= maxStubBytes else {
+        var status = stat()
+        guard lstat(url.path, &status) == 0,
+              (status.st_mode & S_IFMT) == S_IFREG,
+              status.st_size >= 0, status.st_size <= maxStubBytes else {
             return nil
         }
+        let size = Int64(status.st_size)
 
         // Prefer 0-byte APFS xattr storage; fall back to v1 file-body JSON for seamless upgrades.
         let data: Data
@@ -117,12 +117,12 @@ public struct PlaceholderStub: Codable, Equatable, Sendable {
     /// Returns true if an existing `.taildrive` placeholder still uses legacy non-zero-byte
     /// body storage or is missing the `"Online-only"` Finder tag.
     public static func needsFormatOrTagUpgrade(at url: URL) -> Bool {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let size = (attrs[.size] as? NSNumber)?.int64Value else {
+        var status = stat()
+        guard lstat(url.path, &status) == 0, (status.st_mode & S_IFMT) == S_IFREG else {
             return false
         }
-        if size > 0 { return true }
-        if FinderDecoration.readDataXattr(xattrName, at: url) == nil { return true }
+        if status.st_size > 0 { return true }
+        if !FinderDecoration.hasNonEmptyXattr(xattrName, at: url) { return true }
         return !FinderDecoration.hasOnlineOnlyTag(at: url)
     }
 

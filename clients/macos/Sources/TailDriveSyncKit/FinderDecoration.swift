@@ -27,7 +27,12 @@ public enum FinderDecoration {
 
     public static func isThumbnailableMedia(name: String, mime: String?) -> Bool {
         let lowerMime = (mime ?? "").lowercased()
-        let ext = URL(fileURLWithPath: name).pathExtension.lowercased()
+        let ext: String
+        if let dot = name.lastIndex(of: "."), dot != name.startIndex {
+            ext = name[name.index(after: dot)...].lowercased()
+        } else {
+            ext = ""
+        }
         if lowerMime == "image/svg+xml" || ext == "svg" {
             return false
         }
@@ -43,7 +48,7 @@ public enum FinderDecoration {
         guard let marker = readStringXattr(thumbnailShaXattr, at: url) else { return false }
         let normalized = sha256.lowercased()
         if marker == "none:\(normalized)" { return true }
-        return marker == "\(thumbnailMarkerPrefix)\(normalized)" && readDataXattr(thumbnailXattr, at: url) != nil
+        return marker == "\(thumbnailMarkerPrefix)\(normalized)" && hasNonEmptyXattr(thumbnailXattr, at: url)
     }
 
     public static func readThumbnail(at url: URL) -> Data? {
@@ -63,35 +68,36 @@ public enum FinderDecoration {
         }
     }
 
-    /// Touches every `.taildrive` placeholder under `root` (`utimensat` + `noteFileSystemChanged`)
-    /// so Finder's in-memory thumbnail cache, `iconservicesagent`, and `ThumbnailsAgent`'s
-    /// `(inode, mtime, size)` disk cache immediately re-render existing placeholders after a
-    /// thumbnail extension upgrade — even inside already-open Finder windows.
+    /// Touches every `.taildrive` placeholder under `root` (`utimensat`) and notifies each
+    /// affected parent directory once so Finder's thumbnail cache and `ThumbnailsAgent`'s
+    /// `(inode, mtime, size)` disk cache re-render existing placeholders after a thumbnail
+    /// rendering format upgrade without flooding `distnoted` or Spotlight per file.
     @discardableResult
     public static func invalidatePlaceholderThumbnails(under root: URL) -> Int {
         let fm = FileManager.default
         guard fm.fileExists(atPath: root.path),
               let enumerator = fm.enumerator(
                   at: root,
-                  includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+                  includingPropertiesForKeys: nil,
                   options: [.skipsHiddenFiles]
               ) else {
             return 0
         }
         var touchedCount = 0
         var touchedParents: Set<String> = []
-        for case let url as URL in enumerator {
-            guard url.pathExtension.lowercased() == PlaceholderStub.fileExtension else { continue }
-            let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-            guard values?.isRegularFile == true, values?.isSymbolicLink != true else { continue }
-            if utimensat(AT_FDCWD, url.path, nil, 0) == 0 {
+        while let next = autoreleasepool(invoking: { enumerator.nextObject() as? URL }) {
+            guard next.pathExtension.lowercased() == PlaceholderStub.fileExtension else { continue }
+            var status = stat()
+            guard lstat(next.path, &status) == 0, (status.st_mode & S_IFMT) == S_IFREG else { continue }
+            if utimensat(AT_FDCWD, next.path, nil, 0) == 0 {
                 touchedCount += 1
-                NSWorkspace.shared.noteFileSystemChanged(url.path)
-                touchedParents.insert(url.deletingLastPathComponent().path)
+                touchedParents.insert(next.deletingLastPathComponent().path)
             }
         }
         for parent in touchedParents {
-            NSWorkspace.shared.noteFileSystemChanged(parent)
+            autoreleasepool {
+                NSWorkspace.shared.noteFileSystemChanged(parent)
+            }
         }
         return touchedCount
     }
@@ -246,6 +252,10 @@ public enum FinderDecoration {
             return nil
         }
         return text
+    }
+
+    static func hasNonEmptyXattr(_ name: String, at url: URL) -> Bool {
+        getxattr(url.path, name, nil, 0, 0, 0) > 0
     }
 
     static func readDataXattr(_ name: String, at url: URL) -> Data? {

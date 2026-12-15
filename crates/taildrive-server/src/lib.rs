@@ -12,6 +12,7 @@ mod stream_cache;
 mod stream_engine;
 mod sync_mode;
 mod thumbnails;
+mod tree;
 
 use std::{future::Future, net::SocketAddr, sync::Arc};
 

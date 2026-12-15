@@ -88,6 +88,7 @@ impl Db {
             connection.pragma_update(None, "foreign_keys", true)?;
             connection.execute_batch(SCHEMA)?;
             crate::sync_mode::ensure_schema(&connection)?;
+            crate::tree::ensure_schema(&connection)?;
             Ok(connection)
         })
         .await??;

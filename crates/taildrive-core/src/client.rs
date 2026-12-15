@@ -2,11 +2,11 @@ use std::{future::Future, time::Duration};
 
 use bytes::Bytes;
 use futures_util::Stream;
+pub use reqwest::Response;
 use reqwest::{
     Body, Method, StatusCode, Url,
     header::{CONTENT_LENGTH, CONTENT_TYPE, IF_MATCH, IF_RANGE, RANGE},
 };
-pub use reqwest::Response;
 use serde::de::DeserializeOwned;
 
 use crate::models::*;
@@ -233,6 +233,21 @@ impl TailDriveClient {
         let mut request = self
             .request(Method::GET, &["v1", "files"])
             .query(&[("path", path)]);
+        if let Some(cursor) = cursor {
+            request = request.query(&[("cursor", cursor)]);
+        }
+        if let Some(limit) = limit {
+            request = request.query(&[("limit", limit)]);
+        }
+        json(request).await
+    }
+
+    pub async fn list_tree(
+        &self,
+        cursor: Option<&str>,
+        limit: Option<u16>,
+    ) -> Result<ListTreeResponse, ClientError> {
+        let mut request = self.request(Method::GET, &["v1", "files", "tree"]);
         if let Some(cursor) = cursor {
             request = request.query(&[("cursor", cursor)]);
         }

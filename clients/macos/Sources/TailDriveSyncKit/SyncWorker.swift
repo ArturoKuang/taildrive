@@ -34,8 +34,8 @@ public struct FolderSyncSummary: Identifiable, Equatable, Sendable {
     }
 }
 
-struct Checkpoint: Codable {
-    struct Version: Codable {
+struct Checkpoint: Codable, Equatable {
+    struct Version: Codable, Equatable {
         let sha256: String
         let etag: String?
         let version: UInt64
@@ -88,39 +88,60 @@ struct Checkpoint: Codable {
         }
     }
 
-    mutating func record(_ item: FileItem) {
+    @discardableResult
+    mutating func record(_ item: FileItem) -> Bool {
         if item.kind == .folder {
-            folders.insert(item.path)
-            files.removeValue(forKey: item.path)
+            let inserted = folders.insert(item.path).inserted
+            let removed = files.removeValue(forKey: item.path) != nil
+            return inserted || removed
         } else if let hash = item.sha256 {
-            files[item.path] = Version(sha256: hash, etag: item.etag, version: item.version)
-            folders.remove(item.path)
+            let next = Version(sha256: hash, etag: item.etag, version: item.version)
+            let changed = files[item.path] != next
+            if changed { files[item.path] = next }
+            let removedFolder = folders.remove(item.path) != nil
+            return changed || removedFolder
         }
+        return false
     }
 
-    mutating func remove(_ path: String) {
-        files.removeValue(forKey: path)
-        folders.remove(path)
+    @discardableResult
+    mutating func remove(_ path: String) -> Bool {
+        let r1 = files.removeValue(forKey: path) != nil
+        let r2 = folders.remove(path) != nil
+        let oldRecentCount = recent.count
         recent.removeAll { $0 == path }
-        hydratedPaths.remove(path)
-        hydratedAt.removeValue(forKey: path)
+        let r3 = recent.count != oldRecentCount
+        let r4 = hydratedPaths.remove(path) != nil
+        let r5 = hydratedAt.removeValue(forKey: path) != nil
+        return r1 || r2 || r3 || r4 || r5
     }
 
-    mutating func clearHydrated(under prefix: String) {
+    @discardableResult
+    mutating func clearHydrated(under prefix: String) -> Bool {
         if prefix.isEmpty {
+            let changed = !hydratedPaths.isEmpty || !hydratedAt.isEmpty
             hydratedPaths.removeAll()
             hydratedAt.removeAll()
-            return
+            return changed
         }
         let descendantPrefix = prefix + "/"
-        hydratedPaths = hydratedPaths.filter { $0 != prefix && !$0.hasPrefix(descendantPrefix) }
-        hydratedAt = hydratedAt.filter { $0.key != prefix && !$0.key.hasPrefix(descendantPrefix) }
+        let nextPaths = hydratedPaths.filter { $0 != prefix && !$0.hasPrefix(descendantPrefix) }
+        let nextAt = hydratedAt.filter { $0.key != prefix && !$0.key.hasPrefix(descendantPrefix) }
+        let changed = nextPaths.count != hydratedPaths.count || nextAt.count != hydratedAt.count
+        hydratedPaths = nextPaths
+        hydratedAt = nextAt
+        return changed
     }
 
-    mutating func touch(_ path: String) {
-        recent.removeAll { $0 == path }
-        recent.insert(path, at: 0)
-        recent = Array(recent.prefix(5))
+    @discardableResult
+    mutating func touch(_ path: String) -> Bool {
+        var next = recent
+        next.removeAll { $0 == path }
+        next.insert(path, at: 0)
+        next = Array(next.prefix(5))
+        guard next != recent else { return false }
+        recent = next
+        return true
     }
 }
 
@@ -131,6 +152,7 @@ enum SyncUpdate {
     case folders([FolderSyncSummary], localTotalBytes: UInt64, cloudTotalBytes: UInt64)
     case transfer(Transfer)
     case finished(String)
+    case reconcileFinished(keeping: Set<String>)
     case blocked(String, Error, Transfer.Direction)
     case rescan
 }
@@ -240,6 +262,7 @@ private final class SyncCycleState: @unchecked Sendable {
     var quota: QuotaInfo
     var unavailable: Set<String> = []
     var reservedUploadGrowth: UInt64 = 0
+    var didMutateRemote = false
     var transportError: FfiError?
 
     init(local: [String: LocalEntry], remote: [String: FileItem], quota: QuotaInfo) {
@@ -249,17 +272,30 @@ private final class SyncCycleState: @unchecked Sendable {
     }
 }
 
+private struct FolderDecorationState: Equatable {
+    let stamp: FileStamp?
+    let syncMode: SyncMode
+    let inherited: Bool
+    let folderBytes: UInt64
+}
+
 // SyncModel runs health checks and reconciliation on a serial queue, while transfers inside a sync
 // cycle and on-demand hydrations execute concurrently using bounded full-duplex worker pools.
 final class SyncWorker: @unchecked Sendable {
     static let defaultMaxConcurrentUploads = 4
     static let defaultMaxConcurrentDownloads = 4
+    private static let safetyLocalScanInterval: TimeInterval = 5 * 60
+    private static let evictionCheckInterval: TimeInterval = 60
+    private static let checkpointSaveCoalesceInterval: TimeInterval = 2.0
+    private static let thumbnailFailureBackoffSeconds: [TimeInterval] = [60, 300, 900, 1800]
 
     private let client: TailDriveFfiClient
     private let serverURL: URL
     private var mirror: LocalMirror
     private let stateFile: URL
     private var checkpoint: Checkpoint
+    private var checkpointDirty = false
+    private var lastCheckpointSave: TimeInterval = -.infinity
     private let previewCache = PreviewCache()
     private let stateLock = NSLock()
     private let deliverLock = NSLock()
@@ -271,7 +307,23 @@ final class SyncWorker: @unchecked Sendable {
     private let autoEvictMinGraceAge: TimeInterval
     private let maxConcurrentUploads: Int
     private let maxConcurrentDownloads: Int
+    // Bounded incremental caches (strictly pruned to live mirror keys on every scan).
+    private var treeEndpointSupported = true
+    private var serverSupportsChangeSeq = false
+    private var cachedRemoteSnapshot: [String: FileItem]?
+    private var cachedRemoteChangeSeq: UInt64?
+    private var lastLocalScanUptime: TimeInterval = -.infinity
+    private var lastEvictionCheckUptime: TimeInterval = -.infinity
+    private var pendingThumbnailBackfill = false
+    private var verifiedPlaceholders: [String: FileStamp] = [:]
+    private var verifiedThumbnails: [String: (stamp: FileStamp, sha256: String)] = [:]
+    private var thumbnailRetryAfter: [String: (sha256: String, attempts: Int, nextAttempt: TimeInterval)] = [:]
+    private var appliedFolderDecorations: [String: FolderDecorationState] = [:]
     let control = SyncControl()
+
+    var supportsRemoteChangeSeq: Bool {
+        stateLock.withLock { serverSupportsChangeSeq }
+    }
 
     init(
         configuration: DriveConfiguration,
@@ -322,18 +374,64 @@ final class SyncWorker: @unchecked Sendable {
         emit(.recent(recent), via: deliver)
     }
 
-    func sync(deliver: @escaping (SyncUpdate) -> Void) throws {
+    func sync(assumeLocalClean: Bool = false, deliver: @escaping (SyncUpdate) -> Void) throws {
         let safeDeliver: (SyncUpdate) -> Void = { [weak self] update in
             guard let self else { return }
             self.emit(update, via: deliver)
         }
         let health = try client.health()
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        stateLock.withLock {
+            if health.changeSeq != nil {
+                serverSupportsChangeSeq = true
+            }
+        }
         safeDeliver(.health(health))
         safeDeliver(.recent(stateLock.withLock { checkpoint.recent }))
         guard control.permits() else { return }
-        let remoteSnap = try remoteSnapshot()
+
+        // Fast-path idle short-circuit: when server `changeSeq` is unchanged, our recursive
+        // FSEvents watcher observed zero local edits (within the safety-net interval), and no
+        // thumbnail backfill or periodic auto-eviction check is due, avoid O(N) work completely.
+        let canReuseRemote: ([String: FileItem]?, UInt64?) = stateLock.withLock {
+            if let remoteSeq = health.changeSeq,
+               let cachedSeq = cachedRemoteChangeSeq,
+               remoteSeq == cachedSeq,
+               let cachedSnap = cachedRemoteSnapshot {
+                return (cachedSnap, cachedSeq)
+            }
+            return (nil, nil)
+        }
+        if let _ = canReuseRemote.0, assumeLocalClean {
+            let needsSafetyScan = (nowUptime - lastLocalScanUptime) >= Self.safetyLocalScanInterval
+            let hasHydrated = stateLock.withLock { !checkpoint.hydratedPaths.isEmpty }
+            let needsEvictCheck = hasHydrated && (nowUptime - lastEvictionCheckUptime) >= Self.evictionCheckInterval
+            if !needsSafetyScan && !needsEvictCheck && !pendingThumbnailBackfill {
+                return
+            }
+        }
+
+        let remoteSnap: [String: FileItem]
+        let fetchedChangeSeq: UInt64?
+        if let reused = canReuseRemote.0 {
+            remoteSnap = reused
+            fetchedChangeSeq = canReuseRemote.1
+        } else {
+            let fetched = try fetchRemoteSnapshot()
+            remoteSnap = fetched.items
+            fetchedChangeSeq = fetched.changeSeq
+        }
+
         let localSnap = try mirror.scan()
+        lastLocalScanUptime = ProcessInfo.processInfo.systemUptime
         let state = SyncCycleState(local: localSnap, remote: remoteSnap, quota: health.quota)
+
+        // Ensure any dirty checkpoint edits are flushed even if the cycle exits early or throws.
+        defer {
+            stateLock.withLock {
+                try? saveIfDirtyLocked(force: true)
+            }
+        }
 
         // Clean up any stale `.taildrive` stubs when the real full file is already present.
         for (path, entry) in state.local where entry.kind == .file && entry.materialization == .full {
@@ -362,17 +460,33 @@ final class SyncWorker: @unchecked Sendable {
         let planned = Set(actions.map(\.path))
         let current = Set(state.local.keys).union(state.remote.keys)
         let initialRecent: [String] = try stateLock.withLock {
-            checkpoint.files = checkpoint.files.filter { current.contains($0.key) }
-            checkpoint.folders = checkpoint.folders.filter { current.contains($0) }
-            checkpoint.recent = checkpoint.recent.filter { state.local[$0] != nil }
+            var dirty = false
+            let nextFiles = checkpoint.files.filter { current.contains($0.key) }
+            if nextFiles.count != checkpoint.files.count {
+                checkpoint.files = nextFiles
+                dirty = true
+            }
+            let nextFolders = checkpoint.folders.filter { current.contains($0) }
+            if nextFolders.count != checkpoint.folders.count {
+                checkpoint.folders = nextFolders
+                dirty = true
+            }
+            let nextRecent = checkpoint.recent.filter { state.local[$0] != nil }
+            if nextRecent != checkpoint.recent {
+                checkpoint.recent = nextRecent
+                dirty = true
+            }
             for (path, item) in state.remote {
                 if item.kind == .folder, state.local[path]?.kind == .folder {
-                    checkpoint.folders.insert(path)
+                    if checkpoint.folders.insert(path).inserted { dirty = true }
                 } else if item.sha256 != nil, state.local[path]?.sha256 == item.sha256 {
-                    checkpoint.record(item)
+                    if checkpoint.record(item) { dirty = true }
                 }
             }
-            try saveLocked()
+            if dirty {
+                checkpointDirty = true
+                try saveIfDirtyLocked(force: true)
+            }
             return checkpoint.recent
         }
         safeDeliver(.recent(initialRecent))
@@ -451,12 +565,16 @@ final class SyncWorker: @unchecked Sendable {
             let wantFull = shouldMaterialize(item)
             if !wantFull && localEntry.materialization == .full {
                 do {
-                    try mirror.writePlaceholder(for: item, server: serverURL, expected: localEntry)
+                    try autoreleasepool {
+                        try mirror.writePlaceholder(for: item, server: serverURL, expected: localEntry)
+                    }
+                    verifiedPlaceholders.removeValue(forKey: path)
+                    verifiedThumbnails.removeValue(forKey: path)
                     stateLock.withLock {
                         state.local[path] = LocalEntry(
                             kind: .file, size: item.sizeBytes, sha256: remoteHash, materialization: .placeholder
                         )
-                        checkpoint.record(item)
+                        if checkpoint.record(item) { checkpointDirty = true }
                     }
                     safeDeliver(.finished(path))
                 } catch SyncError.changed {
@@ -466,10 +584,20 @@ final class SyncWorker: @unchecked Sendable {
                     safeDeliver(.blocked(path, error, .download))
                 }
             } else if !wantFull && localEntry.materialization == .placeholder {
-                // Upgrade any legacy non-zero-byte stub or untagged placeholder to 0-byte xattr + Finder tag.
-                if let stubURL = try? mirror.placeholderDestination(for: path),
-                   PlaceholderStub.needsFormatOrTagUpgrade(at: stubURL) {
-                    try? mirror.writePlaceholder(for: item, server: serverURL, expected: localEntry)
+                // Skip already-verified 0-byte xattr+tagged placeholders unless inode/size/mtime/ctime changed.
+                if let stamp = localEntry.stamp, verifiedPlaceholders[path] == stamp {
+                    continue
+                }
+                autoreleasepool {
+                    if let stubURL = try? mirror.placeholderDestination(for: path) {
+                        if PlaceholderStub.needsFormatOrTagUpgrade(at: stubURL) {
+                            try? mirror.writePlaceholder(for: item, server: serverURL, expected: localEntry)
+                            verifiedPlaceholders.removeValue(forKey: path)
+                            verifiedThumbnails.removeValue(forKey: path)
+                        } else if let stamp = localEntry.stamp {
+                            verifiedPlaceholders[path] = stamp
+                        }
+                    }
                 }
             } else if wantFull && localEntry.materialization == .placeholder {
                 pendingHydrations.append((item: item, localEntry: localEntry))
@@ -481,33 +609,55 @@ final class SyncWorker: @unchecked Sendable {
             try runParallelHydrationWave(pendingHydrations, state: state, deliver: safeDeliver)
         }
 
-        // Reconcile native Finder folder decorations (blue "Online-only" tag on all online-only
-        // folders, plus custom Cloud Folder icon + Get Info comment on explicitly online-only folders).
+        // Reconcile native Finder folder decorations (skipping unchanged folders via in-memory stamp cache).
         for path in sortedRemotePaths {
             guard control.permits() else { return }
             guard let item = state.remote[path], item.kind == .folder,
-                  state.local[path]?.kind == .folder,
-                  let folderURL = try? mirror.destination(for: path) else {
+                  let localEntry = state.local[path], localEntry.kind == .folder else {
                 continue
             }
-            if item.syncMode == .onlineOnly {
-                FinderDecoration.setOnlineOnlyTag(true, at: folderURL)
-                if !item.syncModeInherited {
-                    FinderDecoration.setCloudFolderIcon(true, at: folderURL)
-                    let bytes = item.folderBytes ?? 0
-                    let sizeText = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
-                    FinderDecoration.setFinderComment(
-                        "Online-only folder in TailDrive (\(sizeText) in cloud, 0 B on disk)",
-                        at: folderURL
-                    )
+            let effectiveBytes: UInt64 = (item.syncMode == .onlineOnly && !item.syncModeInherited)
+                ? (item.folderBytes ?? 0)
+                : 0
+            let desired = FolderDecorationState(
+                stamp: localEntry.stamp,
+                syncMode: item.syncMode,
+                inherited: item.syncModeInherited,
+                folderBytes: effectiveBytes
+            )
+            if localEntry.stamp != nil, appliedFolderDecorations[path] == desired {
+                continue
+            }
+            autoreleasepool {
+                guard let folderURL = try? mirror.destination(for: path) else { return }
+                if item.syncMode == .onlineOnly {
+                    FinderDecoration.setOnlineOnlyTag(true, at: folderURL)
+                    if !item.syncModeInherited {
+                        FinderDecoration.setCloudFolderIcon(true, at: folderURL)
+                        let sizeText = ByteCountFormatter.string(
+                            fromByteCount: Int64(effectiveBytes), countStyle: .file
+                        )
+                        FinderDecoration.setFinderComment(
+                            "Online-only folder in TailDrive (\(sizeText) in cloud, 0 B on disk)",
+                            at: folderURL
+                        )
+                    } else {
+                        FinderDecoration.setCloudFolderIcon(false, at: folderURL)
+                        FinderDecoration.setFinderComment(nil, at: folderURL)
+                    }
                 } else {
+                    FinderDecoration.setOnlineOnlyTag(false, at: folderURL)
                     FinderDecoration.setCloudFolderIcon(false, at: folderURL)
                     FinderDecoration.setFinderComment(nil, at: folderURL)
                 }
-            } else {
-                FinderDecoration.setOnlineOnlyTag(false, at: folderURL)
-                FinderDecoration.setCloudFolderIcon(false, at: folderURL)
-                FinderDecoration.setFinderComment(nil, at: folderURL)
+                var status = stat()
+                let updatedStamp = lstat(folderURL.path, &status) == 0 ? FileStamp(status) : localEntry.stamp
+                appliedFolderDecorations[path] = FolderDecorationState(
+                    stamp: updatedStamp,
+                    syncMode: item.syncMode,
+                    inherited: item.syncModeInherited,
+                    folderBytes: effectiveBytes
+                )
             }
         }
 
@@ -520,16 +670,36 @@ final class SyncWorker: @unchecked Sendable {
             if prunedHydrated != checkpoint.hydratedPaths {
                 checkpoint.hydratedPaths = prunedHydrated
                 checkpoint.hydratedAt = checkpoint.hydratedAt.filter { prunedHydrated.contains($0.key) }
-                try saveLocked()
+                checkpointDirty = true
             }
+            try saveIfDirtyLocked(force: true)
         }
 
         // Dropbox-style automatic space reclamation: revert idle, verified-synced temporary
         // copies inside online-only folders back to 0-byte placeholders when over cache budget
         // or past the idle expiry window.
         try evictIdleHydratedCopiesIfNeeded(remote: state.remote, local: &state.local, deliver: safeDeliver)
+        lastEvictionCheckUptime = ProcessInfo.processInfo.systemUptime
 
-        for path in current.subtracting(planned) { safeDeliver(.finished(path)) }
+        // Prune all in-memory stamp caches to live keys so deleted paths never leak memory.
+        verifiedPlaceholders = verifiedPlaceholders.filter { state.local[$0.key]?.materialization == .placeholder }
+        verifiedThumbnails = verifiedThumbnails.filter { state.local[$0.key]?.materialization == .placeholder }
+        thumbnailRetryAfter = thumbnailRetryAfter.filter { state.remote[$0.key] != nil }
+        appliedFolderDecorations = appliedFolderDecorations.filter { state.local[$0.key]?.kind == .folder }
+
+        // Cache converged remote tree snapshot keyed by server `changeSeq` only when this cycle
+        // did not mutate the server and had no skipped/unavailable paths.
+        stateLock.withLock {
+            if let seq = fetchedChangeSeq, !state.didMutateRemote, state.unavailable.isEmpty {
+                cachedRemoteSnapshot = state.remote
+                cachedRemoteChangeSeq = seq
+            } else if state.didMutateRemote {
+                cachedRemoteSnapshot = nil
+                cachedRemoteChangeSeq = nil
+            }
+        }
+
+        safeDeliver(.reconcileFinished(keeping: planned))
         emitSummaries(remote: state.remote, local: state.local, deliver: safeDeliver)
         populateMissingThumbnails(remote: state.remote, local: state.local, deliver: safeDeliver)
     }
@@ -620,7 +790,10 @@ final class SyncWorker: @unchecked Sendable {
             }
         }
         if evictedAny {
-            try stateLock.withLock { try saveLocked() }
+            try stateLock.withLock {
+                checkpointDirty = true
+                try saveIfDirtyLocked(force: true)
+            }
         }
     }
 
@@ -659,22 +832,48 @@ final class SyncWorker: @unchecked Sendable {
         local: [String: LocalEntry],
         deliver: @escaping (SyncUpdate) -> Void
     ) {
+        let now = ProcessInfo.processInfo.systemUptime
         var candidates: [(item: FileItem, sha256: String, stubURL: URL)] = []
         for path in remote.keys.sorted() {
             guard let item = remote[path],
                   item.kind == .file,
                   item.syncMode == .onlineOnly,
                   let sha = item.sha256,
-                  local[path]?.materialization == .placeholder,
-                  FinderDecoration.isThumbnailableMedia(name: item.name, mime: item.mime),
-                  let stubURL = try? mirror.placeholderDestination(for: path),
-                  FileManager.default.fileExists(atPath: stubURL.path),
-                  !FinderDecoration.hasThumbnailState(forSha: sha, at: stubURL) else {
+                  let localEntry = local[path],
+                  localEntry.materialization == .placeholder,
+                  FinderDecoration.isThumbnailableMedia(name: item.name, mime: item.mime) else {
                 continue
             }
-            candidates.append((item, sha, stubURL))
+            if let stamp = localEntry.stamp,
+               let cached = verifiedThumbnails[path],
+               cached.stamp == stamp,
+               cached.sha256 == sha {
+                continue
+            }
+            if let backoff = thumbnailRetryAfter[path],
+               backoff.sha256 == sha,
+               now < backoff.nextAttempt {
+                continue
+            }
+            autoreleasepool {
+                guard let stubURL = try? mirror.placeholderDestination(for: path),
+                      FileManager.default.fileExists(atPath: stubURL.path) else {
+                    return
+                }
+                if FinderDecoration.hasThumbnailState(forSha: sha, at: stubURL) {
+                    if let stamp = localEntry.stamp {
+                        verifiedThumbnails[path] = (stamp: stamp, sha256: sha)
+                    }
+                    thumbnailRetryAfter.removeValue(forKey: path)
+                } else {
+                    candidates.append((item, sha, stubURL))
+                }
+            }
         }
-        guard !candidates.isEmpty else { return }
+        guard !candidates.isEmpty else {
+            pendingThumbnailBackfill = false
+            return
+        }
 
         let batchLimit = 64
         let hasMore = candidates.count > batchLimit
@@ -682,6 +881,10 @@ final class SyncWorker: @unchecked Sendable {
         let queue = DispatchQueue(label: "com.taildrive.thumbnails", attributes: .concurrent)
         let limitSem = DispatchSemaphore(value: 4)
         let group = DispatchGroup()
+        let resultLock = NSLock()
+        var progressedCount = 0
+        var updatedStamps: [(path: String, sha256: String, stamp: FileStamp?)] = []
+        var failedPaths: [(path: String, sha256: String)] = []
 
         for entry in batch {
             guard control.permits() else { break }
@@ -693,24 +896,68 @@ final class SyncWorker: @unchecked Sendable {
                     group.leave()
                 }
                 guard control.permits() else { return }
-                do {
-                    let jpeg = try client.fetchThumbnail(path: entry.item.path, size: 512)
-                    if !jpeg.isEmpty {
-                        FinderDecoration.writeThumbnail(jpeg, sha256: entry.sha256, at: entry.stubURL)
+                autoreleasepool {
+                    do {
+                        let jpeg = try client.fetchThumbnail(path: entry.item.path, size: 512)
+                        if !jpeg.isEmpty {
+                            FinderDecoration.writeThumbnail(jpeg, sha256: entry.sha256, at: entry.stubURL)
+                        } else {
+                            FinderDecoration.markThumbnailUnavailable(sha256: entry.sha256, at: entry.stubURL)
+                        }
+                        var status = stat()
+                        let stamp = lstat(entry.stubURL.path, &status) == 0 ? FileStamp(status) : nil
+                        resultLock.withLock {
+                            progressedCount += 1
+                            updatedStamps.append((entry.item.path, entry.sha256, stamp))
+                        }
+                    } catch FfiError.Http(415, _, _, _) {
+                        FinderDecoration.markThumbnailUnavailable(sha256: entry.sha256, at: entry.stubURL)
+                        var status = stat()
+                        let stamp = lstat(entry.stubURL.path, &status) == 0 ? FileStamp(status) : nil
+                        resultLock.withLock {
+                            progressedCount += 1
+                            updatedStamps.append((entry.item.path, entry.sha256, stamp))
+                        }
+                    } catch FfiError.Http(404, _, _, _) {
+                        // File was removed remotely; ignore until next reconciliation.
+                    } catch {
+                        // Transient error or unsupported server: back off so we never spin-loop.
+                        resultLock.withLock {
+                            failedPaths.append((entry.item.path, entry.sha256))
+                        }
                     }
-                } catch FfiError.Http(415, _, _, _) {
-                    FinderDecoration.markThumbnailUnavailable(sha256: entry.sha256, at: entry.stubURL)
-                } catch FfiError.Http(404, _, _, _) {
-                    // File was removed remotely; ignore until next reconciliation.
-                } catch {
-                    // Transient error or server doesn't support thumbnails yet; retry on next sync.
                 }
             }
         }
         group.wait()
 
-        if hasMore && control.permits() {
+        let finishedAt = ProcessInfo.processInfo.systemUptime
+        for updated in updatedStamps {
+            thumbnailRetryAfter.removeValue(forKey: updated.path)
+            if let stamp = updated.stamp {
+                verifiedThumbnails[updated.path] = (stamp: stamp, sha256: updated.sha256)
+                verifiedPlaceholders[updated.path] = stamp
+            } else {
+                verifiedThumbnails.removeValue(forKey: updated.path)
+            }
+        }
+        for failed in failedPaths {
+            let prev = thumbnailRetryAfter[failed.path]
+            let attempts = (prev?.sha256 == failed.sha256 ? (prev?.attempts ?? 0) : 0) + 1
+            let idx = min(attempts - 1, Self.thumbnailFailureBackoffSeconds.count - 1)
+            let delay = Self.thumbnailFailureBackoffSeconds[idx]
+            thumbnailRetryAfter[failed.path] = (
+                sha256: failed.sha256,
+                attempts: attempts,
+                nextAttempt: finishedAt + delay
+            )
+        }
+
+        if hasMore && progressedCount > 0 && control.permits() {
+            pendingThumbnailBackfill = true
             deliver(.rescan)
+        } else {
+            pendingThumbnailBackfill = false
         }
     }
 
@@ -768,7 +1015,8 @@ final class SyncWorker: @unchecked Sendable {
             }
             checkpoint.record(item)
             checkpoint.touch(path)
-            try saveLocked()
+            checkpointDirty = true
+            try saveIfDirtyLocked(force: true)
             return checkpoint.recent
         }
         safeDeliver(.finished(path))
@@ -787,10 +1035,12 @@ final class SyncWorker: @unchecked Sendable {
 
     func setSyncMode(path: String, mode: SyncMode) throws -> SetSyncModeResponse {
         let response = try client.setSyncMode(path: path, syncMode: mode)
-        if mode == .onlineOnly {
-            try stateLock.withLock {
-                checkpoint.clearHydrated(under: response.item.path)
-                try saveLocked()
+        try stateLock.withLock {
+            cachedRemoteSnapshot = nil
+            cachedRemoteChangeSeq = nil
+            if mode == .onlineOnly, checkpoint.clearHydrated(under: response.item.path) {
+                checkpointDirty = true
+                try saveIfDirtyLocked(force: true)
             }
         }
         return response
@@ -798,8 +1048,10 @@ final class SyncWorker: @unchecked Sendable {
 
     func freeLocalCopies(under path: String) throws {
         try stateLock.withLock {
-            checkpoint.clearHydrated(under: path)
-            try saveLocked()
+            if checkpoint.clearHydrated(under: path) {
+                checkpointDirty = true
+                try saveIfDirtyLocked(force: true)
+            }
         }
     }
 
@@ -895,6 +1147,42 @@ final class SyncWorker: @unchecked Sendable {
         deliver(.folders(summaries, localTotalBytes: localTotal, cloudTotalBytes: cloudTotal))
     }
 
+    private func fetchRemoteSnapshot() throws -> (items: [String: FileItem], changeSeq: UInt64?) {
+        let tryTree = stateLock.withLock { treeEndpointSupported }
+        if tryTree {
+            do {
+                return try fetchRemoteTreeSnapshot()
+            } catch FfiError.Http(404, _, _, _) {
+                stateLock.withLock { treeEndpointSupported = false }
+            }
+        }
+        return (items: try remoteSnapshot(), changeSeq: nil)
+    }
+
+    private func fetchRemoteTreeSnapshot() throws -> (items: [String: FileItem], changeSeq: UInt64?) {
+        var items: [String: FileItem] = [:]
+        var cursor: String?
+        var firstChangeSeq: UInt64?
+        var consistent = true
+
+        repeat {
+            guard control.permits() else { throw FfiError.Cancelled }
+            let page = try client.listTree(cursor: cursor, limit: 5000)
+            if let first = firstChangeSeq {
+                if page.changeSeq != first { consistent = false }
+            } else {
+                firstChangeSeq = page.changeSeq
+            }
+            items.reserveCapacity(items.count + page.items.count)
+            for item in page.items where item.name != ".DS_Store" {
+                items[item.path] = item
+            }
+            cursor = page.nextCursor
+        } while cursor != nil
+
+        return (items: items, changeSeq: consistent ? firstChangeSeq : nil)
+    }
+
     private func remoteSnapshot() throws -> [String: FileItem] {
         let cond = NSCondition()
         var pending = [""]
@@ -978,15 +1266,16 @@ final class SyncWorker: @unchecked Sendable {
                     try mirror.validate(target, expected: nil, path: path)
                     try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
                     state.local[path] = LocalEntry(kind: .folder, size: 0, sha256: nil, materialization: .full)
-                    checkpoint.folders.insert(path)
+                    if checkpoint.folders.insert(path).inserted { checkpointDirty = true }
                 case .conflict:
                     guard let localEntry = state.local[path] else { throw SyncError.changed(path) }
                     try saveConflictLocked(path: path, local: localEntry, remote: state.remote)
+                    checkpointDirty = true
                     shouldRescan = true
                 default:
                     break
                 }
-                try saveLocked()
+                try saveIfDirtyLocked(force: false)
                 return checkpoint.recent
             }
             if shouldRescan { deliver(.rescan) }
@@ -1045,9 +1334,10 @@ final class SyncWorker: @unchecked Sendable {
                     try mirror.validate(target, expected: localEntry, path: path)
                     let created = try client.createFolder(path: path)
                     let recent = try stateLock.withLock {
+                        state.didMutateRemote = true
                         state.remote[path] = created
-                        checkpoint.folders.insert(path)
-                        try saveLocked()
+                        if checkpoint.folders.insert(path).inserted { checkpointDirty = true }
+                        try saveIfDirtyLocked(force: false)
                         return checkpoint.recent
                     }
                     deliver(.finished(path))
@@ -1102,14 +1392,18 @@ final class SyncWorker: @unchecked Sendable {
             } else {
                 do {
                     let expected = state.local[path]
-                    try mirror.writePlaceholder(for: item, server: serverURL, expected: expected)
+                    try autoreleasepool {
+                        try mirror.writePlaceholder(for: item, server: serverURL, expected: expected)
+                    }
+                    verifiedPlaceholders.removeValue(forKey: path)
+                    verifiedThumbnails.removeValue(forKey: path)
                     let recent = try stateLock.withLock {
                         state.local[path] = LocalEntry(
                             kind: .file, size: item.sizeBytes, sha256: hash, materialization: .placeholder
                         )
-                        checkpoint.record(item)
-                        checkpoint.touch(path)
-                        try saveLocked()
+                        if checkpoint.record(item) { checkpointDirty = true }
+                        if checkpoint.touch(path) { checkpointDirty = true }
+                        try saveIfDirtyLocked(force: false)
                         return checkpoint.recent
                     }
                     deliver(.finished(path))
@@ -1256,11 +1550,12 @@ final class SyncWorker: @unchecked Sendable {
                             : 0
                         reservedGrowth = 0
                     }
+                    state.didMutateRemote = true
                     state.quota = result.quota
                     state.remote[path] = result.item
-                    checkpoint.record(result.item)
-                    checkpoint.touch(path)
-                    try saveLocked()
+                    if checkpoint.record(result.item) { checkpointDirty = true }
+                    if checkpoint.touch(path) { checkpointDirty = true }
+                    try saveIfDirtyLocked(force: false)
                     return (result.quota, checkpoint.recent)
                 }
                 deliver(.quota(newQuota))
@@ -1270,8 +1565,10 @@ final class SyncWorker: @unchecked Sendable {
                 guard case .Http(409, "ERR_CONFLICT", _, _) = error, let etag,
                       try remoteItem(path)?.etag != etag else { throw error }
                 let recent = try stateLock.withLock { () -> [String] in
+                    state.didMutateRemote = true
                     try saveConflictLocked(path: path, local: localEntry, remote: state.remote)
-                    try saveLocked()
+                    checkpointDirty = true
+                    try saveIfDirtyLocked(force: true)
                     return checkpoint.recent
                 }
                 deliver(.rescan)
@@ -1327,9 +1624,9 @@ final class SyncWorker: @unchecked Sendable {
                 state.local[path] = LocalEntry(
                     kind: .file, size: item.sizeBytes, sha256: hash, materialization: .full
                 )
-                checkpoint.record(item)
-                checkpoint.touch(path)
-                try saveLocked()
+                if checkpoint.record(item) { checkpointDirty = true }
+                if checkpoint.touch(path) { checkpointDirty = true }
+                try saveIfDirtyLocked(force: false)
                 return checkpoint.recent
             }
             deliver(.finished(path))
@@ -1374,8 +1671,8 @@ final class SyncWorker: @unchecked Sendable {
                     try mirror.delete(target, expected: localEntry, path: path)
                     let recent = try stateLock.withLock { () -> [String] in
                         state.local.removeValue(forKey: path)
-                        checkpoint.remove(path)
-                        try saveLocked()
+                        if checkpoint.remove(path) { checkpointDirty = true }
+                        try saveIfDirtyLocked(force: false)
                         return checkpoint.recent
                     }
                     deliver(.finished(path))
@@ -1431,10 +1728,11 @@ final class SyncWorker: @unchecked Sendable {
                         }
                     }
                     let recent = try stateLock.withLock { () -> [String] in
+                        state.didMutateRemote = true
                         if let updatedQuota { state.quota = updatedQuota }
                         state.remote.removeValue(forKey: path)
-                        checkpoint.remove(path)
-                        try saveLocked()
+                        if checkpoint.remove(path) { checkpointDirty = true }
+                        try saveIfDirtyLocked(force: false)
                         return checkpoint.recent
                     }
                     if let updatedQuota { deliver(.quota(updatedQuota)) }
@@ -1499,8 +1797,8 @@ final class SyncWorker: @unchecked Sendable {
                         state.local[path] = LocalEntry(
                             kind: .file, size: entry.item.sizeBytes, sha256: remoteHash, materialization: .full
                         )
-                        checkpoint.record(entry.item)
-                        try saveLocked()
+                        if checkpoint.record(entry.item) { checkpointDirty = true }
+                        try saveIfDirtyLocked(force: false)
                     }
                     deliver(.finished(path))
                 } catch SyncError.changed {
@@ -1577,8 +1875,17 @@ final class SyncWorker: @unchecked Sendable {
         return nil
     }
 
-    private func saveLocked() throws {
-        try JSONEncoder().encode(checkpoint).write(to: stateFile, options: .atomic)
+    private func saveIfDirtyLocked(force: Bool) throws {
+        guard checkpointDirty else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if !force, now - lastCheckpointSave < Self.checkpointSaveCoalesceInterval {
+            return
+        }
+        try autoreleasepool {
+            try JSONEncoder().encode(checkpoint).write(to: stateFile, options: .atomic)
+        }
+        checkpointDirty = false
+        lastCheckpointSave = now
     }
 
     private func pathDepth(_ path: String) -> Int {

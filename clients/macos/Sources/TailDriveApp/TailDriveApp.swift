@@ -194,12 +194,33 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate {
 
         DispatchQueue.global(qos: .background).async {
             let buildKey = "TailDriveRegisteredExtensionBuild"
+            let bundlePathKey = "TailDriveRegisteredBundlePath"
+            let thumbSchemaKey = "TailDriveThumbnailCacheSchemaVersion"
+            let currentThumbSchema = 2
             let currentBuild = [
                 Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "",
                 Bundle.main.object(forInfoDictionaryKey: "TailDriveCommitSHA") as? String ?? "",
             ].joined(separator: ":")
+            let currentBundlePath = bundleURL.standardizedFileURL.path
             let defaults = UserDefaults.standard
-            let buildChanged = !currentBuild.isEmpty && defaults.string(forKey: buildKey) != currentBuild
+            let previousBuild = defaults.string(forKey: buildKey)
+            let buildChanged = !currentBuild.isEmpty && previousBuild != currentBuild
+            let bundlePathChanged = defaults.string(forKey: bundlePathKey) != currentBundlePath
+            let recordedThumbSchema = defaults.integer(forKey: thumbSchemaKey)
+            let previousBuildNumber = previousBuild
+                .flatMap { $0.split(separator: ":").first }
+                .flatMap { Int($0) } ?? 0
+            // Only invalidate Finder/QuickLook thumbnail caches when the thumbnail rendering schema
+            // itself changes (builds 54+ already ran the v2 migration).
+            let needsThumbnailCacheReset = recordedThumbSchema < currentThumbSchema && previousBuildNumber < 54
+            if recordedThumbSchema < currentThumbSchema && !needsThumbnailCacheReset {
+                defaults.set(currentThumbSchema, forKey: thumbSchemaKey)
+            }
+
+            guard buildChanged || bundlePathChanged || needsThumbnailCacheReset else {
+                return
+            }
+
             let pkill = "/usr/bin/pkill"
             let pluginkit = "/usr/bin/pluginkit"
             let uid = String(getuid())
@@ -212,7 +233,7 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate {
 
             // 1. On upgrade, stop stale pre-upgrade XPC workers BEFORE re-registering so
             //    FinderSync stays enabled afterward and ThumbnailsAgent cannot reuse old binaries.
-            if buildChanged, FileManager.default.isExecutableFile(atPath: pkill) {
+            if (buildChanged || bundlePathChanged), FileManager.default.isExecutableFile(atPath: pkill) {
                 for procName in [
                     "TailDriveThumbnailExtension",
                     "TailDrivePreviewExtension",
@@ -244,10 +265,14 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate {
                 }
             }
 
-            // 4. Once per build upgrade, clear Quick Look & IconServices caches and touch existing
-            //    `.taildrive` placeholders so Finder drops its in-memory thumbnail cache even in
-            //    already-open windows.
-            if buildChanged {
+            if !currentBuild.isEmpty {
+                defaults.set(currentBuild, forKey: buildKey)
+            }
+            defaults.set(currentBundlePath, forKey: bundlePathKey)
+
+            // 4. Only when the thumbnail rendering schema version bumps, clear Quick Look &
+            //    IconServices caches and touch existing `.taildrive` placeholders once.
+            if needsThumbnailCacheReset {
                 let qlmanage = "/usr/bin/qlmanage"
                 if FileManager.default.isExecutableFile(atPath: qlmanage) {
                     Self.runQuietly(qlmanage, ["-r"])
@@ -263,7 +288,7 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
                 _ = FinderDecoration.invalidatePlaceholderThumbnails(under: syncFolder)
-                defaults.set(currentBuild, forKey: buildKey)
+                defaults.set(currentThumbSchema, forKey: thumbSchemaKey)
             }
         }
     }

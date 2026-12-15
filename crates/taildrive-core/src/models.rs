@@ -80,6 +80,8 @@ pub struct HealthResponse {
     pub server_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_build_number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_seq: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +89,13 @@ pub struct ListFilesResponse {
     pub path: String,
     pub items: Vec<FileItem>,
     pub next_cursor: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListTreeResponse {
+    pub items: Vec<FileItem>,
+    pub next_cursor: Option<String>,
+    pub change_seq: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
