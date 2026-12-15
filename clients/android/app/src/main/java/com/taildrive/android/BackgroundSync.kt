@@ -50,6 +50,7 @@ internal object BackgroundNotifications {
     const val NOTIFICATION_ID_TRANSFER = 4101
     const val NOTIFICATION_ID_OFFLINE_PIN = 4102
     const val NOTIFICATION_ID_CAMERA_BACKUP = 4103
+    const val NOTIFICATION_ID_OFFLINE_SYNC = 4104
 
     fun ensureChannel(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
@@ -372,16 +373,25 @@ internal class OfflinePinWorker(context: Context, params: WorkerParameters) : Co
                 drive.offlinePins.update(id, OfflinePinEvent.WaitForNetwork)
                 return@withContext Result.retry()
             }
+            drive.offline.migrateToActiveMirrorIfNeeded(job.account)
             val repository = drive.repositories.open(connection)
             if (job.isFolder) {
                 drive.offlinePins.update(id, OfflinePinEvent.StartScan)
                 postNotification("Scanning ${job.name}…", force = true)
-                val filesToPin = retryTransfer({}) { collectFolderFiles(repository, job.path) }
+                val mirrorRoot = drive.offline.activeMirrorRoot(job.account)
+                val localRootDir = drive.offline.resolveMirrorPath(mirrorRoot, job.path)
+                val hadExistingLocalContent = localRootDir.isDirectory &&
+                    localRootDir.listFiles().orEmpty().any { !isIgnoredMirrorName(it.name) }
+                val (filesToPin, foldersToCreate) = retryTransfer({}) { collectFolderTree(repository, job.path) }
+                for (dirPath in foldersToCreate) {
+                    runCatching { drive.offline.resolveMirrorPath(mirrorRoot, dirPath).mkdirs() }
+                }
                 val total = filesToPin.size
                 val remaining = filesToPin.filter { child ->
                     drive.offline.localFile(job.account, child) == null
                 }
                 val completed = AtomicInteger(total - remaining.size)
+                val needsTwoWayReconcile = AtomicBoolean(hadExistingLocalContent)
                 drive.offlinePins.update(id, OfflinePinEvent.Progress(completed.get(), total))
                 postNotification(
                     if (total == 0) "Finishing…" else "${completed.get()} of $total files",
@@ -414,8 +424,15 @@ internal class OfflinePinWorker(context: Context, params: WorkerParameters) : Co
                                     return@withPermit
                                 }
                                 try {
-                                    downloadAndPinFile(repository, job.account, child) {
-                                        drive.offlinePins.get(id)?.active == true
+                                    val target = drive.offline.resolveMirrorPath(mirrorRoot, child.path)
+                                    if (target.isFile) {
+                                        // Preserve any pre-existing local file (e.g. an existing Obsidian vault);
+                                        // let the trailing 3-way sync reconcile or preserve conflict copies safely.
+                                        needsTwoWayReconcile.set(true)
+                                    } else {
+                                        downloadAndPinFile(repository, job.account, child, explicitPin = false) {
+                                            drive.offlinePins.get(id)?.active == true
+                                        }
                                     }
                                     val done = completed.incrementAndGet()
                                     drive.offlinePins.update(id, OfflinePinEvent.Progress(done, total))
@@ -445,19 +462,25 @@ internal class OfflinePinWorker(context: Context, params: WorkerParameters) : Co
                 }
                 fatalFailure.get()?.let { fatal -> throw fatal }
                 retryableFailure.get()?.let { transient -> throw transient }
-                drive.offline.markFolderPinned(job.account, job.path)
+                drive.offline.markFolderPinned(job.account, job.path, extraSyncedFolders = foldersToCreate)
+                if (needsTwoWayReconcile.get()) {
+                    postNotification("Syncing local changes in ${job.name}…", force = true)
+                    drive.offlineSync.syncAccount(job.account, repository, onlyFolder = job.path)
+                }
+                drive.scheduleOfflineSync(connection, runNow = false)
                 drive.offlinePins.update(id, OfflinePinEvent.Finish(total))
             } else {
                 drive.offlinePins.update(id, OfflinePinEvent.Progress(0, 1))
                 postNotification("Downloading ${job.name}…", progress = 0, max = 1, force = true)
                 drive.transfersCoordinator.downloadPermits.withPermit {
-                    downloadAndPinFile(repository, job.account, job.item) {
+                    downloadAndPinFile(repository, job.account, job.item, explicitPin = true) {
                         drive.offlinePins.get(id)?.active == true
                     }
                 }
                 if (drive.offlinePins.get(id)?.active != true) {
                     return@withContext Result.success()
                 }
+                drive.scheduleOfflineSync(connection, runNow = false)
                 drive.offlinePins.update(id, OfflinePinEvent.Finish(1))
             }
             Result.success()
@@ -482,25 +505,35 @@ internal class OfflinePinWorker(context: Context, params: WorkerParameters) : Co
         }
     }
 
-    private suspend fun collectFolderFiles(repository: TailDriveRepository, rootPath: String): List<DriveItem> {
-        val out = mutableListOf<DriveItem>()
+    private suspend fun collectFolderTree(
+        repository: TailDriveRepository,
+        rootPath: String,
+    ): Pair<List<DriveItem>, List<String>> {
+        val files = mutableListOf<DriveItem>()
+        val folders = mutableListOf(DrivePaths.normalize(rootPath))
         val queue = ArrayDeque<String>()
         queue.add(rootPath)
         while (queue.isNotEmpty()) {
             currentCoroutineContext().ensureActive()
             val dir = queue.removeFirst()
             for (child in repository.listAll(dir)) {
-                if (child.isFolder) queue.add(child.path)
-                else out.add(child)
+                if (isIgnoredMirrorName(child.name)) continue
+                if (child.isFolder) {
+                    folders.add(child.path)
+                    queue.add(child.path)
+                } else {
+                    files.add(child)
+                }
             }
         }
-        return out
+        return files to folders
     }
 
     private suspend fun downloadAndPinFile(
         repository: TailDriveRepository,
         accountKey: String,
         item: DriveItem,
+        explicitPin: Boolean,
         stillActive: () -> Boolean,
     ) {
         withContext(Dispatchers.IO) {
@@ -511,7 +544,7 @@ internal class OfflinePinWorker(context: Context, params: WorkerParameters) : Co
                 repository.download(item.path, tmp)
                 ensureActive()
                 if (!stillActive()) return@withContext
-                drive.offline.installPinnedFile(accountKey, item, tmp)
+                drive.offline.installPinnedFile(accountKey, item, tmp, explicitPin = explicitPin)
             } finally {
                 tmp.delete()
             }

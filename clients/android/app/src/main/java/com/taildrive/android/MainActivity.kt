@@ -79,7 +79,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -100,6 +99,7 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
     val offlinePins by model.offlinePins.collectAsStateWithLifecycle()
     val backups by model.backups.collectAsStateWithLifecycle()
     val offlineIndices by model.offlineIndices.collectAsStateWithLifecycle()
+    val offlineSyncStates by model.offlineSyncStates.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
     val account = state.connection?.accountKey
@@ -107,6 +107,7 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
     val accountOfflinePins = offlinePins.filter { it.account == account }
     val backup = backups[account] ?: BackupStatus()
     val offlineIndex = offlineIndices[account] ?: OfflineIndex()
+    val offlineSync = offlineSyncStates[account] ?: OfflineSyncState()
     val online = network == NetworkState.Connected && state.folderError == null
     var batteryUnrestricted by remember { mutableStateOf(context.isIgnoringBatteryOptimizations()) }
     var promptedNotifications by rememberSaveable { mutableStateOf(false) }
@@ -138,11 +139,15 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
         val selected = state.actionSheetItem?.takeIf { it.id == downloadId }
             ?: state.viewer?.items?.firstOrNull { it.id == downloadId }
             ?: state.files.firstOrNull { it.id == downloadId }
+            ?: state.offlineItems.firstOrNull { it.id == downloadId }
         if (uri != null && selected != null) {
             requestNotificationsOnce()
             model.queueDownload(uri, selected)
         }
         downloadId = null
+    }
+    val legacyStoragePermissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
+        model.onLegacyStoragePermissionResult(results.values.all { it })
     }
     val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         val action = pendingCameraAction
@@ -220,19 +225,29 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
         model.messages.collect { snackbar.showSnackbar(it) }
     }
     LaunchedEffect(model) {
-        model.openExternally.collect { (file, item) ->
-            try {
-                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-                val mime = item.mime?.takeIf { it.isNotBlank() } ?: "*/*"
-                val intent = Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(uri, mime)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        model.localOpenRequests.collect { request ->
+            when (request) {
+                is LocalOpenRequest.OpenFile -> {
+                    val outcome = LocalMirrorAccess.openFileLocally(context, request.file, request.item, request.grantWrite)
+                    if (outcome is LocalOpenOutcome.Failed) model.notify(outcome.message)
                 }
-                context.startActivity(Intent.createChooser(intent, "Open ${item.name} with"))
-            } catch (_: ActivityNotFoundException) {
-                model.notify("No installed app can open ${item.name}.")
-            } catch (failure: Exception) {
-                model.notify(failure.message ?: "Could not open ${item.name}.")
+                is LocalOpenRequest.OpenFolder -> {
+                    val outcome = LocalMirrorAccess.openFolderLocally(context, request.dir)
+                    if (outcome is LocalOpenOutcome.Failed) model.notify(outcome.message)
+                }
+                is LocalOpenRequest.OpenObsidian -> {
+                    val outcome = LocalMirrorAccess.openInObsidian(context, request.target)
+                    if (outcome is LocalOpenOutcome.Failed) model.notify(outcome.message)
+                }
+                LocalOpenRequest.RequestAllFilesAccess -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        if (!LocalMirrorAccess.openAllFilesAccessSettings(context)) {
+                            model.notify("Open Android Settings → Apps → TailDrive → All files access.")
+                        }
+                    } else {
+                        legacyStoragePermissions.launch(LocalMirrorAccess.legacyStoragePermissions())
+                    }
+                }
             }
         }
     }
@@ -248,6 +263,8 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
                 model.query("")
                 search = false
             }
+            state.filter == FilesFilter.Offline && state.offlinePath.isNotEmpty() ->
+                model.offlineFolder(state.offlinePath.substringBeforeLast('/', ""))
             state.filter == FilesFilter.Offline -> model.filter(FilesFilter.All)
             else -> model.folder(state.path.substringBeforeLast('/', ""))
         }
@@ -363,9 +380,14 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
                         state = state,
                         network = network,
                         batteryUnrestricted = batteryUnrestricted,
+                        offlineSync = offlineSync,
+                        hasPinnedOffline = offlineIndex.hasPinnedTargets,
                         connect = model::connect,
                         openTailscale = ::openTailscale,
                         openBatterySettings = ::openBatterySettings,
+                        enableSharedStorage = { model.requestSharedStorageAccess("") },
+                        openMirrorRoot = { model.openFolderLocally("") },
+                        syncOfflineNow = { model.syncOfflineNow(silent = false) },
                         checkForUpdates = model::checkForUpdates,
                         openUrl = ::openUrl,
                     )
@@ -377,6 +399,7 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
                             DriveTab.Files -> FilesPane(
                                 state = state,
                                 offlineIndex = offlineIndex,
+                                offlineSync = offlineSync,
                                 online = online,
                                 showSearch = search,
                                 query = model::query,
@@ -385,6 +408,15 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
                                 openFolder = model::folder,
                                 openFile = model::openViewer,
                                 openActions = model::openActionSheet,
+                                openLocally = model::openLocally,
+                                openFolderLocally = model::openFolderLocally,
+                                syncOffline = { model.syncOfflineNow(silent = false) },
+                                enableSharedStorage = {
+                                    val target = if (state.filter == FilesFilter.Offline) state.offlinePath else state.path
+                                    model.requestSharedStorageAccess(target)
+                                },
+                                obsidianTargetForFolder = model::obsidianTargetForFolder,
+                                openInObsidian = model::openInObsidian,
                                 clearOffline = model::clearOfflineFiles,
                                 refresh = model::refresh,
                                 upload = ::upload,
@@ -453,6 +485,9 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
                     onResolveLocalFile = model::resolveLocalFile,
                     onToggleOffline = ::toggleOffline,
                     onOpenWith = model::openWithExternalApp,
+                    onOpenParentFolder = model::openParentFolderLocally,
+                    obsidianTargetFor = model::obsidianTargetFor,
+                    onOpenInObsidian = model::openInObsidian,
                     onDownload = ::download,
                     onShare = model::share,
                     onShowDetails = model::showDetails,
@@ -465,15 +500,27 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
     if (!state.showSetup) {
         state.actionSheetItem?.let { item ->
             val activePinJob = accountOfflinePins.firstOrNull { it.path == item.path && it.active }
+            val isPinned = offlineIndex.isPinned(item)
+            val inheritedFrom = if (!offlineIndex.isExplicitlyPinned(item)) offlineIndex.pinnedAncestorOf(item.path) else null
+            val obsidianTarget = remember(item.path, isPinned, state.sharedStorageAccess, state.obsidianInstalled) {
+                if (isPinned) model.obsidianTargetFor(item) else null
+            }
             FileActionSheet(
                 item = item,
-                isPinned = offlineIndex.isPinned(item),
+                isPinned = isPinned,
+                inheritedFrom = inheritedFrom,
                 isPinning = item.path in state.pinningPaths,
                 pinJob = activePinJob,
                 online = online,
+                sharedStorageAccess = state.sharedStorageAccess,
+                syncingOffline = offlineSync.syncing,
+                obsidianTarget = obsidianTarget,
                 dismiss = model::dismissActionSheet,
                 onToggleOffline = ::toggleOffline,
-                onOpenWith = model::openWithExternalApp,
+                onOpenLocally = model::openLocally,
+                onOpenParentFolder = model::openParentFolderLocally,
+                onOpenInObsidian = model::openInObsidian,
+                onSyncNow = { target -> model.syncOfflineNow(onlyFolder = target.path, silent = false) },
                 onDownload = ::download,
                 onShare = model::share,
                 onToggleMacSync = model::setMacSyncMode,
@@ -482,7 +529,36 @@ private fun TailDriveApp(model: DriveViewModel = viewModel()) {
             )
         }
         state.detailItem?.let { item ->
-            FileDetailsDialog(item = item, isPinned = offlineIndex.isPinned(item), dismiss = model::dismissDetails)
+            val isPinned = offlineIndex.isPinned(item)
+            FileDetailsDialog(
+                item = item,
+                isPinned = isPinned,
+                localPath = if (isPinned) model.localDisplayPath(item.path) else null,
+                onOpenLocally = if (isPinned) ({ model.openLocally(item) }) else null,
+                dismiss = model::dismissDetails,
+            )
+        }
+        state.storageAccessPrompt?.let { prompt ->
+            AlertDialog(
+                onDismissRequest = model::dismissStorageAccessPrompt,
+                title = { Text("Enable local folder access") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "Allow TailDrive \"All files access\" to mirror offline folders to ${LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH} so you can open them in Files and use them directly as vaults in Obsidian.",
+                        )
+                        Text(prompt.label, style = monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = model::confirmStorageAccessPrompt) {
+                        Text(if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) "Open Settings" else "Allow access")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = model::dismissStorageAccessPrompt) { Text("Not now") }
+                },
+            )
         }
         if (folderDialog) {
             AlertDialog(

@@ -61,6 +61,7 @@ internal class DriveServices(val context: Context) {
     val uiPrefs = BrowserPreferences(context)
     val work by lazy { WorkManager.getInstance(context) }
     val transfersCoordinator = TransferCoordinator()
+    val offlineSync = OfflineSyncEngine(offline, context.cacheDir, transfersCoordinator)
 
     init {
         BackgroundNotifications.ensureChannel(context)
@@ -91,6 +92,9 @@ internal class DriveServices(val context: Context) {
         }
         if (backup.states.value[account]?.enabled == true) {
             scheduleBackup(connection, runNow = false)
+        }
+        if (offline.load(account).hasPinnedTargets) {
+            scheduleOfflineSync(connection, runNow = false)
         }
     }
 }

@@ -44,6 +44,7 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -100,9 +101,14 @@ internal fun SetupPane(
     state: BrowserState,
     network: NetworkState,
     batteryUnrestricted: Boolean,
+    offlineSync: OfflineSyncState,
+    hasPinnedOffline: Boolean,
     connect: (String, String) -> Unit,
     openTailscale: () -> Unit,
     openBatterySettings: () -> Unit,
+    enableSharedStorage: () -> Unit,
+    openMirrorRoot: () -> Unit,
+    syncOfflineNow: () -> Unit,
     checkForUpdates: () -> Unit,
     openUrl: (String) -> Unit,
 ) {
@@ -178,6 +184,39 @@ internal fun SetupPane(
             }
             HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Local offline folder", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    if (state.sharedStorageAccess) {
+                        "Mirrored to ${LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH} for Files and Obsidian (two-way sync)."
+                    } else {
+                        "Grant All files access to mirror offline folders to ${LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH} so Files and Obsidian can open them directly."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                offlineSync.lastMessage?.let { msg ->
+                    Text(msg, style = monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                offlineSync.lastError?.let { err ->
+                    Text(err, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (state.sharedStorageAccess) {
+                        TextButton(onClick = openMirrorRoot) { Text("Open folder") }
+                    } else {
+                        Button(onClick = enableSharedStorage, shape = MaterialTheme.shapes.small) {
+                            Text("Enable ${LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH}")
+                        }
+                    }
+                    if (hasPinnedOffline && network == NetworkState.Connected) {
+                        TextButton(enabled = !offlineSync.syncing, onClick = syncOfflineNow) {
+                            Text(if (offlineSync.syncing) "Syncing…" else "Sync now")
+                        }
+                    }
+                }
+            }
+            HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Background sync", style = MaterialTheme.typography.titleMedium)
                 Text(
                     if (batteryUnrestricted) {
@@ -232,6 +271,7 @@ internal fun SetupPane(
 internal fun FilesPane(
     state: BrowserState,
     offlineIndex: OfflineIndex,
+    offlineSync: OfflineSyncState,
     online: Boolean,
     showSearch: Boolean,
     query: (String) -> Unit,
@@ -240,14 +280,20 @@ internal fun FilesPane(
     openFolder: (String) -> Unit,
     openFile: (DriveItem, List<DriveItem>) -> Unit,
     openActions: (DriveItem) -> Unit,
+    openLocally: (DriveItem) -> Unit,
+    openFolderLocally: (String) -> Unit,
+    syncOffline: () -> Unit,
+    enableSharedStorage: () -> Unit,
+    obsidianTargetForFolder: (String) -> ObsidianVaultTarget?,
+    openInObsidian: (ObsidianVaultTarget) -> Unit,
     clearOffline: () -> Unit,
     refresh: () -> Unit,
     upload: () -> Unit,
     loadThumbnail: suspend (DriveItem, Int) -> Bitmap?,
 ) {
-    val sourceItems = remember(state.files, state.filter, offlineIndex) {
+    val sourceItems = remember(state.files, state.offlineItems, state.filter) {
         if (state.filter == FilesFilter.Offline) {
-            offlineIndex.entries.values.map { it.item }
+            state.offlineItems
         } else {
             state.files
         }
@@ -255,11 +301,20 @@ internal fun FilesPane(
     val visible = remember(sourceItems, state.query, state.sort) {
         val order = when (state.sort) {
             FileSort.Name -> compareBy<DriveItem> { it.name.lowercase() }
-            FileSort.Largest -> compareByDescending<DriveItem> { it.sizeBytes }.thenBy { it.name.lowercase() }
+            FileSort.Largest -> compareByDescending<DriveItem> { if (it.isFolder) it.folderBytes ?: 0L else it.sizeBytes }
+                .thenBy { it.name.lowercase() }
             FileSort.Modified -> compareByDescending<DriveItem> { it.updatedAt }.thenBy { it.name.lowercase() }
         }
         sourceItems.filter { it.name.contains(state.query.trim(), ignoreCase = true) }
             .sortedWith(compareByDescending<DriveItem> { it.isFolder }.then(order))
+    }
+    val activeOfflineFolder = when {
+        state.filter == FilesFilter.Offline -> state.offlinePath
+        state.path.isNotEmpty() && offlineIndex.isInsidePinnedFolder(state.path) -> state.path
+        else -> null
+    }
+    val folderObsidianTarget = remember(activeOfflineFolder, state.sharedStorageAccess, state.obsidianInstalled, offlineIndex) {
+        activeOfflineFolder?.takeIf { it.isNotEmpty() }?.let(obsidianTargetForFolder)
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -290,21 +345,37 @@ internal fun FilesPane(
                 selected = state.filter == FilesFilter.Offline,
                 onClick = { filter(FilesFilter.Offline) },
                 label = {
-                    val count = offlineIndex.entries.size
+                    val count = offlineIndex.entries.size.takeIf { it > 0 } ?: offlineIndex.pinnedFolders.size
                     Text(if (count > 0) "Offline ($count)" else "Offline")
                 },
             )
             Spacer(Modifier.weight(1f))
-            if (state.filter == FilesFilter.Offline && offlineIndex.entries.isNotEmpty()) {
+            if (state.filter == FilesFilter.Offline && offlineIndex.hasPinnedTargets) {
                 Text(formatSize(offlineIndex.totalBytes), style = monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 TextButton(onClick = clearOffline) { Text("Clear") }
             }
         }
 
         if (state.filter == FilesFilter.All) {
-            Breadcrumbs(state.path, state.sort, openFolder, sort)
+            Breadcrumbs("My Drive", state.path, state.sort, openFolder, sort)
+        } else if (state.offlinePath.isNotEmpty()) {
+            Breadcrumbs("Offline", state.offlinePath, state.sort, openFolder, sort)
         } else {
             HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
+        }
+
+        if (activeOfflineFolder != null && (state.filter == FilesFilter.All || offlineIndex.hasPinnedTargets || !state.sharedStorageAccess)) {
+            LocalMirrorBanner(
+                folderPath = activeOfflineFolder,
+                sharedStorageAccess = state.sharedStorageAccess,
+                offlineSync = offlineSync,
+                online = online,
+                obsidianTarget = folderObsidianTarget,
+                onEnableStorage = enableSharedStorage,
+                onOpenFolder = { openFolderLocally(activeOfflineFolder) },
+                onOpenObsidian = { target -> openInObsidian(target) },
+                onSyncNow = syncOffline,
+            )
         }
 
         state.folderError?.takeIf { state.filter == FilesFilter.All }?.let { failure ->
@@ -315,7 +386,8 @@ internal fun FilesPane(
         }
 
         PullToRefreshBox(
-            isRefreshing = state.loading && state.files.isNotEmpty() && state.filter == FilesFilter.All,
+            isRefreshing = (state.loading && state.files.isNotEmpty() && state.filter == FilesFilter.All) ||
+                (offlineSync.syncing && state.filter == FilesFilter.Offline),
             onRefresh = refresh,
             modifier = Modifier.weight(1f),
         ) {
@@ -361,12 +433,13 @@ internal fun FilesPane(
                                 item = item,
                                 isPinned = offlineIndex.isPinned(item),
                                 isPinning = item.path in state.pinningPaths,
-                                showPathSubtitle = state.filter == FilesFilter.Offline,
+                                showPathSubtitle = state.filter == FilesFilter.Offline && state.offlinePath.isEmpty() && !item.isFolder,
                                 loadThumbnail = loadThumbnail,
                                 onOpen = {
                                     if (item.isFolder) openFolder(item.path)
                                     else openFile(item, visible)
                                 },
+                                onOpenLocally = { openLocally(item) },
                                 onMore = { openActions(item) },
                             )
                         }
@@ -378,9 +451,85 @@ internal fun FilesPane(
 }
 
 @Composable
+private fun LocalMirrorBanner(
+    folderPath: String,
+    sharedStorageAccess: Boolean,
+    offlineSync: OfflineSyncState,
+    online: Boolean,
+    obsidianTarget: ObsidianVaultTarget?,
+    onEnableStorage: () -> Unit,
+    onOpenFolder: () -> Unit,
+    onOpenObsidian: (ObsidianVaultTarget) -> Unit,
+    onSyncNow: () -> Unit,
+) {
+    Surface(color = MaterialTheme.colorScheme.surfaceVariant) {
+        Column(Modifier.fillMaxWidth()) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    painterResource(R.drawable.ic_offline_pin),
+                    null,
+                    Modifier.size(16.dp),
+                    tint = if (sharedStorageAccess) LocalDriveColors.current.online else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Column(Modifier.weight(1f)) {
+                    val pathText = if (folderPath.isEmpty()) {
+                        LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH
+                    } else {
+                        "${LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH}/$folderPath"
+                    }
+                    Text(
+                        if (sharedStorageAccess) pathText else "Mirror to ${LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH}",
+                        style = monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val subtitle = when {
+                        !sharedStorageAccess -> "Enable local folder access for Files & Obsidian"
+                        offlineSync.syncing -> "Syncing offline changes…"
+                        offlineSync.lastError != null -> offlineSync.lastError
+                        offlineSync.lastMessage != null -> offlineSync.lastMessage
+                        else -> "Available locally · two-way sync"
+                    }
+                    Text(
+                        subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (offlineSync.lastError != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (!sharedStorageAccess) {
+                    TextButton(onClick = onEnableStorage) { Text("Enable") }
+                } else {
+                    if (obsidianTarget != null) {
+                        TextButton(onClick = { onOpenObsidian(obsidianTarget) }) { Text("Obsidian") }
+                    }
+                    TextButton(onClick = onOpenFolder) { Text("Open") }
+                    if (offlineSync.syncing) {
+                        CircularProgressIndicator(Modifier.size(18.dp).padding(end = 4.dp), strokeWidth = 2.dp)
+                    } else if (online) {
+                        IconButton(onClick = onSyncNow, modifier = Modifier.size(36.dp)) {
+                            Icon(Icons.Default.Refresh, "Sync offline folders", Modifier.size(18.dp))
+                        }
+                    }
+                }
+            }
+            HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
+        }
+    }
+}
+
+@Composable
 private fun EmptyFolderContent(state: BrowserState, online: Boolean, upload: () -> Unit) {
     EmptyPane(
         when {
+            state.filter == FilesFilter.Offline && state.offlinePath.isNotEmpty() -> "This offline folder is empty"
             state.filter == FilesFilter.Offline -> "No offline files yet — tap ⋮ on any file or folder to make it available offline."
             !online && !state.hasFolderSnapshot -> "No cached files"
             state.query.isNotBlank() -> "No matching files"
@@ -433,7 +582,7 @@ private fun QuotaHeader(health: Health) {
 }
 
 @Composable
-private fun Breadcrumbs(path: String, selected: FileSort, open: (String) -> Unit, sort: (FileSort) -> Unit) {
+private fun Breadcrumbs(rootLabel: String, path: String, selected: FileSort, open: (String) -> Unit, sort: (FileSort) -> Unit) {
     val segments = if (path.isEmpty()) emptyList() else path.split('/')
     val scroll = rememberScrollState()
     var openSort by remember { mutableStateOf(false) }
@@ -444,7 +593,7 @@ private fun Breadcrumbs(path: String, selected: FileSort, open: (String) -> Unit
     ) {
         Row(Modifier.weight(1f).horizontalScroll(scroll), verticalAlignment = Alignment.CenterVertically) {
             Text(
-                "My Drive",
+                rootLabel,
                 Modifier.clickable(enabled = segments.isNotEmpty()) { open("") }.padding(vertical = 12.dp),
                 style = MaterialTheme.typography.labelMedium,
             )
@@ -539,6 +688,7 @@ private fun FileRow(
     showPathSubtitle: Boolean,
     loadThumbnail: suspend (DriveItem, Int) -> Bitmap?,
     onOpen: () -> Unit,
+    onOpenLocally: () -> Unit,
     onMore: () -> Unit,
 ) {
     Row(
@@ -582,8 +732,13 @@ private fun FileRow(
                 "${item.path.substringBeforeLast('/', "My Drive")} · ${formatSize(item.sizeBytes)}"
             } else if (item.isFolder) {
                 val fb = item.folderBytes
-                if (fb != null && fb > 0) "${formatSize(fb)} · ${formatDate(item.updatedAt)}"
-                else formatDate(item.updatedAt)
+                val fc = item.folderFileCount
+                when {
+                    fc != null && fc > 0 && fb != null && fb > 0 ->
+                        "$fc ${if (fc == 1L) "file" else "files"} · ${formatSize(fb)}"
+                    fb != null && fb > 0 -> "${formatSize(fb)} · ${formatDate(item.updatedAt)}"
+                    else -> formatDate(item.updatedAt)
+                }
             } else {
                 "${formatSize(item.sizeBytes)} · ${formatDate(item.updatedAt)}"
             }
@@ -594,6 +749,16 @@ private fun FileRow(
                 style = monospace,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+        if (isPinned && !isPinning) {
+            IconButton(onClick = onOpenLocally, modifier = Modifier.size(36.dp)) {
+                Icon(
+                    painterResource(R.drawable.ic_open_in_new),
+                    "Open ${item.name} locally",
+                    Modifier.size(18.dp),
+                    tint = LocalDriveColors.current.online,
+                )
+            }
         }
         IconButton(onClick = onMore) {
             Icon(Icons.Default.MoreVert, "Actions for ${item.name}", Modifier.size(18.dp))
@@ -926,18 +1091,26 @@ internal fun TransfersPane(
 internal fun FileActionSheet(
     item: DriveItem,
     isPinned: Boolean,
+    inheritedFrom: String?,
     isPinning: Boolean,
     pinJob: OfflinePinJob? = null,
     online: Boolean,
+    sharedStorageAccess: Boolean,
+    syncingOffline: Boolean,
+    obsidianTarget: ObsidianVaultTarget?,
     dismiss: () -> Unit,
     onToggleOffline: (DriveItem) -> Unit,
-    onOpenWith: (DriveItem) -> Unit,
+    onOpenLocally: (DriveItem) -> Unit,
+    onOpenParentFolder: (DriveItem) -> Unit,
+    onOpenInObsidian: (ObsidianVaultTarget) -> Unit,
+    onSyncNow: (DriveItem) -> Unit,
     onDownload: (DriveItem) -> Unit,
     onShare: (DriveItem) -> Unit,
     onToggleMacSync: (DriveItem, Boolean) -> Unit,
     onDetails: (DriveItem) -> Unit,
     onDelete: (DriveItem) -> Unit,
 ) {
+    val toggleEnabled = !isPinning && inheritedFrom == null && (online || isPinned)
     ModalBottomSheet(
         onDismissRequest = dismiss,
         containerColor = MaterialTheme.colorScheme.surface,
@@ -962,7 +1135,7 @@ internal fun FileActionSheet(
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .clickable(enabled = online || isPinned || isPinning) { onToggleOffline(item) }
+                    .clickable(enabled = toggleEnabled || isPinning) { onToggleOffline(item) }
                     .padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -979,6 +1152,8 @@ internal fun FileActionSheet(
                         isPinning && pinJob != null && pinJob.isFolder && pinJob.totalFiles > 0 ->
                             "Downloading in background (${pinJob.completedFiles}/${pinJob.totalFiles} files) · Tap to cancel"
                         isPinning -> "Downloading offline copy in background… Tap to cancel"
+                        inheritedFrom != null -> "Available offline via $inheritedFrom"
+                        isPinned && sharedStorageAccess -> "Two-way synced in ${LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH}"
                         isPinned -> "Stored locally on this phone"
                         else -> "Online-only on this phone"
                     }
@@ -993,22 +1168,55 @@ internal fun FileActionSheet(
                 } else {
                     Switch(
                         checked = isPinned,
-                        enabled = online || isPinned,
+                        enabled = toggleEnabled,
                         onCheckedChange = { onToggleOffline(item) },
                     )
                 }
             }
 
-            if (!item.isFolder) {
+            if (isPinned) {
+                SheetActionRow(
+                    label = if (item.isFolder) "Open folder locally" else "Open locally…",
+                    enabled = true,
+                    icon = { Icon(painterResource(R.drawable.ic_open_in_new), null, Modifier.size(20.dp)) },
+                    onClick = { dismiss(); onOpenLocally(item) },
+                )
+                if (obsidianTarget != null) {
+                    SheetActionRow(
+                        label = if (item.isFolder) "Open vault in Obsidian" else "Open note in Obsidian",
+                        enabled = true,
+                        icon = { Icon(painterResource(R.drawable.ic_open_in_new), null, Modifier.size(20.dp)) },
+                        onClick = { dismiss(); onOpenInObsidian(obsidianTarget) },
+                    )
+                }
+                if (!item.isFolder) {
+                    SheetActionRow(
+                        label = "Open folder locally",
+                        enabled = true,
+                        icon = { Icon(painterResource(R.drawable.ic_folder), null, Modifier.size(20.dp)) },
+                        onClick = { dismiss(); onOpenParentFolder(item) },
+                    )
+                } else {
+                    SheetActionRow(
+                        label = if (syncingOffline) "Syncing offline folder…" else "Sync now",
+                        enabled = online && !syncingOffline,
+                        icon = { Icon(Icons.Default.Refresh, null, Modifier.size(20.dp)) },
+                        onClick = { dismiss(); onSyncNow(item) },
+                    )
+                }
+            } else if (!item.isFolder) {
                 SheetActionRow(
                     label = "Open with…",
-                    enabled = online || isPinned,
+                    enabled = online,
                     icon = { Icon(painterResource(R.drawable.ic_open_in_new), null, Modifier.size(20.dp)) },
-                    onClick = { dismiss(); onOpenWith(item) },
+                    onClick = { dismiss(); onOpenLocally(item) },
                 )
+            }
+
+            if (!item.isFolder) {
                 SheetActionRow(
                     label = "Save copy to device",
-                    enabled = online,
+                    enabled = online || isPinned,
                     icon = { Icon(painterResource(R.drawable.ic_download), null, Modifier.size(20.dp)) },
                     onClick = { dismiss(); onDownload(item) },
                 )
@@ -1080,7 +1288,13 @@ private fun SheetActionRow(
 }
 
 @Composable
-internal fun FileDetailsDialog(item: DriveItem, isPinned: Boolean, dismiss: () -> Unit) {
+internal fun FileDetailsDialog(
+    item: DriveItem,
+    isPinned: Boolean,
+    localPath: String?,
+    onOpenLocally: (() -> Unit)?,
+    dismiss: () -> Unit,
+) {
     AlertDialog(
         onDismissRequest = dismiss,
         title = { Text(item.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
@@ -1088,6 +1302,10 @@ internal fun FileDetailsDialog(item: DriveItem, isPinned: Boolean, dismiss: () -
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Path", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(item.path, style = monospace)
+                if (isPinned && localPath != null) {
+                    Text("Local mirror", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    SelectionContainer { Text(localPath, style = monospace) }
+                }
                 Text(
                     if (item.isFolder) "Folder · ${formatDate(item.updatedAt)}"
                     else "${formatSize(item.sizeBytes)} · ${item.mime ?: "File"} · ${formatDate(item.updatedAt)}",
@@ -1108,7 +1326,16 @@ internal fun FileDetailsDialog(item: DriveItem, isPinned: Boolean, dismiss: () -
                 }
             }
         },
-        confirmButton = { TextButton(onClick = dismiss) { Text("Close") } },
+        confirmButton = {
+            if (isPinned && onOpenLocally != null) {
+                TextButton(onClick = { dismiss(); onOpenLocally() }) { Text("Open locally") }
+            } else {
+                TextButton(onClick = dismiss) { Text("Close") }
+            }
+        },
+        dismissButton = if (isPinned && onOpenLocally != null) {
+            { TextButton(onClick = dismiss) { Text("Close") } }
+        } else null,
     )
 }
 

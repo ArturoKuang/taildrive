@@ -112,6 +112,9 @@ internal fun MediaViewerScreen(
     onResolveLocalFile: suspend (DriveItem) -> File,
     onToggleOffline: (DriveItem) -> Unit,
     onOpenWith: (DriveItem) -> Unit,
+    onOpenParentFolder: (DriveItem) -> Unit,
+    obsidianTargetFor: (DriveItem) -> ObsidianVaultTarget?,
+    onOpenInObsidian: (ObsidianVaultTarget) -> Unit,
     onDownload: (DriveItem) -> Unit,
     onShare: (DriveItem) -> Unit,
     onShowDetails: (DriveItem) -> Unit,
@@ -128,6 +131,9 @@ internal fun MediaViewerScreen(
     val current = items[pagerState.currentPage.coerceIn(0, items.lastIndex)]
     val isPinned = offlineIndex.isPinned(current)
     val isPinning = current.path in pinningPaths
+    val obsidianTarget = remember(current.path, isPinned) {
+        if (isPinned) obsidianTargetFor(current) else null
+    }
     var chromeVisible by remember { mutableStateOf(true) }
     var overflowOpen by remember { mutableStateOf(false) }
 
@@ -197,6 +203,15 @@ internal fun MediaViewerScreen(
                             maxLines = 1,
                         )
                     }
+                    if (isPinned) {
+                        IconButton(onClick = { onOpenWith(current) }) {
+                            Icon(
+                                painterResource(R.drawable.ic_open_in_new),
+                                "Open locally",
+                                tint = ViewerText,
+                            )
+                        }
+                    }
                     IconButton(
                         enabled = !isPinning && (online || isPinned),
                         onClick = { onToggleOffline(current) },
@@ -224,10 +239,22 @@ internal fun MediaViewerScreen(
                         }
                         DropdownMenu(expanded = overflowOpen, onDismissRequest = { overflowOpen = false }) {
                             DropdownMenuItem(
-                                text = { Text("Open with…") },
+                                text = { Text(if (isPinned) "Open locally…" else "Open with…") },
                                 enabled = online || isPinned,
                                 onClick = { overflowOpen = false; onOpenWith(current) },
                             )
+                            if (obsidianTarget != null) {
+                                DropdownMenuItem(
+                                    text = { Text("Open in Obsidian") },
+                                    onClick = { overflowOpen = false; onOpenInObsidian(obsidianTarget) },
+                                )
+                            }
+                            if (isPinned) {
+                                DropdownMenuItem(
+                                    text = { Text("Open folder locally") },
+                                    onClick = { overflowOpen = false; onOpenParentFolder(current) },
+                                )
+                            }
                             DropdownMenuItem(
                                 text = { Text(if (isPinned) "Remove from offline" else "Make available offline") },
                                 enabled = !isPinning && (online || isPinned),
@@ -235,7 +262,7 @@ internal fun MediaViewerScreen(
                             )
                             DropdownMenuItem(
                                 text = { Text("Save copy to device") },
-                                enabled = online,
+                                enabled = online || isPinned,
                                 onClick = { overflowOpen = false; onDownload(current) },
                             )
                             DropdownMenuItem(

@@ -61,6 +61,7 @@ private class NativeTailDriveRepository(
         path: String,
         source: UploadSource,
         progress: (TransferProgress) -> Unit,
+        ifMatch: String?,
     ): UploadResult {
         val observer = observer(progress)
         var replay = false
@@ -73,7 +74,7 @@ private class NativeTailDriveRepository(
             }
             replay = true
             call {
-                val result = uploadWithProgress(DrivePaths.normalize(path), source.file.absolutePath, null, observer)
+                val result = uploadWithProgress(DrivePaths.normalize(path), source.file.absolutePath, ifMatch, observer)
                 val item = result.item.model()
                 if (!source.digest.hex.equals(item.sha256, ignoreCase = true)) {
                     throw DriveFailure("ERR_INVALID_RESPONSE", "The server did not confirm the uploaded SHA-256.")
@@ -166,6 +167,7 @@ private fun FileItem.model() = DriveItem(
     sizeBytes = sizeBytes.toLong(),
     mime = mime,
     sha256 = sha256,
+    etag = etag,
     updatedAt = updatedAt,
     syncMode = if (syncMode == SyncMode.ONLINE_ONLY) "online_only" else "offline",
     syncModeInherited = syncModeInherited,

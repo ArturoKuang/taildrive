@@ -55,13 +55,16 @@ internal class HttpTailDriveRepository(
         path: String,
         source: UploadSource,
         progress: (TransferProgress) -> Unit,
+        ifMatch: String?,
     ): UploadResult = withContext(kotlinx.coroutines.Dispatchers.IO) {
         val remote = DrivePaths.normalize(path)
         val result = if (source.digest.bytes > MULTIPART_THRESHOLD) {
-            uploadParts(remote, source, progress)
+            uploadParts(remote, source, progress, ifMatch)
         } else {
-            val request = request("files", path = remote)
+            val builder = request("files", path = remote)
                 .header(CHECKSUM_HEADER, source.digest.hex)
+            if (ifMatch != null) builder.header("If-Match", ifMatch)
+            val request = builder
                 .put(object : RequestBody() {
                     override fun contentType(): MediaType = source.mime?.toMediaTypeOrNull() ?: BINARY
                     override fun contentLength(): Long = source.digest.bytes
@@ -91,6 +94,7 @@ internal class HttpTailDriveRepository(
         path: String,
         source: UploadSource,
         progress: (TransferProgress) -> Unit,
+        ifMatch: String? = null,
     ): UploadResult {
         val total = source.digest.bytes
         val session = retryTransfer(progress, pause) {
@@ -120,9 +124,10 @@ internal class HttpTailDriveRepository(
                     part++
                 }
             }
-            val complete = request("uploads", session.id, "complete")
+            val completeBuilder = request("uploads", session.id, "complete")
                 .header(CHECKSUM_HEADER, source.digest.hex)
-                .post(ByteArray(0).toRequestBody()).build()
+            if (ifMatch != null) completeBuilder.header("If-Match", ifMatch)
+            val complete = completeBuilder.post(ByteArray(0).toRequestBody()).build()
             return commit(path, source.digest, progress) { json(complete) }
         } catch (failure: Exception) {
             // Retain the server session after a network failure so initialization can recover it.

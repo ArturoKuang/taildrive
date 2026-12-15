@@ -79,6 +79,7 @@ class TransferQueueTest {
                     path: String,
                     source: UploadSource,
                     progress: (TransferProgress) -> Unit,
+                    ifMatch: String?,
                 ): UploadResult {
                     val cur = activeUploads.incrementAndGet()
                     maxUploads.accumulateAndGet(cur, ::maxOf)

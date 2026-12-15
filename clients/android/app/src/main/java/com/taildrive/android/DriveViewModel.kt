@@ -6,6 +6,7 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import java.io.File
+import java.io.IOException
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -22,6 +23,18 @@ import kotlinx.coroutines.withContext
 internal enum class DriveTab(val title: String) { Files("Files"), Backup("Backup"), Transfers("Transfers") }
 internal enum class FileSort(val label: String) { Name("Name"), Largest("Largest"), Modified("Modified") }
 internal enum class FilesFilter(val label: String) { All("All"), Offline("Offline") }
+
+internal sealed interface LocalOpenRequest {
+    data class OpenFile(val file: File, val item: DriveItem, val grantWrite: Boolean) : LocalOpenRequest
+    data class OpenFolder(val dir: File) : LocalOpenRequest
+    data class OpenObsidian(val target: ObsidianVaultTarget) : LocalOpenRequest
+    data object RequestAllFilesAccess : LocalOpenRequest
+}
+
+internal data class StorageAccessPrompt(
+    val targetFolderPath: String? = null,
+    val label: String = LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH,
+)
 
 internal data class UpdateBannerState(
     val currentVersion: String? = null,
@@ -54,7 +67,9 @@ internal data class BrowserState(
     val health: Health? = null,
     val tab: DriveTab = DriveTab.Files,
     val path: String = "",
+    val offlinePath: String = "",
     val files: List<DriveItem> = emptyList(),
+    val offlineItems: List<DriveItem> = emptyList(),
     val query: String = "",
     val sort: FileSort = FileSort.Name,
     val filter: FilesFilter = FilesFilter.All,
@@ -70,6 +85,9 @@ internal data class BrowserState(
     val share: ShareLink? = null,
     val update: UpdateBannerState = UpdateBannerState(),
     val freeUp: FreeUpState = FreeUpState(),
+    val sharedStorageAccess: Boolean = false,
+    val obsidianInstalled: Boolean = false,
+    val storageAccessPrompt: StorageAccessPrompt? = null,
 ) {
     val showSetup: Boolean get() = !initializing && (connection == null || editingConnection)
 }
@@ -83,31 +101,53 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
     val offlinePins = drive.offlinePins.jobs
     val backups = drive.backup.states
     val offlineIndices = drive.offline.indices
+    val offlineSyncStates = drive.offlineSync.states
     private val notices = Channel<String>(Channel.BUFFERED)
     val messages = notices.receiveAsFlow()
-    private val openFileRequests = Channel<Pair<File, DriveItem>>(Channel.BUFFERED)
-    val openExternally = openFileRequests.receiveAsFlow()
+    private val openRequests = Channel<LocalOpenRequest>(Channel.BUFFERED)
+    val localOpenRequests = openRequests.receiveAsFlow()
     private var browserJob: Job? = null
     private var connectingJob: Job? = null
     private var freeUpJob: Job? = null
+    private var offlineSyncJob: Job? = null
+    private var pendingLocalFolderAfterGrant: String? = null
+    private var lastAutoSyncAttemptMs: Long = 0L
 
     init {
         viewModelScope.launch {
             try {
+                val hasShared = LocalMirrorAccess.hasSharedStorageAccess(drive.context)
+                val hasObsidian = LocalMirrorAccess.isObsidianInstalled(drive.context)
                 val existing = drive.activeConnection()
                 if (existing != null) {
-                    withContext(Dispatchers.IO) { drive.offline.load(existing.accountKey) }
+                    withContext(Dispatchers.IO) {
+                        drive.offline.load(existing.accountKey)
+                        if (hasShared) drive.offline.migrateToActiveMirrorIfNeeded(existing.accountKey)
+                    }
+                }
+                val initialOfflineItems = if (existing != null) {
+                    withContext(Dispatchers.IO) { drive.offline.listOfflineItems(existing.accountKey, "") }
+                } else {
+                    emptyList()
                 }
                 val activePinPaths = drive.offlinePins.jobs.value
                     .filter { it.account == existing?.accountKey && it.active }
                     .map { it.path }
                     .toSet()
                 mutable.update {
-                    it.copy(connection = existing, initializing = false, pinningPaths = activePinPaths)
+                    it.copy(
+                        connection = existing,
+                        initializing = false,
+                        sharedStorageAccess = hasShared,
+                        obsidianInstalled = hasObsidian,
+                        offlineItems = initialOfflineItems,
+                        pinningPaths = activePinPaths,
+                    )
                 }
                 if (existing != null) {
                     resumeWork(existing)
                     refresh()
+                    maybeAutoSyncOffline(existing)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -120,7 +160,10 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
             network.collect { status ->
                 if (status != previous) {
                     if (status == NetworkState.Connected) {
-                        state.value.connection?.let { resumeWork(it, reconnecting = true) }
+                        state.value.connection?.let { conn ->
+                            resumeWork(conn, reconnecting = true)
+                            maybeAutoSyncOffline(conn, force = true)
+                        }
                         refresh()
                     }
                     previous = status
@@ -153,11 +196,15 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                 changed.forEach { job ->
                     when (job.phase) {
                         OfflinePinPhase.Done -> {
+                            if (account != null) reloadOfflineItems(account, state.value.offlinePath)
+                            val where = if (state.value.sharedStorageAccess) {
+                                " in ${LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH}/${job.path}"
+                            } else ""
                             val message = if (job.isFolder) {
                                 val count = job.totalFiles
-                                "Made ${job.name} available offline ($count ${if (count == 1) "file" else "files"})"
+                                "Made ${job.name} available offline$where ($count ${if (count == 1) "file" else "files"})"
                             } else {
-                                "${job.name} is now available offline"
+                                "${job.name} is now available offline$where"
                             }
                             notices.trySend(message)
                         }
@@ -168,6 +215,12 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                     }
                 }
                 previous = jobs.associate { it.id to it.phase }
+            }
+        }
+        viewModelScope.launch {
+            offlineIndices.collect {
+                val account = state.value.connection?.accountKey ?: return@collect
+                reloadOfflineItems(account, state.value.offlinePath)
             }
         }
     }
@@ -183,26 +236,37 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                 }
                 val health = drive.repositories.open(connection).health()
                 val previous = state.value.connection
+                val hasShared = LocalMirrorAccess.hasSharedStorageAccess(drive.context)
+                val hasObsidian = LocalMirrorAccess.isObsidianInstalled(drive.context)
                 withContext(Dispatchers.IO) {
                     drive.credentials.save(connection)
                     drive.offline.load(connection.accountKey)
+                    if (hasShared) drive.offline.migrateToActiveMirrorIfNeeded(connection.accountKey)
                 }
                 if (previous != null && previous.accountKey != connection.accountKey) {
                     drive.stopBackup(previous.accountKey)
+                    drive.stopOfflineSync(previous.accountKey)
                 }
                 val activePinPaths = drive.offlinePins.jobs.value
                     .filter { it.account == connection.accountKey && it.active }
                     .map { it.path }
                     .toSet()
+                val offlineItems = withContext(Dispatchers.IO) {
+                    drive.offline.listOfflineItems(connection.accountKey, "")
+                }
                 mutable.value = BrowserState(
                     initializing = false,
                     connection = connection,
                     health = health,
                     gridView = drive.uiPrefs.gridView,
                     pinningPaths = activePinPaths,
+                    sharedStorageAccess = hasShared,
+                    obsidianInstalled = hasObsidian,
+                    offlineItems = offlineItems,
                 )
                 resumeWork(connection)
                 refresh()
+                maybeAutoSyncOffline(connection, force = true)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -228,23 +292,77 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
 
     fun onResume() {
         drive.network.update()
+        val hasShared = LocalMirrorAccess.hasSharedStorageAccess(drive.context)
+        val hasObsidian = LocalMirrorAccess.isObsidianInstalled(drive.context)
+        val gainedShared = hasShared && !state.value.sharedStorageAccess
+        mutable.update { it.copy(sharedStorageAccess = hasShared, obsidianInstalled = hasObsidian) }
+
         val connection = state.value.connection ?: return
         resumeWork(connection)
         if (state.value.folderError != null && drive.network.current() == NetworkState.Connected) {
             refresh()
+        }
+        viewModelScope.launch {
+            if (hasShared) {
+                val migrated = withContext(Dispatchers.IO) {
+                    drive.offline.migrateToActiveMirrorIfNeeded(connection.accountKey)
+                }
+                if (migrated > 0) {
+                    notices.trySend("Mirrored $migrated offline ${if (migrated == 1) "file" else "files"} to ${LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH}")
+                }
+                val pendingFolder = pendingLocalFolderAfterGrant
+                if (pendingFolder != null) {
+                    pendingLocalFolderAfterGrant = null
+                    openFolderLocally(pendingFolder)
+                }
+            } else {
+                pendingLocalFolderAfterGrant = null
+            }
+            reloadOfflineItems(connection.accountKey, state.value.offlinePath)
+            if (gainedShared && drive.offline.load(connection.accountKey).hasPinnedTargets) {
+                maybeAutoSyncOffline(connection, force = true)
+            } else {
+                maybeAutoSyncOffline(connection, force = false)
+            }
+        }
+    }
+
+    fun onLegacyStoragePermissionResult(granted: Boolean) {
+        if (granted) {
+            onResume()
+        } else {
+            pendingLocalFolderAfterGrant = null
+            notices.trySend("Allow storage access to mirror offline folders to ${LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH}.")
         }
     }
 
     fun tab(tab: DriveTab) { mutable.update { it.copy(tab = tab) } }
     fun query(query: String) { mutable.update { it.copy(query = query) } }
     fun sort(sort: FileSort) { mutable.update { it.copy(sort = sort) } }
-    fun filter(filter: FilesFilter) { mutable.update { it.copy(filter = filter) } }
     fun toggleGridView() {
         val next = mutable.updateAndGet { it.copy(gridView = !it.gridView) }.gridView
         drive.uiPrefs.gridView = next
     }
 
+    fun filter(filter: FilesFilter) {
+        mutable.update {
+            it.copy(
+                filter = filter,
+                query = "",
+                offlinePath = if (filter == FilesFilter.All) "" else it.offlinePath,
+            )
+        }
+        val account = state.value.connection?.accountKey ?: return
+        if (filter == FilesFilter.Offline) {
+            viewModelScope.launch { reloadOfflineItems(account, state.value.offlinePath) }
+        }
+    }
+
     fun folder(path: String) {
+        if (state.value.filter == FilesFilter.Offline) {
+            offlineFolder(path)
+            return
+        }
         mutable.update {
             it.copy(
                 tab = DriveTab.Files,
@@ -256,6 +374,19 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
             )
         }
         refresh()
+    }
+
+    fun offlineFolder(path: String) {
+        mutable.update {
+            it.copy(
+                tab = DriveTab.Files,
+                filter = FilesFilter.Offline,
+                offlinePath = path,
+                query = "",
+            )
+        }
+        val account = state.value.connection?.accountKey ?: return
+        viewModelScope.launch { reloadOfflineItems(account, path) }
     }
 
     fun openViewer(item: DriveItem, siblings: List<DriveItem>) {
@@ -273,20 +404,73 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
     fun showDetails(item: DriveItem) { mutable.update { it.copy(actionSheetItem = null, detailItem = item) } }
     fun dismissDetails() { mutable.update { it.copy(detailItem = null) } }
 
+    fun dismissStorageAccessPrompt() {
+        pendingLocalFolderAfterGrant = null
+        mutable.update { it.copy(storageAccessPrompt = null) }
+    }
+
+    fun confirmStorageAccessPrompt() {
+        val target = state.value.storageAccessPrompt?.targetFolderPath
+        pendingLocalFolderAfterGrant = target
+        mutable.update { it.copy(storageAccessPrompt = null) }
+        openRequests.trySend(LocalOpenRequest.RequestAllFilesAccess)
+    }
+
+    fun requestSharedStorageAccess(targetFolderPath: String? = null) {
+        if (LocalMirrorAccess.hasSharedStorageAccess(drive.context)) {
+            if (targetFolderPath != null) openFolderLocally(targetFolderPath)
+            return
+        }
+        pendingLocalFolderAfterGrant = targetFolderPath
+        openRequests.trySend(LocalOpenRequest.RequestAllFilesAccess)
+    }
+
     fun refresh() {
         val connection = state.value.connection ?: return
+        if (state.value.filter == FilesFilter.Offline) {
+            viewModelScope.launch {
+                reloadOfflineItems(connection.accountKey, state.value.offlinePath)
+                if (drive.network.current() == NetworkState.Connected) {
+                    syncOfflineNow(silent = false)
+                }
+            }
+            return
+        }
         val path = state.value.path
         browserJob?.cancel()
         browserJob = viewModelScope.launch {
             mutable.update { it.copy(loading = true, folderError = null) }
             try {
                 val cached = withContext(Dispatchers.IO) { drive.cache.read(connection, path) }
+                val offlineIndex = withContext(Dispatchers.IO) { drive.offline.load(connection.accountKey) }
+                val inPinnedFolder = path.isNotEmpty() && offlineIndex.isInsidePinnedFolder(path)
+                val localChildren = if (inPinnedFolder) {
+                    withContext(Dispatchers.IO) { drive.offline.listOfflineItems(connection.accountKey, path) }
+                } else {
+                    emptyList()
+                }
+
+                val connected = drive.network.current() == NetworkState.Connected
+                if (!connected && inPinnedFolder) {
+                    mutable.update {
+                        it.copy(
+                            files = localChildren,
+                            health = it.health ?: cached?.health,
+                            hasFolderSnapshot = true,
+                        )
+                    }
+                    return@launch
+                }
                 if (cached != null) {
                     mutable.update {
                         it.copy(files = cached.items, health = it.health ?: cached.health, hasFolderSnapshot = true)
                     }
+                } else if (inPinnedFolder) {
+                    mutable.update {
+                        it.copy(files = localChildren, hasFolderSnapshot = true)
+                    }
                 }
-                if (drive.network.current() != NetworkState.Connected) return@launch
+                if (!connected) return@launch
                 val repository = drive.repositories.open(connection)
                 val health = repository.health()
                 mutable.update { it.copy(health = health) }
@@ -347,12 +531,25 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
     }
 
     fun openWithExternalApp(item: DriveItem) {
-        if (item.isFolder) return
+        if (item.isFolder) {
+            openFolderLocally(item.path)
+            return
+        }
         viewModelScope.launch {
             try {
-                notices.trySend("Preparing ${item.name}…")
-                val file = resolveLocalFile(item)
-                openFileRequests.trySend(file to item)
+                val connection = requireConnection()
+                val existingLocal = withContext(Dispatchers.IO) {
+                    drive.offline.localFileAnyVersion(connection.accountKey, item.path)
+                }
+                val file = if (existingLocal != null) {
+                    existingLocal
+                } else {
+                    notices.trySend("Preparing ${item.name}…")
+                    resolveLocalFile(item)
+                }
+                val inShared = state.value.sharedStorageAccess &&
+                    LocalMirrorAccess.isInsideDirectory(LocalMirrorAccess.sharedMirrorRoot(), file)
+                openRequests.trySend(LocalOpenRequest.OpenFile(file, item, grantWrite = inShared))
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -361,24 +558,136 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
         }
     }
 
+    fun openLocally(item: DriveItem) {
+        if (item.isFolder) {
+            openFolderLocally(item.path)
+        } else {
+            openWithExternalApp(item)
+        }
+    }
+
+    fun openFolderLocally(folderPath: String) {
+        val account = state.value.connection?.accountKey ?: return
+        if (!LocalMirrorAccess.hasSharedStorageAccess(drive.context)) {
+            val label = if (folderPath.isEmpty()) {
+                LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH
+            } else {
+                "${LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH}/$folderPath"
+            }
+            mutable.update { it.copy(storageAccessPrompt = StorageAccessPrompt(folderPath, label)) }
+            return
+        }
+        viewModelScope.launch {
+            val dir = withContext(Dispatchers.IO) {
+                drive.offline.migrateToActiveMirrorIfNeeded(account)
+                drive.offline.localFolder(account, folderPath)
+            }
+            if (dir == null) {
+                notices.trySend("Make this folder available offline first to open it locally.")
+                return@launch
+            }
+            openRequests.trySend(LocalOpenRequest.OpenFolder(dir))
+        }
+    }
+
+    fun openParentFolderLocally(item: DriveItem) {
+        val parent = item.path.substringBeforeLast('/', "")
+        openFolderLocally(parent)
+    }
+
+    fun obsidianTargetFor(item: DriveItem): ObsidianVaultTarget? {
+        if (!state.value.obsidianInstalled || !state.value.sharedStorageAccess) return null
+        val account = state.value.connection?.accountKey ?: return null
+        val sharedRoot = LocalMirrorAccess.sharedMirrorRoot()
+        val local = if (item.isFolder) {
+            drive.offline.localFolder(account, item.path)
+        } else {
+            drive.offline.localFileAnyVersion(account, item.path)
+        } ?: return null
+        return LocalMirrorAccess.findObsidianVault(sharedRoot, local)
+    }
+
+    fun obsidianTargetForFolder(folderPath: String): ObsidianVaultTarget? {
+        if (!state.value.obsidianInstalled || !state.value.sharedStorageAccess || folderPath.isEmpty()) return null
+        val account = state.value.connection?.accountKey ?: return null
+        val dir = drive.offline.localFolder(account, folderPath) ?: return null
+        return LocalMirrorAccess.findObsidianVault(LocalMirrorAccess.sharedMirrorRoot(), dir)
+    }
+
+    fun openInObsidian(target: ObsidianVaultTarget) {
+        openRequests.trySend(LocalOpenRequest.OpenObsidian(target))
+    }
+
+    fun localDisplayPath(path: String): String? {
+        if (!state.value.sharedStorageAccess) return null
+        return if (path.isEmpty()) {
+            LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH
+        } else {
+            "${LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH}/$path"
+        }
+    }
+
+    fun syncOfflineNow(onlyFolder: String? = null, silent: Boolean = false) {
+        val connection = state.value.connection ?: return
+        if (offlineSyncJob?.isActive == true) return
+        offlineSyncJob = viewModelScope.launch {
+            try {
+                if (drive.network.current() != NetworkState.Connected) {
+                    if (!silent) notices.trySend("Connect Tailscale to sync offline folders.")
+                    return@launch
+                }
+                val repository = drive.repositories.open(connection)
+                val summary = drive.offlineSync.syncAccount(connection.accountKey, repository, onlyFolder)
+                reloadOfflineItems(connection.accountKey, state.value.offlinePath)
+                if (summary.totalChanges > 0 && state.value.filter == FilesFilter.All) {
+                    refresh()
+                }
+                if (!silent || summary.totalChanges > 0) {
+                    notices.trySend(summary.formatMessage())
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (!silent) showFailure(failure)
+            }
+        }
+    }
+
     fun toggleOfflinePin(item: DriveItem) {
         val connection = state.value.connection ?: return
         val account = connection.accountKey
         val currentlyPinning = item.path in state.value.pinningPaths
-        val currentlyPinned = drive.offline.load(account).isPinned(item)
+        val index = drive.offline.load(account)
+        val currentlyPinned = index.isPinned(item)
         if (currentlyPinned || currentlyPinning) {
+            if (!currentlyPinning && currentlyPinned && !index.isExplicitlyPinned(item)) {
+                val inheritedFrom = index.pinnedAncestorOf(item.path)
+                if (inheritedFrom != null) {
+                    notices.trySend("Available offline via $inheritedFrom — unpin $inheritedFrom to remove.")
+                    return
+                }
+            }
             viewModelScope.launch {
                 try {
-                    withContext(Dispatchers.IO) {
+                    val result = withContext(Dispatchers.IO) {
                         val cancelled = drive.offlinePins.cancelForPath(account, item.path, item.isFolder)
                         drive.cancelOfflinePinJobs(cancelled)
                         if (item.isFolder) drive.offline.unpinFolder(account, item.path)
                         else drive.offline.unpinFile(account, item.path)
                     }
-                    notices.trySend(
-                        if (currentlyPinning && !currentlyPinned) "Canceled offline download for ${item.name}"
-                        else "Removed ${item.name} from offline storage",
-                    )
+                    if (!drive.offline.load(account).hasPinnedTargets) {
+                        drive.stopOfflineSync(account)
+                    }
+                    reloadOfflineItems(account, state.value.offlinePath)
+                    val message = when {
+                        currentlyPinning && !currentlyPinned -> "Canceled offline download for ${item.name}"
+                        result.keptModifiedFiles > 0 -> {
+                            val label = if (result.keptModifiedFiles == 1) "file" else "files"
+                            "Removed ${item.name} from offline sync · kept ${result.keptModifiedFiles} modified $label locally"
+                        }
+                        else -> "Removed ${item.name} from offline storage"
+                    }
+                    notices.trySend(message)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
@@ -451,11 +760,19 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
     fun clearOfflineFiles() {
         val account = state.value.connection?.accountKey ?: return
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
+            val result = withContext(Dispatchers.IO) {
                 drive.cancelOfflinePinJobs(drive.offlinePins.clearAccount(account))
                 drive.offline.clearAccount(account)
             }
-            notices.trySend("Cleared offline files on this device")
+            drive.stopOfflineSync(account)
+            mutable.update { it.copy(offlinePath = "", offlineItems = emptyList()) }
+            val message = if (result.keptModifiedFiles > 0) {
+                val label = if (result.keptModifiedFiles == 1) "file" else "files"
+                "Cleared offline sync · kept ${result.keptModifiedFiles} modified $label locally"
+            } else {
+                "Cleared offline files on this device"
+            }
+            notices.trySend(message)
         }
     }
 
@@ -474,6 +791,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
         )
     }
 
+
     fun addFolder(parent: String, name: String, onSuccess: () -> Unit) = action {
         it.createFolder(DrivePaths.child(parent, name))
         onSuccess()
@@ -488,7 +806,11 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                 drive.cancelOfflinePinJobs(drive.offlinePins.cancelForPath(account, item.path, item.isFolder))
                 if (item.isFolder) drive.offline.unpinFolder(account, item.path)
                 else drive.offline.unpinFile(account, item.path)
+                if (!drive.offline.load(account).hasPinnedTargets) {
+                    drive.stopOfflineSync(account)
+                }
             }
+            reloadOfflineItems(account, state.value.offlinePath)
         }
         mutable.update { state ->
             state.copy(
@@ -531,14 +853,40 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
         notices.trySend(if (tasks.size == 1) "Upload queued" else "${tasks.size} uploads queued")
     }
 
-    fun queueDownload(uri: Uri, item: DriveItem) = action {
-        val connection = requireConnection()
-        val task = withContext(Dispatchers.IO) {
-            drive.transfers.add(connection, uri, item.path, item.mime, TransferKind.Download, item.sizeBytes)
+    fun queueDownload(uri: Uri, item: DriveItem) {
+        val connection = state.value.connection ?: return
+        viewModelScope.launch {
+            try {
+                val localOffline = withContext(Dispatchers.IO) {
+                    drive.offline.localFileAnyVersion(connection.accountKey, item.path)
+                }
+                if (localOffline != null && drive.network.current() != NetworkState.Connected) {
+                    withContext(Dispatchers.IO) {
+                        val output = drive.context.contentResolver.openOutputStream(uri, "rwt")
+                            ?: throw IOException("Cannot open the destination.")
+                        output.use { dest ->
+                            localOffline.inputStream().use { src -> src.copyTo(dest, 64 * 1024) }
+                        }
+                    }
+                    dismissActionSheet()
+                    notices.trySend("Saved ${item.name} from offline copy")
+                    return@launch
+                }
+                if (drive.network.current() != NetworkState.Connected) {
+                    throw DriveFailure("ERR_NO_VPN", "Connect Tailscale to reach TailDrive.")
+                }
+                val task = withContext(Dispatchers.IO) {
+                    drive.transfers.add(connection, uri, item.path, item.mime, TransferKind.Download, item.sizeBytes)
+                }
+                drive.schedule(task)
+                dismissActionSheet()
+                notices.trySend("Download queued")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                showFailure(failure)
+            }
         }
-        drive.schedule(task)
-        dismissActionSheet()
-        notices.trySend("Download queued")
     }
 
     fun retry(entry: Transfer) {
@@ -743,6 +1091,29 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
         }
     }
 
+    private suspend fun reloadOfflineItems(accountKey: String, offlinePath: String) {
+        val items = withContext(Dispatchers.IO) {
+            drive.offline.listOfflineItems(accountKey, offlinePath)
+        }
+        mutable.update { current ->
+            if (current.connection?.accountKey == accountKey && current.offlinePath == offlinePath) {
+                current.copy(offlineItems = items)
+            } else {
+                current
+            }
+        }
+    }
+
+    private fun maybeAutoSyncOffline(connection: Connection, force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastAutoSyncAttemptMs < AUTO_SYNC_DEBOUNCE_MS) return
+        if (drive.network.current() != NetworkState.Connected) return
+        val index = drive.offline.load(connection.accountKey)
+        if (!index.hasPinnedTargets) return
+        lastAutoSyncAttemptMs = now
+        syncOfflineNow(silent = true)
+    }
+
     private fun resumeWork(connection: Connection, reconnecting: Boolean = false) {
         drive.resumePendingWork(connection, reconnecting)
     }
@@ -775,6 +1146,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
     }
 
     private companion object {
+        const val AUTO_SYNC_DEBOUNCE_MS = 5_000L
         val QUOTA_ERRORS = setOf("ERR_QUOTA_EXCEEDED", "ERR_DISK_FLOOR", "HTTP_413", "HTTP_507")
     }
 }

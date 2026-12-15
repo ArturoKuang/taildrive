@@ -1,0 +1,552 @@
+package com.taildrive.android
+
+import java.io.File
+import java.nio.file.Files
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+class OfflineMirrorAndSyncTest {
+    private lateinit var tempRoot: File
+    private lateinit var metadataDir: File
+    private lateinit var sharedMirrorDir: File
+    private lateinit var cacheDir: File
+
+    @Before
+    fun setUp() {
+        tempRoot = Files.createTempDirectory("td-mirror-sync-test").toFile()
+        metadataDir = File(tempRoot, "app-files/offline").apply { mkdirs() }
+        sharedMirrorDir = File(tempRoot, "storage/Documents/TailDrive").apply { mkdirs() }
+        cacheDir = File(tempRoot, "app-cache").apply { mkdirs() }
+    }
+
+    @After
+    fun tearDown() {
+        tempRoot.deleteRecursively()
+    }
+
+    @Test
+    fun obsidianVaultDetectionAndUriEncodingWorkForFoldersSubfoldersAndNotes() {
+        val vault = File(sharedMirrorDir, "Second Brain").apply { mkdirs() }
+        File(vault, ".obsidian").mkdirs()
+        File(vault, ".obsidian/app.json").writeText("{}")
+        val dailyDir = File(vault, "Daily Notes").apply { mkdirs() }
+        val note = File(dailyDir, "2026-12-14 café.md").apply { writeText("# Hello") }
+        val nonVault = File(sharedMirrorDir, "Books").apply { mkdirs() }
+        val bookFile = File(nonVault, "dune.pdf").apply { writeText("pdf") }
+
+        val vaultHit = LocalMirrorAccess.findObsidianVault(sharedMirrorDir, vault)
+        assertNotNull(vaultHit)
+        assertEquals("Second Brain", vaultHit!!.vaultName)
+        assertNull(vaultHit.relativeFilePath)
+        assertEquals("obsidian://open?vault=Second%20Brain", LocalMirrorAccess.buildObsidianUri(vaultHit))
+
+        val subHit = LocalMirrorAccess.findObsidianVault(sharedMirrorDir, dailyDir)
+        assertNotNull(subHit)
+        assertEquals("Second Brain", subHit!!.vaultName)
+        assertNull(subHit.relativeFilePath)
+
+        val noteHit = LocalMirrorAccess.findObsidianVault(sharedMirrorDir, note)
+        assertNotNull(noteHit)
+        assertEquals("Second Brain", noteHit!!.vaultName)
+        assertEquals("Daily Notes/2026-12-14 café.md", noteHit.relativeFilePath)
+        assertEquals(
+            "obsidian://open?vault=Second%20Brain&file=Daily%20Notes%2F2026-12-14%20caf%C3%A9.md",
+            LocalMirrorAccess.buildObsidianUri(noteHit),
+        )
+
+        assertNull(LocalMirrorAccess.findObsidianVault(sharedMirrorDir, nonVault))
+        assertNull(LocalMirrorAccess.findObsidianVault(sharedMirrorDir, bookFile))
+
+        assertEquals(
+            "Documents/TailDrive/Second Brain",
+            LocalMirrorAccess.displayLocalPath(vault, File(tempRoot, "storage")),
+        )
+        assertEquals("text/markdown", LocalMirrorAccess.inferMimeType("note.md", null))
+        assertEquals("text/markdown", LocalMirrorAccess.inferMimeType("note.md", "application/octet-stream"))
+        assertEquals("application/pdf", LocalMirrorAccess.inferMimeType("doc.pdf", "application/pdf"))
+    }
+
+    @Test
+    fun offlineStoreMirrorsHierarchySupportsOfflineBrowsingMigrationAndSafeUnpin() {
+        var useShared = false
+        val store = OfflineStore(metadataDir) { if (useShared) sharedMirrorDir else null }
+        val acct = "acct-obsidian"
+
+        // Pin while in private storage first.
+        store.markFolderPinned(acct, "SecondBrain")
+        val noteContent = "# Initial note\n"
+        val noteSha = sha256(noteContent.byteInputStream()).hex
+        val noteItem = fileItem("SecondBrain/Daily/today.md", noteContent, noteSha)
+        val stage1 = File(cacheDir, "s1.tmp").apply { writeText(noteContent) }
+        val privateInstalled = store.installPinnedFile(acct, noteItem, stage1, explicitPin = false)
+        assertTrue(privateInstalled.isFile)
+        assertTrue(LocalMirrorAccess.isInsideDirectory(metadataDir, privateInstalled))
+
+        // Standalone pinned file outside SecondBrain.
+        val standaloneText = "Standalone content"
+        val standaloneSha = sha256(standaloneText.byteInputStream()).hex
+        val standaloneItem = fileItem("Books/guide.md", standaloneText, standaloneSha)
+        val stage2 = File(cacheDir, "s2.tmp").apply { writeText(standaloneText) }
+        store.installPinnedFile(acct, standaloneItem, stage2, explicitPin = true)
+
+        // Grant shared storage access -> migrate cleanly into Documents/TailDrive.
+        useShared = true
+        val migrated = store.migrateToActiveMirrorIfNeeded(acct)
+        assertEquals(2, migrated)
+        val mirroredNote = File(sharedMirrorDir, "SecondBrain/Daily/today.md")
+        val mirroredStandalone = File(sharedMirrorDir, "Books/guide.md")
+        assertTrue(mirroredNote.isFile)
+        assertEquals(noteContent, mirroredNote.readText())
+        assertTrue(mirroredStandalone.isFile)
+        assertFalse("Private mirror copy should be cleaned up", privateInstalled.exists())
+
+        // Simulate user creating a brand-new note in Obsidian while offline!
+        val offlineCreated = File(sharedMirrorDir, "SecondBrain/Daily/obsidian-draft.md")
+        offlineCreated.writeText("# Draft written offline")
+
+        // In-app offline browsing: root shows SecondBrain folder + standalone file (not nested files).
+        val rootOffline = store.listOfflineItems(acct, "")
+        assertEquals(setOf("SecondBrain", "Books/guide.md"), rootOffline.map { it.path }.toSet())
+        val sbFolder = rootOffline.first { it.path == "SecondBrain" }
+        assertTrue(sbFolder.isFolder)
+        assertEquals(2L, sbFolder.folderFileCount)
+
+        // Browsing into SecondBrain -> Daily shows both synced and newly created Obsidian draft!
+        val sbChildren = store.listOfflineItems(acct, "SecondBrain")
+        assertEquals(listOf("SecondBrain/Daily"), sbChildren.map { it.path })
+        assertTrue(store.load(acct).isPinned(sbChildren.first()))
+        assertEquals("SecondBrain", store.load(acct).pinnedAncestorOf("SecondBrain/Daily"))
+
+        val dailyChildren = store.listOfflineItems(acct, "SecondBrain/Daily")
+        assertEquals(
+            setOf("SecondBrain/Daily/today.md", "SecondBrain/Daily/obsidian-draft.md"),
+            dailyChildren.map { it.path }.toSet(),
+        )
+        val draftItem = dailyChildren.first { it.path == "SecondBrain/Daily/obsidian-draft.md" }
+        assertTrue(store.load(acct).isPinned(draftItem))
+        assertEquals(offlineCreated.canonicalPath, store.localFileAnyVersion(acct, draftItem.path)?.canonicalPath)
+
+        // Safe unpin: modify today.md locally too -> unpinning SecondBrain must KEEP both modified & new notes!
+        mirroredNote.writeText("# Edited in Obsidian!\n")
+        val unpinResult = store.unpinFolder(acct, "SecondBrain")
+        assertEquals(0, unpinResult.removedFiles)
+        assertEquals(2, unpinResult.keptModifiedFiles)
+        assertTrue("Edited note must not be destroyed on unpin", mirroredNote.isFile)
+        assertTrue("Brand-new local Obsidian note must not be destroyed on unpin", offlineCreated.isFile)
+        assertFalse(store.load(acct).pinnedFolders.contains("SecondBrain"))
+
+        // Unpinning unmodified standalone file deletes it cleanly.
+        val standaloneUnpin = store.unpinFile(acct, "Books/guide.md")
+        assertEquals(1, standaloneUnpin.removedFiles)
+        assertEquals(0, standaloneUnpin.keptModifiedFiles)
+        assertFalse(mirroredStandalone.exists())
+    }
+
+    @Test
+    fun twoWaySyncHandlesObsidianVaultEditsAddsDeletesConflictsAndGuards() = runBlocking {
+        val repo = InMemoryTailDriveRepository()
+        repo.putFolder("SecondBrain")
+        repo.putFolder("SecondBrain/.obsidian")
+        repo.putFolder("SecondBrain/Daily")
+        repo.putFile("SecondBrain/.obsidian/app.json", """{"livePreview":true}""")
+        repo.putFile("SecondBrain/README.md", "# SecondBrain v1")
+        repo.putFile("SecondBrain/Daily/2026-12-13.md", "Old journal")
+        repo.putFile("SecondBrain/Scratch.md", "Delete me locally")
+        repo.putFile("SecondBrain/RemoteRemove.md", "Will be deleted on Mac")
+
+        val store = OfflineStore(metadataDir) { sharedMirrorDir }
+        val now = AtomicLong(1_700_000_000_000L)
+        val engine = OfflineSyncEngine(store, cacheDir, clockMs = { now.get() })
+        val acct = "acct-sync"
+
+        // 1. Initial pin & sync pulls the entire vault including `.obsidian/`.
+        store.markFolderPinned(acct, "SecondBrain")
+        val initial = engine.syncAccount(acct, repo)
+        assertEquals(5, initial.downloaded)
+        assertEquals(0, initial.uploaded)
+        assertEquals("""{"livePreview":true}""", File(sharedMirrorDir, "SecondBrain/.obsidian/app.json").readText())
+        assertEquals("# SecondBrain v1", File(sharedMirrorDir, "SecondBrain/README.md").readText())
+
+        // Fixed point: re-syncing immediately does zero work.
+        now.addAndGet(10_000L)
+        val noop = engine.syncAccount(acct, repo)
+        assertEquals(0, noop.totalChanges)
+
+        // 2. Simulate Obsidian on Android editing, creating, and deleting + Mac editing & deleting remotely!
+        now.addAndGet(10_000L)
+        // Android Obsidian edits Daily note and creates a brand-new folder + note + workspace-mobile.json
+        File(sharedMirrorDir, "SecondBrain/Daily/2026-12-13.md").writeText("Old journal\n+ Added on Android")
+        File(sharedMirrorDir, "SecondBrain/Ideas").mkdirs()
+        File(sharedMirrorDir, "SecondBrain/Ideas/new-idea.md").writeText("# New mobile idea")
+        File(sharedMirrorDir, "SecondBrain/.obsidian/workspace-mobile.json").writeText("""{"main":{}}""")
+        // Android Obsidian deletes Scratch.md
+        assertTrue(File(sharedMirrorDir, "SecondBrain/Scratch.md").delete())
+
+        // Meanwhile on Mac: edit README.md, add Projects/spec.md, delete RemoteRemove.md
+        repo.putFile("SecondBrain/README.md", "# SecondBrain v2 from Mac")
+        repo.putFolder("SecondBrain/Projects")
+        repo.putFile("SecondBrain/Projects/spec.md", "Mac spec")
+        repo.remove("SecondBrain/RemoteRemove.md")
+
+        val sync2 = engine.syncAccount(acct, repo)
+        assertEquals(3, sync2.uploaded) // Daily edit + Ideas/new-idea.md + workspace-mobile.json
+        assertEquals(2, sync2.downloaded) // README.md + Projects/spec.md
+        assertEquals(1, sync2.deletedRemote) // Scratch.md
+        assertEquals(1, sync2.deletedLocal) // RemoteRemove.md
+        assertEquals(0, sync2.conflicts)
+
+        // Verify remote has Android's edits & deletes.
+        assertEquals("Old journal\n+ Added on Android", repo.readText("SecondBrain/Daily/2026-12-13.md"))
+        assertEquals("# New mobile idea", repo.readText("SecondBrain/Ideas/new-idea.md"))
+        assertEquals("""{"main":{}}""", repo.readText("SecondBrain/.obsidian/workspace-mobile.json"))
+        assertFalse(repo.exists("SecondBrain/Scratch.md"))
+
+        // Verify local has Mac's edits & deletes.
+        assertEquals("# SecondBrain v2 from Mac", File(sharedMirrorDir, "SecondBrain/README.md").readText())
+        assertEquals("Mac spec", File(sharedMirrorDir, "SecondBrain/Projects/spec.md").readText())
+        assertFalse(File(sharedMirrorDir, "SecondBrain/RemoteRemove.md").exists())
+
+        // 3. True two-way conflict: BOTH Android Obsidian AND Mac edit README.md!
+        now.addAndGet(10_000L)
+        File(sharedMirrorDir, "SecondBrain/README.md").writeText("# Android edit")
+        repo.putFile("SecondBrain/README.md", "# Mac concurrent edit")
+
+        val sync3 = engine.syncAccount(acct, repo)
+        assertEquals(1, sync3.conflicts)
+        assertEquals(1, sync3.downloaded) // Canonical Mac version pulled
+        assertEquals(1, sync3.uploaded) // Android conflict copy pushed on automatic follow-up pass!
+        assertEquals("# Mac concurrent edit", File(sharedMirrorDir, "SecondBrain/README.md").readText())
+        val conflictLocal = File(sharedMirrorDir, "SecondBrain")
+            .listFiles().orEmpty()
+            .firstOrNull { it.name.startsWith("README (conflict android-") && it.name.endsWith(").md") }
+        assertNotNull("Expected conflict copy preserved locally", conflictLocal)
+        assertEquals("# Android edit", conflictLocal!!.readText())
+        assertEquals("# Android edit", repo.readText("SecondBrain/${conflictLocal.name}"))
+
+        // 4. SAFETY GUARD: If entire pinned root directory disappears locally, NEVER wipe remote!
+        now.addAndGet(10_000L)
+        File(sharedMirrorDir, "SecondBrain").deleteRecursively()
+        assertFalse(File(sharedMirrorDir, "SecondBrain").exists())
+
+        val sync4 = engine.syncAccount(acct, repo)
+        assertEquals(0, sync4.deletedRemote)
+        assertTrue("Remote vault must still be intact", repo.exists("SecondBrain/README.md"))
+        assertTrue("Local vault must be re-hydrated", File(sharedMirrorDir, "SecondBrain/README.md").isFile)
+        assertEquals("# Mac concurrent edit", File(sharedMirrorDir, "SecondBrain/README.md").readText())
+    }
+
+    @Test
+    fun concurrentIfMatch409PreservesLocalConflictCopy() = runBlocking {
+        val repo = InMemoryTailDriveRepository()
+        repo.putFolder("SecondBrain")
+        repo.putFile("SecondBrain/note.md", "v1")
+
+        val store = OfflineStore(metadataDir) { sharedMirrorDir }
+        val now = AtomicLong(1_700_000_000_000L)
+        val engine = OfflineSyncEngine(store, cacheDir, clockMs = { now.get() })
+        val acct = "acct-409"
+
+        store.markFolderPinned(acct, "SecondBrain")
+        engine.syncAccount(acct, repo)
+
+        // Android edits note.md; simulate Mac racing right before PUT by injecting a one-shot ETag bump!
+        now.addAndGet(10_000L)
+        File(sharedMirrorDir, "SecondBrain/note.md").writeText("android-racing-edit")
+        repo.onBeforeUpload = { path ->
+            if (path == "SecondBrain/note.md") {
+                repo.putFile("SecondBrain/note.md", "mac-winner")
+            }
+        }
+
+        val summary = engine.syncAccount(acct, repo)
+        assertEquals(1, summary.conflicts)
+        assertEquals("mac-winner", File(sharedMirrorDir, "SecondBrain/note.md").readText())
+        val conflictFiles = File(sharedMirrorDir, "SecondBrain")
+            .listFiles().orEmpty()
+            .filter { it.name.startsWith("note (conflict android-") }
+        assertEquals(1, conflictFiles.size)
+        assertEquals("android-racing-edit", conflictFiles.first().readText())
+        assertEquals("android-racing-edit", repo.readText("SecondBrain/${conflictFiles.first().name}"))
+    }
+
+    @Test
+    fun standalonePinnedFileSyncsTwoWayAndNeverDeletesRemoteIfRemovedLocally() = runBlocking {
+        val repo = InMemoryTailDriveRepository()
+        repo.putFolder("Docs")
+        repo.putFile("Docs/todo.md", "item 1")
+
+        val store = OfflineStore(metadataDir) { sharedMirrorDir }
+        val now = AtomicLong(1_700_000_000_000L)
+        val engine = OfflineSyncEngine(store, cacheDir, clockMs = { now.get() })
+        val acct = "acct-single"
+
+        val remoteItem = repo.listAll("Docs").first { it.path == "Docs/todo.md" }
+        val staged = File(cacheDir, "todo.tmp").apply { writeText("item 1") }
+        val localFile = store.installPinnedFile(acct, remoteItem, staged, explicitPin = true)
+        assertEquals(File(sharedMirrorDir, "Docs/todo.md").canonicalPath, localFile.canonicalPath)
+
+        // Local edit uploads cleanly.
+        now.addAndGet(10_000L)
+        localFile.writeText("item 1\nitem 2")
+        val up = engine.syncAccount(acct, repo)
+        assertEquals(1, up.uploaded)
+        assertEquals("item 1\nitem 2", repo.readText("Docs/todo.md"))
+
+        // Deleting local copy of standalone pinned file re-downloads instead of deleting server file.
+        now.addAndGet(10_000L)
+        assertTrue(localFile.delete())
+        val restored = engine.syncAccount(acct, repo)
+        assertEquals(0, restored.deletedRemote)
+        assertEquals(1, restored.downloaded)
+        assertEquals("item 1\nitem 2", localFile.readText())
+    }
+
+    @Test
+    fun threeWayPlannerMatchesRustContractForFolderDeletesAndKindConflicts() {
+        val h1 = "a".repeat(64)
+        val h2 = "b".repeat(64)
+
+        // Deleting a non-empty folder locally emits bottom-up remote deletes (deepest children before parents).
+        val actions = ThreeWaySyncPlanner.plan(
+            localEntries = emptyList(),
+            remoteEntries = listOf(
+                SyncNode("Vault", SyncNodeKind.Folder),
+                SyncNode("Vault/sub", SyncNodeKind.Folder),
+                SyncNode("Vault/sub/a.md", SyncNodeKind.File, h1),
+                SyncNode("Vault/b.md", SyncNodeKind.File, h2),
+            ),
+            baselineEntries = listOf(
+                SyncNode("Vault", SyncNodeKind.Folder),
+                SyncNode("Vault/sub", SyncNodeKind.Folder),
+                SyncNode("Vault/sub/a.md", SyncNodeKind.File, h1),
+                SyncNode("Vault/b.md", SyncNodeKind.File, h2),
+            ),
+        )
+        assertEquals(
+            listOf(
+                SyncPlanAction.DeleteRemote("Vault/sub/a.md"),
+                SyncPlanAction.DeleteRemote("Vault/b.md"),
+                SyncPlanAction.DeleteRemote("Vault/sub"),
+                SyncPlanAction.DeleteRemote("Vault"),
+            ),
+            actions,
+        )
+
+        // Kind conflict skips descendants safely.
+        val kindConflict = ThreeWaySyncPlanner.plan(
+            localEntries = listOf(
+                SyncNode("Vault/item", SyncNodeKind.Folder),
+                SyncNode("Vault/item/child.md", SyncNodeKind.File, h1),
+            ),
+            remoteEntries = listOf(
+                SyncNode("Vault/item", SyncNodeKind.File, h2),
+            ),
+            baselineEntries = emptyList(),
+        )
+        assertEquals(listOf(SyncPlanAction.Conflict("Vault/item")), kindConflict)
+    }
+
+    @Test
+    fun legacyPinsJsonUpgradesCleanlyAndMigratesToSharedMirror() {
+        val acct = "legacy01"
+        val acctDir = File(metadataDir, acct).apply { mkdirs() }
+        val legacyBlobDir = File(acctDir, "deadbeef").apply { mkdirs() }
+        val legacyFile = File(legacyBlobDir, "readme.md").apply { writeText("# Legacy note") }
+        val sha = sha256(legacyFile.inputStream()).hex
+        File(acctDir, "pins.json").writeText(
+            """
+            {
+              "entries": {
+                "SecondBrain/readme.md": {
+                  "item": {
+                    "id": "f_1",
+                    "name": "readme.md",
+                    "path": "SecondBrain/readme.md",
+                    "type": "file",
+                    "size_bytes": ${legacyFile.length()},
+                    "mime": "text/markdown",
+                    "sha256": "$sha",
+                    "updated_at": "2026-12-07T00:00:00Z"
+                  },
+                  "localPath": "${legacyFile.absolutePath.replace("\\", "\\\\")}",
+                  "pinnedAt": 1700000000000
+                }
+              },
+              "pinnedFolders": ["SecondBrain"]
+            }
+            """.trimIndent(),
+        )
+
+        val store = OfflineStore(metadataDir) { sharedMirrorDir }
+        val loaded = store.load(acct)
+        assertTrue(loaded.pinnedFolders.contains("SecondBrain"))
+        assertTrue(loaded.syncedFolders.contains("SecondBrain"))
+        assertEquals(sha, loaded.syncedFiles["SecondBrain/readme.md"]?.sha256)
+
+        val migrated = store.migrateToActiveMirrorIfNeeded(acct)
+        assertEquals(1, migrated)
+        val expectedMirrored = File(sharedMirrorDir, "SecondBrain/readme.md")
+        assertTrue(expectedMirrored.isFile)
+        assertEquals("# Legacy note", expectedMirrored.readText())
+        assertFalse(legacyFile.exists())
+    }
+
+    private fun fileItem(path: String, content: String, sha: String): DriveItem = DriveItem(
+        id = "id:$path",
+        name = path.substringAfterLast('/'),
+        path = path,
+        type = "file",
+        sizeBytes = content.toByteArray().size.toLong(),
+        mime = "text/markdown",
+        sha256 = sha,
+        updatedAt = "2026-12-14T00:00:00Z",
+        etag = "\"$sha\"",
+    )
+
+    private class InMemoryTailDriveRepository : TailDriveRepository {
+        private data class Node(
+            val isFolder: Boolean,
+            val bytes: ByteArray = ByteArray(0),
+            val sha256: String? = null,
+            val etag: String? = null,
+            val mime: String? = null,
+        )
+
+        private val nodes = ConcurrentHashMap<String, Node>()
+        private val seq = AtomicInteger(1)
+        var onBeforeUpload: ((String) -> Unit)? = null
+
+        fun putFolder(path: String) {
+            val normalized = DrivePaths.normalize(path)
+            nodes[normalized] = Node(isFolder = true)
+        }
+
+        fun putFile(path: String, text: String, mime: String? = "text/markdown") {
+            val normalized = DrivePaths.normalize(path)
+            val bytes = text.toByteArray()
+            val sha = sha256(bytes.inputStream()).hex
+            nodes[normalized] = Node(
+                isFolder = false,
+                bytes = bytes,
+                sha256 = sha,
+                etag = "\"v${seq.getAndIncrement()}-$sha\"",
+                mime = mime,
+            )
+        }
+
+        fun remove(path: String) {
+            nodes.remove(DrivePaths.normalize(path))
+        }
+
+        fun exists(path: String): Boolean = nodes.containsKey(DrivePaths.normalize(path))
+
+        fun readText(path: String): String = checkNotNull(nodes[DrivePaths.normalize(path)]).bytes.decodeToString()
+
+        private fun quota(): Quota {
+            val used = nodes.values.sumOf { it.bytes.size.toLong() }
+            val limit = 500L * 1024 * 1024
+            return Quota(used, limit, (limit - used).coerceAtLeast(0L), "ok")
+        }
+
+        override suspend fun health(): Health = Health("test-node", quota())
+
+        override suspend fun list(path: String, cursor: String?): FilePage {
+            val normalized = DrivePaths.normalize(path, allowRoot = true)
+            if (normalized.isNotEmpty() && nodes[normalized]?.isFolder != true) {
+                throw DriveFailure("ERR_NOT_FOUND", "Not found", 404)
+            }
+            val items = nodes.entries.mapNotNull { (p, node) ->
+                val parent = p.substringBeforeLast('/', "")
+                if (parent != normalized) return@mapNotNull null
+                DriveItem(
+                    id = "item:$p",
+                    name = p.substringAfterLast('/'),
+                    path = p,
+                    type = if (node.isFolder) "folder" else "file",
+                    sizeBytes = node.bytes.size.toLong(),
+                    mime = node.mime,
+                    sha256 = node.sha256,
+                    updatedAt = "2026-12-14T00:00:00Z",
+                    etag = node.etag,
+                )
+            }.sortedBy { it.path }
+            return FilePage(items, null)
+        }
+
+        override suspend fun createFolder(path: String): DriveItem {
+            val normalized = DrivePaths.normalize(path)
+            if (nodes.containsKey(normalized)) {
+                throw DriveFailure("ERR_ALREADY_EXISTS", "Already exists", 409)
+            }
+            nodes[normalized] = Node(isFolder = true)
+            return DriveItem("folder:$normalized", normalized.substringAfterLast('/'), normalized, "folder", 0L, updatedAt = "2026-12-14T00:00:00Z")
+        }
+
+        override suspend fun delete(path: String, recursive: Boolean): Quota {
+            val normalized = DrivePaths.normalize(path)
+            val node = nodes[normalized] ?: throw DriveFailure("ERR_NOT_FOUND", "Not found", 404)
+            if (node.isFolder && !recursive) {
+                val prefix = "$normalized/"
+                if (nodes.keys.any { it.startsWith(prefix) }) {
+                    throw DriveFailure("ERR_NOT_EMPTY", "Folder not empty", 409)
+                }
+            }
+            nodes.remove(normalized)
+            return quota()
+        }
+
+        override suspend fun share(path: String): ShareLink = error("unused")
+
+        override suspend fun upload(
+            path: String,
+            source: UploadSource,
+            progress: (TransferProgress) -> Unit,
+            ifMatch: String?,
+        ): UploadResult {
+            val normalized = DrivePaths.normalize(path)
+            val hook = onBeforeUpload
+            onBeforeUpload = null
+            hook?.invoke(normalized)
+            val existing = nodes[normalized]
+            if (ifMatch != null && existing?.etag != ifMatch) {
+                throw DriveFailure("ERR_CONFLICT", "ETag mismatch", 409)
+            }
+            val bytes = source.file.readBytes()
+            val sha = sha256(bytes.inputStream()).hex
+            val etag = "\"v${seq.getAndIncrement()}-$sha\""
+            nodes[normalized] = Node(false, bytes, sha, etag, source.mime)
+            val item = DriveItem(
+                id = "item:$normalized",
+                name = normalized.substringAfterLast('/'),
+                path = normalized,
+                type = "file",
+                sizeBytes = bytes.size.toLong(),
+                mime = source.mime,
+                sha256 = sha,
+                updatedAt = "2026-12-14T00:00:00Z",
+                etag = etag,
+            )
+            return UploadResult(item, quota())
+        }
+
+        override suspend fun download(
+            path: String,
+            destination: File,
+            progress: (TransferProgress) -> Unit,
+        ) {
+            val normalized = DrivePaths.normalize(path)
+            val node = nodes[normalized] ?: throw DriveFailure("ERR_NOT_FOUND", "Not found", 404)
+            destination.writeBytes(node.bytes)
+        }
+    }
+}

@@ -2,4 +2,5 @@
 <paths>
     <files-path name="offline" path="offline/" />
     <cache-path name="viewer" path="viewer/" />
+    <external-path name="shared_taildrive" path="Documents/TailDrive/" />
 </paths>

@@ -77,6 +77,7 @@ internal data class DriveItem(
     @SerialName("sync_mode_inherited") val syncModeInherited: Boolean = true,
     @SerialName("folder_bytes") val folderBytes: Long? = null,
     @SerialName("folder_file_count") val folderFileCount: Long? = null,
+    val etag: String? = null,
 ) {
     val isFolder: Boolean get() = type == "folder"
     val isOnlineOnlyOnMac: Boolean get() = syncMode == "online_only"
@@ -163,7 +164,12 @@ internal interface TailDriveRepository {
     suspend fun createFolder(path: String): DriveItem
     suspend fun delete(path: String, recursive: Boolean): Quota
     suspend fun share(path: String): ShareLink
-    suspend fun upload(path: String, source: UploadSource, progress: (TransferProgress) -> Unit): UploadResult
+    suspend fun upload(
+        path: String,
+        source: UploadSource,
+        progress: (TransferProgress) -> Unit,
+        ifMatch: String? = null,
+    ): UploadResult
     suspend fun download(path: String, destination: File, progress: (TransferProgress) -> Unit = {})
     suspend fun fetchThumbnail(path: String, size: Int): ByteArray =
         throw DriveFailure("ERR_UNSUPPORTED", "Thumbnails are unavailable.")
