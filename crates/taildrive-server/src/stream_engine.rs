@@ -72,6 +72,36 @@ enum BlockSource {
     Inflight(Arc<InflightBlock>),
 }
 
+// Until the first chunk arrives the request itself owns the load. A disconnect
+// can drop either await without returning an error to the request handler.
+struct OpeningBlock<'a> {
+    state: &'a SharedCache,
+    key: &'a BlockKey,
+    block: &'a Arc<InflightBlock>,
+    pending: bool,
+}
+
+impl Drop for OpeningBlock<'_> {
+    fn drop(&mut self) {
+        if !self.pending {
+            return;
+        }
+        // Invalidation may already have replaced this block with a new load.
+        if let Ok(mut guard) = self.state.lock()
+            && guard
+                .inflight
+                .get(self.key)
+                .is_some_and(|b| Arc::ptr_eq(b, self.block))
+        {
+            guard.inflight.remove(self.key);
+        }
+        self.block.fail(BlockError::Io(
+            io::ErrorKind::Interrupted,
+            "download interrupted before first chunk".into(),
+        ));
+    }
+}
+
 impl StreamEngine {
     pub(crate) fn new(storage: Arc<dyn StorageBackend>, max_cache_bytes: usize) -> Self {
         Self {
@@ -342,42 +372,33 @@ impl StreamEngine {
         let total_blocks = file_size.div_ceil(BLOCK_SIZE);
         let is_hot = block == 0 || block + 1 == total_blocks;
 
-        let mut raw_stream = match self.storage.open(key, range).await {
-            Ok(stream) => stream,
-            Err(err) => {
-                remove_inflight(&self.state, &bkey);
-                inflight.fail(BlockError::from_storage(&err));
-                return Err(err);
-            }
+        let mut opening = OpeningBlock {
+            state: &self.state,
+            key: &bkey,
+            block: &inflight,
+            pending: true,
         };
-
-        match raw_stream.try_next().await {
-            Ok(Some(first_chunk)) => {
-                let expected = (block_end(block, file_size) - block * BLOCK_SIZE) as usize;
-                if first_chunk.len() >= expected {
-                    let block_bytes = if first_chunk.len() == expected {
-                        first_chunk
-                    } else {
-                        first_chunk.slice(..expected)
-                    };
-                    inflight.push_chunk(block_bytes.clone());
-                    let _ = inflight.finish();
-                    finish_cache_insert(&self.state, &bkey, block_bytes.clone(), is_hot);
-                    return Ok(BlockSource::Cached(block_bytes));
-                }
-                inflight.push_chunk(first_chunk);
-            }
-            Ok(None) => {
-                remove_inflight(&self.state, &bkey);
-                inflight.fail(BlockError::NotFound);
-                return Err(StorageError::NotFound);
-            }
-            Err(err) => {
-                remove_inflight(&self.state, &bkey);
-                inflight.fail(BlockError::from_storage(&err));
-                return Err(err);
-            }
+        let first = async {
+            let mut stream = self.storage.open(key, range).await?;
+            let chunk = stream.try_next().await?.ok_or(StorageError::NotFound)?;
+            Ok((stream, chunk))
         }
+        .await;
+        opening.pending = false;
+        drop(opening);
+        let (raw_stream, first_chunk) = first.inspect_err(|err| {
+            remove_inflight(&self.state, &bkey);
+            inflight.fail(BlockError::from_storage(err));
+        })?;
+        let expected = (block_end(block, file_size) - block * BLOCK_SIZE) as usize;
+        if first_chunk.len() >= expected {
+            let block_bytes = first_chunk.slice(..expected);
+            inflight.push_chunk(block_bytes.clone());
+            let _ = inflight.finish();
+            finish_cache_insert(&self.state, &bkey, block_bytes.clone(), is_hot);
+            return Ok(BlockSource::Cached(block_bytes));
+        }
+        inflight.push_chunk(first_chunk);
 
         let state = self.state.clone();
         let filler_inflight = inflight.clone();
@@ -568,6 +589,7 @@ mod tests {
 
         async fn open(&self, key: &str, range: Range<u64>) -> Result<ByteStream, StorageError> {
             self.opens.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
             let data = self
                 .blobs
                 .lock()
@@ -598,6 +620,30 @@ mod tests {
         async fn disk_free_bytes(&self) -> Result<Option<u64>, StorageError> {
             Ok(None)
         }
+    }
+
+    #[tokio::test]
+    async fn interrupted_first_read_releases_waiters_and_allows_offline_retry() {
+        let backend = MemBackend::new(1024);
+        backend.insert("note", Bytes::from_static(b"test"));
+        let engine = StreamEngine::new(backend.clone(), 4 * BLOCK_SIZE as usize);
+        let hint = StreamHint::for_file("note.md", None);
+        let read = || engine.open_stream("note", 4, 0..4, hint);
+        let mut owner = Box::pin(read());
+        let mut waiter = Box::pin(read());
+        assert!(futures_util::poll!(&mut owner).is_pending());
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        assert_eq!(backend.opens.load(Ordering::SeqCst), 1);
+        drop(owner);
+
+        assert!(matches!(
+            futures_util::poll!(&mut waiter),
+            std::task::Poll::Ready(Err(StorageError::Io(_)))
+        ));
+        let data = read().await.unwrap().try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(data.concat(), b"test");
+        assert_eq!(backend.opens.load(Ordering::SeqCst), 2);
+        engine.drain().await;
     }
 
     #[tokio::test]

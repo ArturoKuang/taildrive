@@ -29,7 +29,7 @@ internal class OfflineFolderPin(
         repository: TailDriveRepository,
         active: () -> Boolean,
         connected: () -> Boolean,
-        progress: suspend (Int, Int) -> Unit,
+        progress: (OfflinePinEvent.Progress) -> Unit,
     ): FolderPinResult? = withContext(Dispatchers.IO) {
         val root = offline.activeMirrorRoot(account)
         val dir = offline.resolveMirrorPath(root, path)
@@ -63,9 +63,10 @@ internal class OfflineFolderPin(
             }
         }
 
+        // A wave of large attachments must not hold up every small note.
+        files.sortBy { it.sizeBytes }
         val total = files.size
-        var done = 0
-        progress(done, total)
+        val tracker = FolderPinProgress(files, progress)
         val next = AtomicInteger()
         val lock = Mutex()
         val pending = mutableListOf<StagedPin>()
@@ -92,7 +93,7 @@ internal class OfflineFolderPin(
             if (offline.resolveMirrorPath(root, item.path).isFile) {
                 lock.withLock {
                     reconcile = true
-                    progress(++done, total)
+                    tracker.completed(item)
                 }
                 return
             }
@@ -100,7 +101,7 @@ internal class OfflineFolderPin(
                 currentCoroutineContext().ensureActive()
                 if (!active()) return
                 if (!connected()) throw DriveFailure("ERR_NO_VPN", "Waiting for Tailscale.", retryable = true)
-                stage(repository, item)
+                stage(repository, item, tracker)
             }
             var staged = false
             try {
@@ -109,7 +110,7 @@ internal class OfflineFolderPin(
                     staged = true
                     pendingBytes += download.file.length()
                     if (pending.size >= batchSize || pendingBytes >= 16L * 1024 * 1024) flush()
-                    progress(++done, total)
+                    tracker.completed(item)
                 }
             } finally {
                 if (!staged) download.file.delete()
@@ -138,10 +139,14 @@ internal class OfflineFolderPin(
         FolderPinResult(total, reconcile)
     }
 
-    private suspend fun stage(repository: TailDriveRepository, item: DriveItem): StagedPin {
+    private suspend fun stage(
+        repository: TailDriveRepository,
+        item: DriveItem,
+        tracker: FolderPinProgress,
+    ): StagedPin {
         val tmp = File.createTempFile("pin-", ".part", cacheDir)
         try {
-            repository.download(item.path, tmp)
+            repository.download(item.path, tmp) { tracker.transferring(item, it) }
             currentCoroutineContext().ensureActive()
             val digest = tmp.digest()
             if (item.sha256 != null && !digest.hex.equals(item.sha256, ignoreCase = true)) {

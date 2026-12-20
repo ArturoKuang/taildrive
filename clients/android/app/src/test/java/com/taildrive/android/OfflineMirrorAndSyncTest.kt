@@ -7,9 +7,11 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -107,7 +109,7 @@ class OfflineMirrorAndSyncTest {
         val pin = OfflineFolderPin(store, coordinator, cacheDir)
         val checkpoints = mutableSetOf<Int>()
         val download = async(Dispatchers.IO) {
-            pin.pin("acct", vault, blocked, { true }, { true }) { _, _ ->
+            pin.pin("acct", vault, blocked, { true }, { true }) {
                 checkpoints += store.load("acct").entries.size
             }
         }
@@ -134,6 +136,52 @@ class OfflineMirrorAndSyncTest {
     }
 
     @Test
+    fun pinShowsPartialBytesAndFinishesNotesBeforeSlowAttachments() = runBlocking {
+        val vault = "SecondBrain"
+        val repo = InMemoryTailDriveRepository().apply {
+            putFolder(vault)
+            repeat(4) { putFile("$vault/attachment-$it", "x".repeat(1024)) }
+            repeat(620) { putFile("$vault/note-$it.md", "note") }
+        }
+        val release = CompletableDeferred<Unit>()
+        val partial = CompletableDeferred<OfflinePinEvent.Progress>()
+        val slow = object : TailDriveRepository by repo {
+            override suspend fun download(path: String, destination: File, progress: (TransferProgress) -> Unit) {
+                if ("attachment" in path) {
+                    progress(TransferProgress.Bytes(512, 1024))
+                    release.await()
+                }
+                repo.download(path, destination, progress)
+            }
+        }
+        val store = OfflineStore(metadataDir) { sharedMirrorDir }
+        val pin = OfflineFolderPin(store, TransferCoordinator(), cacheDir)
+        val updates = mutableListOf<OfflinePinEvent.Progress>()
+        val download = async {
+            withFolderPinProgress(publish = { event ->
+                updates += event
+                if (event.completed == 620 && event.bytes == 620 * 4L + 4 * 512L) partial.complete(event)
+            }) { report ->
+                pin.pin("acct", vault, slow, { true }, { true }, report)
+            }
+        }
+        try {
+            val stalled = withTimeout(10_000) { partial.await() }
+            assertEquals(624, stalled.total)
+            assertEquals(620 * 4L + 4 * 1024L, stalled.totalBytes)
+            assertTrue(store.load("acct").entries.isNotEmpty())
+            assertFalse(store.load("acct").hasPinnedTargets)
+        } finally {
+            release.complete(Unit)
+        }
+        assertEquals(FolderPinResult(624, false), download.await())
+        assertEquals(624, updates.last().completed)
+        assertEquals(updates.last().totalBytes, updates.last().bytes)
+        assertEquals(624, store.load("acct").entries.size)
+        assertTrue(cacheDir.list().orEmpty().isEmpty())
+    }
+
+    @Test
     fun interruptedVaultCheckpointsCompletedFilesAndResumesWithoutOverwritingLocalEdits() = runBlocking {
         val vault = "Second Brain"
         val repo = InMemoryTailDriveRepository().apply {
@@ -150,7 +198,7 @@ class OfflineMirrorAndSyncTest {
         val coordinator = TransferCoordinator(maxDownloads = 1)
         val initial = OfflineStore(metadataDir) { sharedMirrorDir }
         val pin = OfflineFolderPin(initial, coordinator, cacheDir)
-        val failure = runCatching { pin.pin("acct", vault, interrupted, { true }, { true }) { _, _ -> } }.exceptionOrNull()
+        val failure = runCatching { pin.pin("acct", vault, interrupted, { true }, { true }) { } }.exceptionOrNull()
         assertTrue(failure is DriveFailure && failure.retryable)
         assertTrue(cacheDir.list().orEmpty().isEmpty())
 
@@ -164,7 +212,7 @@ class OfflineMirrorAndSyncTest {
         val note = partial.entries.values.first()
         File(note.localPath).writeText("Local edit")
         val resumed = OfflineFolderPin(restored, coordinator, cacheDir)
-        val result = resumed.pin("acct", vault, interrupted, { true }, { true }) { _, _ -> }
+        val result = resumed.pin("acct", vault, interrupted, { true }, { true }) { }
         assertEquals(FolderPinResult(10, true), result)
         assertEquals(11, attempts.get())
         assertEquals("Local edit", File(note.localPath).readText())
@@ -184,16 +232,16 @@ class OfflineMirrorAndSyncTest {
         val store = OfflineStore(metadataDir) { sharedMirrorDir }
         val pin = OfflineFolderPin(store, TransferCoordinator(), cacheDir)
         var active = true
-        val cancelled = pin.pin("acct", vault, repo, { active }, { true }) { done, _ ->
-            if (done > 0) active = false
+        val cancelled = pin.pin("acct", vault, repo, { active }, { true }) {
+            if (it.completed > 0) active = false
         }
         assertNull(cancelled)
         assertTrue(cacheDir.list().orEmpty().isEmpty())
         assertFalse(store.load("acct").hasPinnedTargets)
         assertFalse(File(sharedMirrorDir, path).exists())
 
-        val result = pin.pin("acct", vault, repo, { true }, { true }) { done, _ ->
-            if (done > 0) File(sharedMirrorDir, path).writeText("mine")
+        val result = pin.pin("acct", vault, repo, { true }, { true }) {
+            if (it.completed > 0) File(sharedMirrorDir, path).writeText("mine")
         }
         assertEquals(FolderPinResult(1, true), result)
         assertEquals("mine", File(sharedMirrorDir, path).readText())

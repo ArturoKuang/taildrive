@@ -70,6 +70,34 @@ class BackgroundSyncTest {
         assertEquals(done, done.advance(OfflinePinEvent.Retry))
     }
 
+    @Test fun folderPinReportsBytesBeforeAnyFileFinishesAndResetsFailedAttempts() {
+        val first = folder.copy(path = "SecondBrain/a", type = "file", sizeBytes = 512L)
+        val second = first.copy(path = "SecondBrain/b")
+        var job = OfflinePinJob("id", "account", folder.path, folder.name, true, folder)
+        val progress = FolderPinProgress(listOf(first, second)) { job = job.advance(it) }
+        assertNull(job.downloadFraction())
+        progress.transferring(first, TransferProgress.Bytes(256, 512))
+        progress.transferring(first, TransferProgress.Bytes(128, 512))
+        progress.transferring(second, TransferProgress.Bytes(256, 512))
+        assertEquals(0, job.completedFiles)
+        assertEquals(0.5f, job.downloadFraction())
+        assertTrue(job.downloadLabel().contains("512 B"))
+
+        progress.transferring(first, TransferProgress.Backoff(1))
+        progress.transferring(first, TransferProgress.Bytes(0, 0))
+        assertTrue(job.retrying)
+        assertEquals(0.25f, job.downloadFraction())
+        progress.transferring(first, TransferProgress.Bytes(128, 512))
+        assertFalse(job.retrying)
+        assertEquals(384L, job.completedBytes)
+        progress.completed(first)
+        assertEquals(768L, job.completedBytes)
+        progress.completed(second)
+        assertEquals(1f, job.downloadFraction())
+        assertEquals(2, job.completedFiles)
+        assertTrue(job.active)
+    }
+
     @Test fun backgroundRetryPolicyRetriesTransientErrorsEvenWhileTailnetReportsConnected() {
         val transientTransport = DriveFailure("ERR_NETWORK", "error decoding response body", retryable = true)
         val nonRetryableAuth = DriveFailure("ERR_UNAUTHORIZED", "Unauthorized", status = 401, retryable = false)

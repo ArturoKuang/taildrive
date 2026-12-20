@@ -189,6 +189,9 @@ internal data class OfflinePinJob(
     val phase: OfflinePinPhase = OfflinePinPhase.Queued,
     val completedFiles: Int = 0,
     val totalFiles: Int = 0,
+    val completedBytes: Long = 0,
+    val totalBytes: Long = 0,
+    val retrying: Boolean = false,
     val errorMessage: String? = null,
 ) {
     val active: Boolean get() = phase != OfflinePinPhase.Failed && phase != OfflinePinPhase.Done
@@ -196,7 +199,13 @@ internal data class OfflinePinJob(
 
 internal sealed interface OfflinePinEvent {
     data object StartScan : OfflinePinEvent
-    data class Progress(val completed: Int, val total: Int) : OfflinePinEvent
+    data class Progress(
+        val completed: Int,
+        val total: Int,
+        val bytes: Long = 0,
+        val totalBytes: Long = 0,
+        val retrying: Boolean = false,
+    ) : OfflinePinEvent
     data object WaitForNetwork : OfflinePinEvent
     data object Retry : OfflinePinEvent
     data class Finish(val total: Int) : OfflinePinEvent
@@ -212,6 +221,9 @@ internal fun OfflinePinJob.advance(event: OfflinePinEvent): OfflinePinJob = when
             phase = OfflinePinPhase.Downloading,
             completedFiles = event.completed.coerceAtLeast(0),
             totalFiles = event.total.coerceAtLeast(event.completed.coerceAtLeast(0)),
+            completedBytes = event.bytes,
+            totalBytes = event.totalBytes,
+            retrying = event.retrying,
             errorMessage = null,
         )
     } else this
@@ -338,10 +350,8 @@ internal class OfflinePinWorker(context: Context, params: WorkerParameters) : Co
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val id = inputData.getString("id") ?: return@withContext Result.failure()
         val job = drive.offlinePins.get(id)?.takeIf { it.active } ?: return@withContext Result.success()
-        val throttler = NotificationThrottler()
 
-        suspend fun postNotification(text: String, progress: Int = 0, max: Int = 0, force: Boolean = false) {
-            if (!throttler.shouldPost(force)) return
+        suspend fun postNotification(text: String, progress: Int = 0, max: Int = 0) {
             trySetForeground(
                 BackgroundNotifications.foregroundInfo(
                     context = applicationContext,
@@ -361,7 +371,7 @@ internal class OfflinePinWorker(context: Context, params: WorkerParameters) : Co
                 drive.offlinePins.update(id, OfflinePinEvent.Fail("Reconnect to the original drive to retry."))
                 return@withContext Result.success()
             }
-            postNotification("Preparing offline download…", force = true)
+            postNotification("Preparing offline download…")
             if (drive.network.current() != NetworkState.Connected) {
                 drive.offlinePins.update(id, OfflinePinEvent.WaitForNetwork)
                 return@withContext Result.retry()
@@ -370,28 +380,33 @@ internal class OfflinePinWorker(context: Context, params: WorkerParameters) : Co
             val repository = drive.repositories.open(connection)
             if (job.isFolder) {
                 drive.offlinePins.update(id, OfflinePinEvent.StartScan)
-                postNotification("Scanning ${job.name}…", force = true)
+                postNotification("Scanning ${job.name}…")
                 val pin = OfflineFolderPin(drive.offline, drive.transfersCoordinator, applicationContext.cacheDir)
-                val result = pin.pin(
-                    job.account, job.path, repository,
-                    active = { drive.offlinePins.get(id)?.active == true },
-                    connected = { drive.network.state.value == NetworkState.Connected },
-                ) { completed, total ->
-                    // Persist counts at notification cadence instead of fsyncing preferences per file.
-                    if (throttler.shouldPost(force = completed == 0 || completed == total)) {
-                        drive.offlinePins.update(id, OfflinePinEvent.Progress(completed, total))
-                        postNotification("$completed of $total files", progress = completed, max = total, force = true)
+                val result = withFolderPinProgress(publish = { update ->
+                    val current = drive.offlinePins.update(id, update) ?: return@withFolderPinProgress
+                    val fraction = current.downloadFraction()
+                    if (fraction == null) {
+                        postNotification(current.downloadLabel())
+                    } else {
+                        postNotification(current.downloadLabel(), progress = (fraction * 100).toInt(), max = 100)
                     }
+                }) { report ->
+                    pin.pin(
+                        job.account, job.path, repository,
+                        active = { drive.offlinePins.get(id)?.active == true },
+                        connected = { drive.network.state.value == NetworkState.Connected },
+                        progress = report,
+                    )
                 } ?: return@withContext Result.success()
                 if (result.reconcile) {
-                    postNotification("Syncing local changes in ${job.name}…", force = true)
+                    postNotification("Syncing local changes in ${job.name}…")
                     drive.offlineSync.syncAccount(job.account, repository, onlyFolder = job.path)
                 }
                 drive.scheduleOfflineSync(connection, runNow = false)
                 drive.offlinePins.update(id, OfflinePinEvent.Finish(result.total))
             } else {
                 drive.offlinePins.update(id, OfflinePinEvent.Progress(0, 1))
-                postNotification("Downloading ${job.name}…", progress = 0, max = 1, force = true)
+                postNotification("Downloading ${job.name}…", progress = 0, max = 1)
                 drive.transfersCoordinator.downloadPermits.withPermit {
                     downloadAndPinFile(repository, job.account, job.item) {
                         drive.offlinePins.get(id)?.active == true

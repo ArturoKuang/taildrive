@@ -1236,11 +1236,7 @@ internal fun TransfersPane(
                             val label = when (job.phase) {
                                 OfflinePinPhase.Queued -> "Waiting to resume…"
                                 OfflinePinPhase.Scanning -> "Scanning folder…"
-                                OfflinePinPhase.Downloading -> if (job.isFolder && job.totalFiles > 0) {
-                                    "${job.completedFiles} / ${job.totalFiles} files"
-                                } else {
-                                    "Downloading…"
-                                }
+                                OfflinePinPhase.Downloading -> job.downloadLabel()
                                 OfflinePinPhase.Failed -> "Failed"
                                 OfflinePinPhase.Done -> if (job.isFolder) {
                                     "${job.totalFiles} ${if (job.totalFiles == 1) "file" else "files"} offline"
@@ -1264,15 +1260,14 @@ internal fun TransfersPane(
                             TextButton(onClick = { dismissPin(job) }) { Text("Dismiss") }
                         }
                     }
-                    if (job.phase == OfflinePinPhase.Downloading && job.totalFiles > 0) {
-                        LinearProgressIndicator(
-                            progress = { (job.completedFiles.toFloat() / job.totalFiles.toFloat()).coerceIn(0f, 1f) },
-                            modifier = Modifier.fillMaxWidth().padding(start = 30.dp).height(3.dp),
-                        )
-                    } else if (job.phase == OfflinePinPhase.Scanning) {
-                        LinearProgressIndicator(
-                            modifier = Modifier.fillMaxWidth().padding(start = 30.dp).height(3.dp),
-                        )
+                    if (job.phase == OfflinePinPhase.Downloading || job.phase == OfflinePinPhase.Scanning) {
+                        val bar = Modifier.fillMaxWidth().padding(start = 30.dp).height(3.dp)
+                        val fraction = if (job.phase == OfflinePinPhase.Downloading) job.downloadFraction() else null
+                        if (fraction != null) {
+                            LinearProgressIndicator(progress = { fraction }, modifier = bar)
+                        } else {
+                            LinearProgressIndicator(modifier = bar)
+                        }
                     }
                     job.errorMessage?.let {
                         Text(it, Modifier.padding(start = 30.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
