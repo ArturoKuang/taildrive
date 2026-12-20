@@ -710,7 +710,7 @@ internal class OfflineSyncEngine(
                         val tmp = File.createTempFile("sync-dl-", ".part", cacheDir)
                         try {
                             repository.download(path, tmp)
-                            val downloadedSha = sha256(tmp.inputStream()).hex
+                            val downloadedSha = tmp.digest().hex
                             if (!downloadedSha.equals(expectedRemoteSha, ignoreCase = true)) {
                                 needsFollowUp.set(true)
                                 unavailable += path
@@ -1034,7 +1034,7 @@ internal class OfflineSyncEngine(
         val tmp = File.createTempFile("sync-pin-", ".part", cacheDir)
         try {
             repository.download(remote.path, tmp)
-            val downloadedSha = sha256(tmp.inputStream()).hex
+            val downloadedSha = tmp.digest().hex
             val target = offline.resolveMirrorPath(mirrorRoot, remote.path)
             installFileAtomically(tmp, target)
             cacheStamp(target, target.length(), downloadedSha)
@@ -1165,7 +1165,7 @@ internal class OfflineSyncEngine(
         rootDrivePath: String,
     ): MutableMap<String, LocalScanned> = withContext(Dispatchers.IO) {
         val entries = LinkedHashMap<String, LocalScanned>()
-        val filesToHash = mutableListOf<Triple<String, File, Long>>()
+        val filesToHash = mutableListOf<Pair<String, File>>()
 
         if (Files.isSymbolicLink(rootDir.toPath())) return@withContext entries
         if (rootDir.isFile) {
@@ -1197,30 +1197,29 @@ internal class OfflineSyncEngine(
                     if (cached != null) {
                         entries[childPath] = LocalScanned(childPath, SyncNodeKind.File, child, len, cached)
                     } else {
-                        filesToHash += Triple(childPath, child, len)
+                        filesToHash += childPath to child
                     }
                 }
             }
         }
 
-        if (filesToHash.isNotEmpty()) {
-            val sem = Semaphore(4)
-            val hashed = coroutineScope {
-                filesToHash.map { (path, file, len) ->
-                    async(Dispatchers.IO) {
-                        sem.withPermit {
-                            ensureActive()
-                            val actualLen = file.length()
-                            val sha = sha256(file.inputStream()).hex
-                            cacheStamp(file, actualLen, sha)
-                            LocalScanned(path, SyncNodeKind.File, file, actualLen, sha)
+        // Reconciliation after a resumed pin can include every note in a vault.
+        // Keep only four hash jobs alive, independent of the number of files.
+        val next = AtomicInteger()
+        coroutineScope {
+            List(minOf(4, filesToHash.size)) {
+                async {
+                    while (true) {
+                        ensureActive()
+                        val (path, file) = filesToHash.getOrNull(next.getAndIncrement()) ?: break
+                        val digest = file.digest()
+                        cacheStamp(file, digest.bytes, digest.hex)
+                        synchronized(entries) {
+                            entries[path] = LocalScanned(path, SyncNodeKind.File, file, digest.bytes, digest.hex)
                         }
                     }
-                }.awaitAll()
-            }
-            for (item in hashed) {
-                entries[item.path] = item
-            }
+                }
+            }.awaitAll()
         }
         entries
     }
@@ -1236,7 +1235,7 @@ internal class OfflineSyncEngine(
     private fun hashFileCached(file: File): String {
         val len = file.length()
         cachedStampIfClean(file, len)?.let { return it }
-        val sha = sha256(file.inputStream()).hex
+        val sha = file.digest().hex
         cacheStamp(file, len, sha)
         return sha
     }
@@ -1251,7 +1250,7 @@ internal class OfflineSyncEngine(
             SyncNodeKind.Folder -> entry.file.isDirectory
             SyncNodeKind.File -> {
                 if (!entry.file.isFile) return false
-                val liveSha = runCatching { sha256(entry.file.inputStream()).hex }.getOrNull() ?: return false
+                val liveSha = runCatching { entry.file.digest().hex }.getOrNull() ?: return false
                 liveSha.equals(entry.sha256, ignoreCase = true)
             }
         }

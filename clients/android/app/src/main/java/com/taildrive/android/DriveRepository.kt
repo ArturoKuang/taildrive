@@ -245,6 +245,8 @@ internal object DrivePaths {
     }
 }
 
+internal fun File.digest(): Digest = inputStream().use { sha256(it) }
+
 internal fun sha256(input: InputStream, onBytes: (Long) -> Unit = {}): Digest =
     digestStream(input, onBytes = onBytes)
 

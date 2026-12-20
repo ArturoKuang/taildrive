@@ -25,16 +25,9 @@ import java.io.File
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -378,102 +371,29 @@ internal class OfflinePinWorker(context: Context, params: WorkerParameters) : Co
             if (job.isFolder) {
                 drive.offlinePins.update(id, OfflinePinEvent.StartScan)
                 postNotification("Scanning ${job.name}…", force = true)
-                val mirrorRoot = drive.offline.activeMirrorRoot(job.account)
-                val localRootDir = drive.offline.resolveMirrorPath(mirrorRoot, job.path)
-                val hadExistingLocalContent = localRootDir.isDirectory &&
-                    localRootDir.listFiles().orEmpty().any { !isIgnoredMirrorName(it.name) }
-                val (filesToPin, foldersToCreate) = retryTransfer({}) { collectFolderTree(repository, job.path) }
-                for (dirPath in foldersToCreate) {
-                    runCatching { drive.offline.resolveMirrorPath(mirrorRoot, dirPath).mkdirs() }
-                }
-                val total = filesToPin.size
-                val remaining = filesToPin.filter { child ->
-                    drive.offline.localFile(job.account, child) == null
-                }
-                val completed = AtomicInteger(total - remaining.size)
-                val needsTwoWayReconcile = AtomicBoolean(hadExistingLocalContent)
-                drive.offlinePins.update(id, OfflinePinEvent.Progress(completed.get(), total))
-                postNotification(
-                    if (total == 0) "Finishing…" else "${completed.get()} of $total files",
-                    progress = completed.get(),
-                    max = total,
-                    force = true,
-                )
-
-                val stopDispatch = AtomicBoolean(false)
-                val retryableFailures = AtomicInteger(0)
-                val retryableFailure = AtomicReference<Exception?>(null)
-                val fatalFailure = AtomicReference<Exception?>(null)
-
-                coroutineScope {
-                    remaining.map { child ->
-                        async(Dispatchers.IO) {
-                            drive.transfersCoordinator.downloadPermits.withPermit {
-                                ensureActive()
-                                if (stopDispatch.get()) return@withPermit
-                                if (drive.offlinePins.get(id)?.active != true) {
-                                    stopDispatch.set(true)
-                                    return@withPermit
-                                }
-                                if (drive.network.current() != NetworkState.Connected) {
-                                    stopDispatch.set(true)
-                                    retryableFailure.compareAndSet(
-                                        null,
-                                        DriveFailure("ERR_NO_VPN", "Waiting for Tailscale.", retryable = true),
-                                    )
-                                    return@withPermit
-                                }
-                                try {
-                                    val target = drive.offline.resolveMirrorPath(mirrorRoot, child.path)
-                                    if (target.isFile) {
-                                        // Preserve any pre-existing local file (e.g. an existing Obsidian vault);
-                                        // let the trailing 3-way sync reconcile or preserve conflict copies safely.
-                                        needsTwoWayReconcile.set(true)
-                                    } else {
-                                        downloadAndPinFile(repository, job.account, child, explicitPin = false) {
-                                            drive.offlinePins.get(id)?.active == true
-                                        }
-                                    }
-                                    val done = completed.incrementAndGet()
-                                    drive.offlinePins.update(id, OfflinePinEvent.Progress(done, total))
-                                    postNotification("$done of $total files", progress = done, max = total)
-                                } catch (cancelled: CancellationException) {
-                                    throw cancelled
-                                } catch (failure: Exception) {
-                                    if (failure is DriveFailure && failure.retryable) {
-                                        retryableFailure.compareAndSet(null, failure)
-                                        if (drive.network.current() != NetworkState.Connected ||
-                                            retryableFailures.incrementAndGet() >= 4
-                                        ) {
-                                            stopDispatch.set(true)
-                                        }
-                                    } else {
-                                        fatalFailure.compareAndSet(null, failure)
-                                        stopDispatch.set(true)
-                                    }
-                                }
-                            }
-                        }
-                    }.awaitAll()
-                }
-
-                if (drive.offlinePins.get(id)?.active != true) {
-                    return@withContext Result.success()
-                }
-                fatalFailure.get()?.let { fatal -> throw fatal }
-                retryableFailure.get()?.let { transient -> throw transient }
-                drive.offline.markFolderPinned(job.account, job.path, extraSyncedFolders = foldersToCreate)
-                if (needsTwoWayReconcile.get()) {
+                val pin = OfflineFolderPin(drive.offline, drive.transfersCoordinator, applicationContext.cacheDir)
+                val result = pin.pin(
+                    job.account, job.path, repository,
+                    active = { drive.offlinePins.get(id)?.active == true },
+                    connected = { drive.network.state.value == NetworkState.Connected },
+                ) { completed, total ->
+                    // Persist counts at notification cadence instead of fsyncing preferences per file.
+                    if (throttler.shouldPost(force = completed == 0 || completed == total)) {
+                        drive.offlinePins.update(id, OfflinePinEvent.Progress(completed, total))
+                        postNotification("$completed of $total files", progress = completed, max = total, force = true)
+                    }
+                } ?: return@withContext Result.success()
+                if (result.reconcile) {
                     postNotification("Syncing local changes in ${job.name}…", force = true)
                     drive.offlineSync.syncAccount(job.account, repository, onlyFolder = job.path)
                 }
                 drive.scheduleOfflineSync(connection, runNow = false)
-                drive.offlinePins.update(id, OfflinePinEvent.Finish(total))
+                drive.offlinePins.update(id, OfflinePinEvent.Finish(result.total))
             } else {
                 drive.offlinePins.update(id, OfflinePinEvent.Progress(0, 1))
                 postNotification("Downloading ${job.name}…", progress = 0, max = 1, force = true)
                 drive.transfersCoordinator.downloadPermits.withPermit {
-                    downloadAndPinFile(repository, job.account, job.item, explicitPin = true) {
+                    downloadAndPinFile(repository, job.account, job.item) {
                         drive.offlinePins.get(id)?.active == true
                     }
                 }
@@ -505,35 +425,10 @@ internal class OfflinePinWorker(context: Context, params: WorkerParameters) : Co
         }
     }
 
-    private suspend fun collectFolderTree(
-        repository: TailDriveRepository,
-        rootPath: String,
-    ): Pair<List<DriveItem>, List<String>> {
-        val files = mutableListOf<DriveItem>()
-        val folders = mutableListOf(DrivePaths.normalize(rootPath))
-        val queue = ArrayDeque<String>()
-        queue.add(rootPath)
-        while (queue.isNotEmpty()) {
-            currentCoroutineContext().ensureActive()
-            val dir = queue.removeFirst()
-            for (child in repository.listAll(dir)) {
-                if (isIgnoredMirrorName(child.name)) continue
-                if (child.isFolder) {
-                    folders.add(child.path)
-                    queue.add(child.path)
-                } else {
-                    files.add(child)
-                }
-            }
-        }
-        return files to folders
-    }
-
     private suspend fun downloadAndPinFile(
         repository: TailDriveRepository,
         accountKey: String,
         item: DriveItem,
-        explicitPin: Boolean,
         stillActive: () -> Boolean,
     ) {
         withContext(Dispatchers.IO) {
@@ -544,7 +439,7 @@ internal class OfflinePinWorker(context: Context, params: WorkerParameters) : Co
                 repository.download(item.path, tmp)
                 ensureActive()
                 if (!stillActive()) return@withContext
-                drive.offline.installPinnedFile(accountKey, item, tmp, explicitPin = explicitPin)
+                drive.offline.installPinnedFile(accountKey, item, tmp)
             } finally {
                 tmp.delete()
             }

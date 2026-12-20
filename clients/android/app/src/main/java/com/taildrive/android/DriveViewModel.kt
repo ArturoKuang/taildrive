@@ -556,7 +556,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
 
     suspend fun loadThumbnailBitmap(item: DriveItem, size: Int): Bitmap? {
         val connection = state.value.connection ?: return null
-        val offlineFile = drive.offline.localFile(connection.accountKey, item)
+        val offlineFile = withContext(Dispatchers.IO) { drive.offline.localFile(connection.accountKey, item) }
         return drive.mediaCache.loadOrFetchBitmap(item, size, offlineFile) {
             if (drive.network.current() != NetworkState.Connected) {
                 throw DriveFailure("ERR_NO_VPN", "Offline")
@@ -1466,7 +1466,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
             }
             try {
                 val connection = state.value.connection
-                val result = withContext(Dispatchers.IO) {
+                val result = UpdateCheckRunner.check {
                     drive.ffiClients.ensureLoaded()
                     com.taildrive.ffi.checkForUpdateServerFirst(
                         "android-apk-arm64",

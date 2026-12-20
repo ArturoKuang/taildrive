@@ -69,7 +69,8 @@ internal class TransferCoordinator(
     maxDownloads: Int = MAX_CONCURRENT_DOWNLOADS,
 ) {
     val uploadPermits = Semaphore(maxUploads.coerceAtLeast(1))
-    val downloadPermits = Semaphore(maxDownloads.coerceAtLeast(1))
+    val downloadConcurrency = maxDownloads.coerceAtLeast(1)
+    val downloadPermits = Semaphore(downloadConcurrency)
     val treeDirLock = Mutex()
     private val pathLock = Mutex()
     private val inFlightTargets = mutableSetOf<String>()

@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.LruCache
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.time.Instant
@@ -83,7 +84,7 @@ internal data class OfflineIndex(
     val lastSyncedAt: Long? = null,
 ) {
     val totalBytes: Long get() = entries.values.sumOf { it.item.sizeBytes.coerceAtLeast(0L) }
-    val hasPinnedTargets: Boolean get() = pinnedFolders.isNotEmpty() || pinnedFiles.isNotEmpty() || entries.isNotEmpty()
+    val hasPinnedTargets: Boolean get() = pinnedFolders.isNotEmpty() || pinnedFiles.isNotEmpty()
 
     fun pinnedAncestorOf(path: String): String? {
         if (pinnedFolders.isEmpty() || '/' !in path) return null
@@ -110,7 +111,7 @@ internal data class OfflineIndex(
         pinnedFolders.filter { pinnedAncestorOf(it) == null }.sorted()
 
     fun standalonePinnedEntries(): List<OfflineEntry> =
-        entries.values.filter { pinnedAncestorOf(it.item.path) == null }
+        pinnedFiles.mapNotNull { if (pinnedAncestorOf(it) == null) entries[it] else null }
 }
 
 internal data class UnpinResult(
@@ -188,6 +189,8 @@ internal class OfflineStore(
     }
 
     fun load(accountKey: String): OfflineIndex {
+        // Published snapshots are immutable. UI reads need not wait for a manifest write.
+        mutable.value[accountKey]?.let { return it }
         synchronized(lock) {
             mutable.value[accountKey]?.let { return it }
             val parsed = upgradeLegacyIndex(readManifest(accountKey))
@@ -242,7 +245,7 @@ internal class OfflineStore(
             val live = runCatching { mirrorTarget(accountKey, item.path) }.getOrNull()
             if (live != null && live.isFile) {
                 if (item.sha256 == null) return live
-                val liveHash = runCatching { sha256(live.inputStream()).hex }.getOrNull()
+                val liveHash = runCatching { live.digest().hex }.getOrNull()
                 if (liveHash != null && liveHash.equals(item.sha256, ignoreCase = true)) {
                     return live
                 }
@@ -270,55 +273,69 @@ internal class OfflineStore(
         tempFile: File,
         explicitPin: Boolean = true,
     ): File {
-        synchronized(lock) {
-            val normalizedPath = DrivePaths.normalize(item.path)
-            val normalizedItem = if (normalizedPath == item.path) item else item.copy(path = normalizedPath)
-            val actualLocalSha = sha256(tempFile.inputStream()).hex
-            val root = activeMirrorRoot(accountKey)
-            val target = resolveMirrorPath(root, normalizedPath)
-            installFileAtomically(tempFile, target)
+        val download = StagedPin(item, tempFile, tempFile.digest().hex)
+        return installPinnedFiles(accountKey, listOf(download), explicitPin).single()
+    }
 
-            val current = load(accountKey)
-            val previous = current.entries[normalizedPath]
-            val now = System.currentTimeMillis()
-            val updatedEntries = current.entries + (
-                normalizedPath to OfflineEntry(
-                    item = normalizedItem,
-                    localPath = target.absolutePath,
-                    pinnedAt = now,
-                    localSha256 = actualLocalSha,
+    // Folder downloads are checkpointed together. Copy the maps, persist the manifest
+    // and publish a new UI snapshot only once per batch, never once per note.
+    fun installPinnedFiles(
+        accountKey: String,
+        downloads: List<StagedPin>,
+        explicitPin: Boolean = false,
+    ): List<File> = synchronized(lock) {
+        val root = activeMirrorRoot(accountKey)
+        val current = load(accountKey)
+        val entries = LinkedHashMap(current.entries)
+        val syncedFiles = LinkedHashMap(current.syncedFiles)
+        val pinnedFiles = LinkedHashSet(current.pinnedFiles)
+        val syncedFolders = LinkedHashSet(current.syncedFolders)
+        val replaced = mutableListOf<String>()
+        val now = System.currentTimeMillis()
+        val installed = mutableListOf<File>()
+        try {
+            for ((item, tempFile, sha) in downloads) {
+                val path = DrivePaths.normalize(item.path)
+                val target = resolveMirrorPath(root, path)
+                // A local editor may have created this file during the download.
+                if (!explicitPin && target.isFile) continue
+                try {
+                    installFileAtomically(tempFile, target, replace = explicitPin)
+                } catch (exists: java.nio.file.FileAlreadyExistsException) {
+                    if (!explicitPin && target.isFile) continue
+                    throw exists
+                } catch (failure: IOException) {
+                    throw IOException("Could not save $path offline. ${failure.message.orEmpty()}", failure)
+                }
+                val previous = entries.put(path, OfflineEntry(item.copy(path = path), target.absolutePath, now, sha))
+                if (previous != null && previous.localPath != target.absolutePath) replaced += previous.localPath
+                if (explicitPin && current.pinnedAncestorOf(path) == null) pinnedFiles += path
+                syncedFiles[path] = SyncBaselineFile(
+                    sha256 = item.sha256 ?: sha,
+                    etag = item.etag,
+                    sizeBytes = item.sizeBytes,
+                    updatedAt = item.updatedAt,
+                    localSha256 = sha,
                 )
-            )
-            val updatedPinnedFiles = if (explicitPin && current.pinnedAncestorOf(normalizedPath) == null) {
-                current.pinnedFiles + normalizedPath
-            } else {
-                current.pinnedFiles
+                syncedFolders += ancestorFoldersWithinPinned(path, current.pinnedFolders)
+                installed += target
             }
-            val updatedSyncedFiles = current.syncedFiles + (
-                normalizedPath to SyncBaselineFile(
-                    sha256 = normalizedItem.sha256 ?: actualLocalSha,
-                    etag = normalizedItem.etag,
-                    sizeBytes = normalizedItem.sizeBytes,
-                    updatedAt = normalizedItem.updatedAt,
-                    localSha256 = actualLocalSha,
-                )
-            )
-            val updatedSyncedFolders = current.syncedFolders + ancestorFoldersWithinPinned(normalizedPath, current.pinnedFolders)
-            val next = current.copy(
-                entries = updatedEntries,
-                pinnedFiles = updatedPinnedFiles,
-                syncedFiles = updatedSyncedFiles,
-                syncedFolders = updatedSyncedFolders,
-                mirrorRoot = root.absolutePath,
-            )
-            writeManifest(accountKey, next)
-            mutable.value = mutable.value + (accountKey to next)
-
-            if (previous != null && previous.localPath != target.absolutePath) {
-                deletePrivateFileIfUnreferenced(previous.localPath, updatedEntries)
+        } finally {
+            // Keep successfully installed files resumable even if a later move fails.
+            if (installed.isNotEmpty()) {
+                updateIndex(accountKey) {
+                    current.copy(
+                        entries = entries,
+                        pinnedFiles = pinnedFiles,
+                        syncedFiles = syncedFiles,
+                        syncedFolders = syncedFolders,
+                        mirrorRoot = root.absolutePath,
+                    )
+                }
+                for (path in replaced) deletePrivateFileIfUnreferenced(path, entries)
             }
-            return target
         }
+        installed
     }
 
     fun markFolderPinned(
@@ -330,7 +347,7 @@ internal class OfflineStore(
             val normalized = DrivePaths.normalize(folderPath)
             val root = activeMirrorRoot(accountKey)
             val dir = resolveMirrorPath(root, normalized)
-            dir.mkdirs()
+            if (!dir.isDirectory && !dir.mkdirs()) throw IOException("Could not create offline folder: $normalized")
             val current = load(accountKey)
             val prefix = "$normalized/"
             val extraFolders = current.entries.keys
@@ -373,7 +390,7 @@ internal class OfflineStore(
                     continue
                 }
                 if (target.isFile) {
-                    val liveSha = runCatching { sha256(target.inputStream()).hex }.getOrNull()
+                    val liveSha = runCatching { target.digest().hex }.getOrNull()
                     val expectedSha = entry.localSha256 ?: entry.item.sha256
                     if (liveSha != null && expectedSha != null && !liveSha.equals(expectedSha, ignoreCase = true)) {
                         nextSyncedFiles.remove(path)
@@ -392,7 +409,7 @@ internal class OfflineStore(
                     runCatching {
                         target.parentFile?.mkdirs()
                         copyFileAtomically(oldFile, target)
-                        val copiedSha = sha256(target.inputStream()).hex
+                        val copiedSha = target.digest().hex
                         nextEntries[path] = entry.copy(
                             localPath = target.absolutePath,
                             localSha256 = entry.localSha256 ?: copiedSha,
@@ -660,7 +677,7 @@ internal class OfflineStore(
     ): Boolean {
         if (!isUsingSharedMirror()) return false
         val expected = entry.localSha256 ?: baseline?.localSha256 ?: entry.item.sha256 ?: baseline?.sha256 ?: return true
-        val actual = runCatching { sha256(file.inputStream()).hex }.getOrNull() ?: return true
+        val actual = runCatching { file.digest().hex }.getOrNull() ?: return true
         return !actual.equals(expected, ignoreCase = true)
     }
 
@@ -721,7 +738,8 @@ internal class OfflineStore(
 
     private fun upgradeLegacyIndex(index: OfflineIndex): OfflineIndex {
         var next = index
-        if (next.pinnedFiles.isEmpty() && next.entries.isNotEmpty()) {
+        // A checkpoint from an interrupted folder download is not a standalone pin.
+        if (next.mirrorRoot == null && next.pinnedFiles.isEmpty() && next.entries.isNotEmpty()) {
             val inferredFiles = next.entries.keys.filter { next.pinnedAncestorOf(it) == null }.toSet()
             if (inferredFiles.isNotEmpty()) {
                 next = next.copy(pinnedFiles = inferredFiles)
@@ -800,11 +818,11 @@ internal class OfflineStore(
         raw.lowercase().filter { it in 'a'..'z' || it in '0'..'9' }.ifEmpty { "default" }
 }
 
-internal fun installFileAtomically(source: File, target: File) {
+internal fun installFileAtomically(source: File, target: File, replace: Boolean = true) {
     val parent = target.absoluteFile.parentFile
         ?: throw IllegalArgumentException("Target has no parent: ${target.path}")
     parent.mkdirs()
-    val staged = File(parent, ".${target.name}.${UUID.randomUUID().toString().take(8)}$MIRROR_TEMP_SUFFIX")
+    val staged = File(parent, ".${UUID.randomUUID()}$MIRROR_TEMP_SUFFIX")
     try {
         try {
             Files.move(source.toPath(), staged.toPath(), StandardCopyOption.REPLACE_EXISTING)
@@ -812,7 +830,11 @@ internal fun installFileAtomically(source: File, target: File) {
             copyFileContents(source, staged)
             source.delete()
         }
-        Files.move(staged.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        if (replace) {
+            Files.move(staged.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        } else {
+            Files.move(staged.toPath(), target.toPath())
+        }
     } finally {
         if (staged.exists()) staged.delete()
     }
@@ -822,7 +844,7 @@ internal fun copyFileAtomically(source: File, target: File) {
     val parent = target.absoluteFile.parentFile
         ?: throw IllegalArgumentException("Target has no parent: ${target.path}")
     parent.mkdirs()
-    val staged = File(parent, ".${target.name}.${UUID.randomUUID().toString().take(8)}$MIRROR_TEMP_SUFFIX")
+    val staged = File(parent, ".${UUID.randomUUID()}$MIRROR_TEMP_SUFFIX")
     try {
         copyFileContents(source, staged)
         Files.move(staged.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
