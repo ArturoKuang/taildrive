@@ -4,7 +4,7 @@
  * free-disk floor enforcement, resumable upload lifecycle, If-Match CAS,
  * BlobRollback, and asynchronous garbage collection.
  *
- * Faithful to implementation files (HEAD fc03a50):
+ * Implementation mapping (see formal/manifest.json for the reviewed revision):
  *   - crates/taildrive-server/src/drive.rs:
  *       Drive::put, Drive::reserve_file, Drive::reserve_part,
  *       Drive::init_upload, Drive::put_part, Drive::complete,
@@ -16,11 +16,11 @@
  *       insert_upload, record_part, remove_upload, enqueue_garbage,
  *       garbage, forget_garbage, and SQLite usage triggers
  *   - crates/taildrive-server/src/storage/mod.rs:
- *       Spool::stage (write_verified decrementing disk_remaining)
+ *       Spool::stage and assemble_parts (decrementing disk_remaining)
  *
  * Atomic boundaries modeled:
- *   - Drive::reservations (tokio::sync::Mutex) serializes reservation checks,
- *     metadata commits, deletes, aborts, and open_file lookups.
+ *   - Drive::reservations (tokio::sync::RwLock) serializes reservation checks,
+ *     metadata commits, deletes and aborts against read-side open_file lookups.
  *   - Drive::upload_locks (RwLock per upload) allows concurrent put_part
  *     readers while giving complete and abort exclusive writer access.
  *   - SQLite transactions atomically update files, uploads, garbage, and

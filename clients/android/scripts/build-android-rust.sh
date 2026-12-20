@@ -7,6 +7,8 @@ set -eu
 
 android_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$android_dir/../.."
+# shellcheck source=scripts/build-env.sh
+. ./scripts/build-env.sh
 
 sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
 ndk=${ANDROID_NDK_HOME:-${sdk:+$sdk/ndk/28.2.13676358}}

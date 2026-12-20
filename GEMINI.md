@@ -32,9 +32,9 @@ Before adding >15 lines to any Rust file already >500 LOC (`drive.rs`, `db.rs`, 
 ## 4. Stateless `run_command` & Non-Interactive Shell Hygiene
 
 Every `run_command` starts a fresh `zsh` session (no persisted `cd` or `export`):
-- Inline required env vars on the same command (`CARGO_TARGET_DIR=...`, `ANDROID_HOME=/opt/homebrew/share/android-commandlinetools`, `JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home`, `FORMAL_SEED=1337`).
+- Source `. ./scripts/build-env.sh` from the worktree root before direct builds. Inline required env vars on the same command (`ANDROID_HOME=/opt/homebrew/share/android-commandlinetools`, `JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home`, `FORMAL_SEED=1337`).
 - Always use non-interactive / daemon-free flags: `gradle ... --no-daemon`, `npm ci --no-audit --no-fund`, `cargo test --no-fail-fast`.
-- Prefer `./scripts/verify-changed.sh` over ad-hoc multi-command chains so Swift stale-FFI relink invalidation and `.appex` typechecking happen automatically.
+- Use `./td test <topic>` for early feedback and `./td verify` for delivery so Swift stale-FFI relink invalidation and `.appex` typechecking happen automatically.
 - Write any temporary helper scripts or screenshots to the conversation `scratch/` directory or `/tmp` — **never** inside the repo worktree (where `gitleaks`, `static-analysis.sh`, and `git status` inspect untracked files).
 
 ---

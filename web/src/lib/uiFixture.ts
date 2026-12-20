@@ -1,3 +1,4 @@
+import camera from '../../../fixtures/file-item.json';
 import type { ConnectionState, FileItem, HealthResponse, SyncMode } from '../types/api';
 
 export type UiFixtureState = 'populated' | 'empty' | 'loading' | 'error' | 'offline' | 'extreme';
@@ -60,7 +61,7 @@ function makeItem(
 }
 
 const POPULATED_ITEMS: FileItem[] = [
-  makeItem('d_1', 'Camera Uploads', 'Camera Uploads', 'folder', 0, 'online_only', false, '2026-12-06T22:25:24Z', null, null, 205_520_896, 71),
+  camera as FileItem,
   makeItem('d_2', 'SecondBrain', 'SecondBrain', 'folder', 0, 'offline', true, '2026-11-24T02:34:41Z', null, null, 618_659_840, 142),
   makeItem('d_3', 's23', 's23', 'folder', 0, 'online_only', false, '2026-12-06T22:45:19Z', null, null, 22_441_205_760, 8616),
   makeItem(

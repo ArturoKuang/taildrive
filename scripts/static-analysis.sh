@@ -9,11 +9,18 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+# shellcheck source=scripts/build-env.sh
+. ./scripts/build-env.sh
 
 STAGED_ONLY=0
-if [[ "${1:-}" == "--staged" ]]; then
-  STAGED_ONLY=1
-fi
+WEB_CHECK=typecheck
+for arg in "$@"; do
+  case "$arg" in
+    --staged) STAGED_ONLY=1 ;;
+    --web-build) WEB_CHECK=build ;;
+    *) echo "Unknown option $arg" >&2; exit 2 ;;
+  esac
+done
 
 FAILURES=0
 step_ok() { printf '  [PASS] %s\n' "$1"; }
@@ -79,10 +86,9 @@ if command -v gitleaks >/dev/null 2>&1; then
       step_fail "gitleaks detected a potential secret in staged changes"
     fi
   else
-    if gitleaks detect --no-git --source "$ROOT" --no-banner --redact >/dev/null 2>&1; then
+    if python3 scripts/scan-worktree.py; then
       step_ok "gitleaks (working tree secrets scan)"
     else
-      gitleaks detect --no-git --source "$ROOT" --no-banner --redact >&2 || true
       step_fail "gitleaks detected a potential secret in repository"
     fi
   fi
@@ -98,12 +104,13 @@ fi
 SHELL_TARGETS=()
 if [[ "$STAGED_ONLY" -eq 1 ]]; then
   for f in "${STAGED_FILES[@]}"; do
-    if [[ "$f" == *.sh || "$f" == .githooks/* ]]; then
+    if [[ "$f" == td || "$f" == *.sh || "$f" == .githooks/* ]]; then
       [[ -f "$f" ]] && SHELL_TARGETS+=("$f")
     fi
   done
 else
   for f in \
+    td \
     scripts/*.sh \
     deploy/*.sh \
     .githooks/* \
@@ -241,18 +248,18 @@ fi
 
 # 6. Web TypeScript static check (if node_modules installed or in CI)
 RUN_WEB=0
-if [[ "$STAGED_ONLY" -eq 0 ]] || has_staged_match '^web/'; then
+if [[ "$STAGED_ONLY" -eq 0 || "$WEB_CHECK" == build ]] || has_staged_match '^web/'; then
   RUN_WEB=1
 fi
 if [[ "$RUN_WEB" -eq 1 && -f "web/package.json" ]]; then
-  if [[ -d "web/node_modules" ]]; then
-    if (cd web && npm run typecheck); then
-      step_ok "web TypeScript typecheck (tsc --noEmit)"
+  if ./scripts/setup-web.sh; then
+    if (cd web && npm run "$WEB_CHECK"); then
+      step_ok "web npm run $WEB_CHECK"
     else
       step_fail "web TypeScript typecheck failed"
     fi
   else
-    step_warn "web/node_modules not present; skipping web tsc (run: cd web && npm ci)"
+    step_fail "web dependency installation failed"
   fi
 fi
 
@@ -286,6 +293,12 @@ if [[ -x "$ROOT/scripts/code-quality.sh" ]]; then
   else
     step_fail "code-quality architectural fitness & ratchet failed"
   fi
+fi
+
+if python3 -B -m unittest discover -s scripts -p 'test_td*.py'; then
+  step_ok "agent routing and task map"
+else
+  step_fail "agent routing or task map failed"
 fi
 
 if [[ "$FAILURES" -gt 0 ]]; then

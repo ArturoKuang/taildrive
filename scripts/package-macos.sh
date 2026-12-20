@@ -3,6 +3,8 @@ set -eu
 
 repo_root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$repo_root"
+# shellcheck source=scripts/build-env.sh
+. ./scripts/build-env.sh
 
 channel=${TAILDRIVE_CHANNEL:-dev}
 build_number=${TAILDRIVE_BUILD_NUMBER:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}

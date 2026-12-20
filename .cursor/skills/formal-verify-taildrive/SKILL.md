@@ -5,20 +5,26 @@ description: Run and maintain TailDrive's formal verification suite — TLA+/TLC
 
 # Formal Verification Skill: `taildrive`
 
-Synchronized to commit **`fc03a50`** (`fc03a502963361a4b31cf9e0aaa0e559da942be2`).
+Synchronized to commit **`0fee9b1`** (`0fee9b10c62053e3c99e8ce7b1c008e4699a2408`).
 Manifest source of truth: `formal/manifest.json` (pinned `tla2tools.jar` SHA-256 `18e0d9caa517a6553ef50c7105191b1bfcfe5cc630bdbceefc087093e0520ce3`).
 
 ---
 
-## 1. Coverage Map (`sync_commit: fc03a50`)
+## 1. Coverage Map (`sync_commit: 0fee9b1`)
 
 ### TLA+ Protocol & Concurrency Models (Gate G1)
 
 | Model | Spec & Configs | Covered Source Files | Covered Symbols | Canary (`BUG_MODE`) -> Expected Invariant |
 | --- | --- | --- | --- | --- |
 | `ReaderSyncProtocol` | `formal/tla/ReaderSyncProtocol.{tla,cfg,_Deep.cfg,_Canary.cfg}` | `docs/reader-sync/SYNC_SPEC.md`, `crates/taildrive-server/src/reader/wire.rs`, `crates/taildrive-server/src/reader/store.rs`, `crates/taildrive-server/src/reader/blobs.rs` | `wire::{same, decide, position_rejection, decide_position}`, `store::{push, apply, apply_position, apply_record, write_head, write_new, open_conflict, append_side, pull, resolve, register_book}`, `blobs::Blobs::put` | `skip_conflict_check` -> `NoSilentOverwrite` |
-| `TailDriveSync3Way` | `formal/tla/TailDriveSync3Way.{tla,cfg,_Deep.cfg,_Canary.cfg}` | `crates/taildrive-ffi/src/sync.rs`, `clients/macos/Sources/TailDriveSyncKit/SyncWorker.swift`, `clients/macos/Sources/TailDriveSyncKit/LocalMirror.swift` | `plan_folder_sync`, `SyncEntry`, `SyncAction`, `SyncWorker::{sync, apply, saveConflict}`, `Checkpoint`, `LocalMirror::{preserveConflict, delete, validate}` | `drop_keep_folder_guard` -> `NonEmptyFolderProtected` |
+| `TailDriveSync3Way` | `formal/tla/TailDriveSync3Way.{tla,cfg,_Deep.cfg,_Canary.cfg}` | `crates/taildrive-ffi/src/sync.rs`, Android `ThreeWaySyncPlanner.kt`, `clients/macos/Sources/TailDriveSyncKit/SyncWorker.swift`, `clients/macos/Sources/TailDriveSyncKit/LocalMirror.swift` | `plan_folder_sync`, `SyncEntry`, `SyncAction`, `ThreeWaySyncPlanner::plan`, `SyncWorker::{sync, runFullDuplexTransferWave, runDeleteWave, saveConflictLocked}`, `Checkpoint`, `LocalMirror::{preserveConflict, delete, validate}` | `drop_keep_folder_guard` -> `NonEmptyFolderProtected` |
 | `TailDriveQuotaStorage` | `formal/tla/TailDriveQuotaStorage.{tla,cfg,_Deep.cfg,_Canary.cfg}` | `crates/taildrive-server/src/drive.rs`, `crates/taildrive-server/src/db.rs`, `crates/taildrive-server/src/storage/mod.rs` | `Drive::{put, reserve_file, reserve_part, init_upload, put_part, complete, commit_file, publish, abort, delete, open_file, collect_garbage}`, `Reserved::collect`, `BlobRollback`, `db::{check_target, write_file, delete_tree, used_bytes, pending_bytes, record_part, remove_upload, enqueue_garbage, forget_garbage}`, `Spool::stage` | `skip_commit_quota_recheck` -> `QuotaNeverExceeded` |
+
+### Interpreting the models
+
+- Run `./td test offline-sync` to exercise the shared planner cases in Rust, Kotlin and Swift. A valid 64-digit hex digest identifies one content value regardless of letter case. The sync model compares content values and sequential planner actions. Swift executes independent transfers in waves after folder creation and before bottom-up deletes. The model does not exhaustively schedule worker threads, hydration or thumbnail activity.
+- The quota model serializes metadata and reservation mutations. The implementation uses the write side of an RwLock for mutations and permits concurrent read-side opens. Part assembly debits the same disk reservation as streaming writes. The model abstracts away buffers, stream caches and the order of independent garbage deletions.
+- Reader live-payload validation precedes the SQLite transaction. Resolution identity includes the conflict ID. The replay and conflict harness tests cover these wire details. The model treats the request as one abstract identity. The core streaming hash now uses ring, with digest equivalence checked in the property harness.
 
 ### Rust Code-Level Formal Harnesses (Gate G2)
 

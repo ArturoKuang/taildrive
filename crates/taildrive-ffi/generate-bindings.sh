@@ -1,6 +1,8 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/../.."
+# shellcheck source=scripts/build-env.sh
+. ./scripts/build-env.sh
 
 target_dir=${CARGO_TARGET_DIR:-target}
 cargo build --release -p taildrive-ffi

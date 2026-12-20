@@ -1,6 +1,6 @@
 {
   "repo": "ArturoKuang/taildrive",
-  "sync_commit": "fc03a502963361a4b31cf9e0aaa0e559da942be2",
+  "sync_commit": "0fee9b10c62053e3c99e8ce7b1c008e4699a2408",
   "tla2tools_sha256": "18e0d9caa517a6553ef50c7105191b1bfcfe5cc630bdbceefc087093e0520ce3",
   "models": [
     {
@@ -112,6 +112,7 @@
       "canary_expected_invariant": "NonEmptyFolderProtected",
       "covered_files": [
         "crates/taildrive-ffi/src/sync.rs",
+        "clients/android/app/src/main/java/com/taildrive/android/ThreeWaySyncPlanner.kt",
         "clients/macos/Sources/TailDriveSyncKit/SyncWorker.swift",
         "clients/macos/Sources/TailDriveSyncKit/LocalMirror.swift"
       ],
@@ -120,8 +121,12 @@
         "SyncEntry",
         "SyncAction",
         "SyncWorker::sync",
-        "SyncWorker::apply",
-        "SyncWorker::saveConflict",
+        "ThreeWaySyncPlanner::plan",
+        "SyncWorker::runSingleSerialAction",
+        "SyncWorker::runParallelRemoteFolderWave",
+        "SyncWorker::runFullDuplexTransferWave",
+        "SyncWorker::runDeleteWave",
+        "SyncWorker::saveConflictLocked",
         "Checkpoint",
         "LocalMirror::preserveConflict",
         "LocalMirror::delete",

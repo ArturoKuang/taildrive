@@ -1,0 +1,16 @@
+{
+  "id": "d_1",
+  "name": "Camera Uploads",
+  "path": "Camera Uploads",
+  "type": "folder",
+  "size_bytes": 0,
+  "mime": null,
+  "sha256": null,
+  "version": 1,
+  "etag": null,
+  "updated_at": "2026-12-06T22:25:24Z",
+  "sync_mode": "online_only",
+  "sync_mode_inherited": false,
+  "folder_bytes": 205520896,
+  "folder_file_count": 71
+}

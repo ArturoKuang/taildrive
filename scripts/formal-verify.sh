@@ -10,6 +10,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+# shellcheck source=scripts/build-env.sh
+. ./scripts/build-env.sh
 
 MODE="standard"
 SINGLE_MODEL=""
@@ -276,10 +278,10 @@ if [[ "$SKIP_CODE" -eq 0 ]]; then
     export KANI_HOME="$SSD_ROOT/kani-home"
   fi
   if command -v cargo-kani >/dev/null 2>&1; then
-    KANI_TARGET_DIR="${KANI_TARGET_DIR:-${SSD_ROOT}/cargo-target/taildrive-kani}"
-    if [[ ! -d "$SSD_ROOT" || ! -w "$SSD_ROOT" ]]; then
-      KANI_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}/kani"
+    if [[ -z "${KANI_TARGET_DIR:-}" && -d "$SSD_ROOT" && -w "$SSD_ROOT" ]]; then
+      KANI_TARGET_DIR="$SSD_ROOT/cargo-target/taildrive-kani"
     fi
+    KANI_TARGET_DIR="${KANI_TARGET_DIR:-${CARGO_TARGET_DIR:-$ROOT/target}/kani}"
     mkdir -p "$KANI_TARGET_DIR"
     if CARGO_TARGET_DIR="$KANI_TARGET_DIR" cargo kani -p taildrive-core -j "$TLC_WORKERS" --output-format terse; then
       G1B_STATUS="pass"

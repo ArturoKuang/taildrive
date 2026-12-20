@@ -2,8 +2,11 @@ name: Formal Verification & Static Analysis
 
 on:
   pull_request:
-  push:
-    branches: [main]
+  workflow_call:
+    outputs:
+      publish:
+        description: "True for a manual release or a push that changes product inputs"
+        value: ${{ jobs.formal-verify.outputs.publish }}
   workflow_dispatch:
     inputs:
       mode:
@@ -21,18 +24,39 @@ permissions:
   contents: read
 
 concurrency:
-  group: formal-verify-${{ github.ref }}
+  group: formal-verify-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   formal-verify:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, macOS, ARM64, macmini-ci]
+    outputs:
+      publish: ${{ steps.scope.outputs.publish }}
     steps:
       - name: Checkout full history
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Check release scope without skipping verification of docs
+        id: scope
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          publish=false
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            publish=true
+          elif [ "$GITHUB_EVENT_NAME" = push ]; then
+            if git diff --quiet --no-renames "$BEFORE" "$GITHUB_SHA" -- . ':(exclude,glob)**/*.md' ':(exclude)docs/**'; then
+              echo "Only documentation changed"
+            else
+              result=$?
+              [ "$result" = 1 ] || exit "$result"
+              publish=true
+            fi
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
 
       - name: Configure toolchain PATH and SSD caches
         run: |
@@ -47,8 +71,8 @@ jobs:
             {
               echo "CI_SSD_ROOT=/Volumes/T9/ci"
               echo "TLC_META_ROOT=/Volumes/T9/ci/tlc"
-              echo "CARGO_TARGET_DIR=/Volumes/T9/ci/cargo-target/taildrive"
-              echo "KANI_TARGET_DIR=/Volumes/T9/ci/cargo-target/taildrive-kani"
+              echo "CARGO_TARGET_DIR=/Volumes/T9/ci/cargo-target/taildrive/$RUNNER_NAME"
+              echo "KANI_TARGET_DIR=/Volumes/T9/ci/cargo-target/taildrive-kani/$RUNNER_NAME"
               echo "KANI_HOME=/Volumes/T9/ci/kani-home"
               echo "CARGO_AUDIT_DB=/Volumes/T9/ci/tmp/advisory-db"
               echo "npm_config_cache=/Volumes/T9/ci/npm-cache"
@@ -60,11 +84,8 @@ jobs:
             } >> "$GITHUB_ENV"
           fi
 
-      - name: Install web dependencies for TypeScript static check
-        run: |
-          if [ -f web/package-lock.json ]; then
-            (cd web && npm ci --no-audit --no-fund)
-          fi
+      - name: Install web dependencies
+        run: ./scripts/setup-web.sh
 
       - name: Run formal verification harness (G0 -> G1 -> G1b -> G2 -> G3)
         env:
@@ -93,6 +114,9 @@ jobs:
           fi
           ./scripts/formal-verify.sh --mode "$MODE"
 
+      - name: Verify native clients and browser fixtures against this commit
+        run: ./td verify --clients
+
       - name: Upload formal verification report
         if: always()
         uses: actions/upload-artifact@v4
@@ -105,4 +129,4 @@ jobs:
       - name: Clean up TLC temp state
         if: always()
         run: |
-          rm -rf "${{ runner.temp }}"/tlc-taildrive-* /Volumes/T9/ci/tlc/tlc-taildrive-* 2>/dev/null || true
+          rm -rf "${{ runner.temp }}"/tlc-taildrive-*

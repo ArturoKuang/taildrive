@@ -3,15 +3,20 @@
  * Formal TLA+ specification of TailDrive's 3-way folder sync planner and
  * reconciliation worker.
  *
- * Faithful to implementation files (HEAD fc03a50):
+ * Implementation mapping (see formal/manifest.json for the reviewed revision):
  *   - crates/taildrive-ffi/src/sync.rs:
  *       plan_folder_sync (Pass 1 top-down kind-conflict isolation,
  *                         Pass 2 bottom-up action & keep_*_folders planning,
  *                         Pass 3 forward top-down / delete bottom-up emission)
  *   - clients/macos/Sources/TailDriveSyncKit/SyncWorker.swift:
- *       SyncWorker.sync, SyncWorker.apply, SyncWorker.saveConflict, Checkpoint
+ *       SyncWorker.sync, runFullDuplexTransferWave, runDeleteWave, saveConflictLocked, Checkpoint
  *   - clients/macos/Sources/TailDriveSyncKit/LocalMirror.swift:
  *       LocalMirror.preserveConflict, LocalMirror.delete, LocalMirror.validate
+ *
+ * Content values represent digest bytes, independent of hexadecimal case.
+ * fixtures/folder-sync.json exercises this abstraction through the Rust,
+ * Kotlin and Swift APIs. Independent transfers may run concurrently in the
+ * clients. This model checks the serial plan, not all worker interleavings.
  *
  * Atomic boundaries modeled:
  *   - StartSync: remoteSnapshot + mirror.scan + plan_folder_sync + checkpoint

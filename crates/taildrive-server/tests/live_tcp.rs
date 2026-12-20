@@ -159,9 +159,7 @@ async fn put(client: &TailDriveClient, path: &str, bytes: &'static [u8]) -> Uplo
 #[tokio::test]
 async fn authentication_uses_the_real_tcp_peer() {
     let dir = tempfile::tempdir().unwrap();
-    let mut cfg = config(&dir, 1000);
-    cfg.bind = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
-    let server = Server::start(cfg, None).await;
+    let server = Server::start(config(&dir, 1000), None).await;
     let url = server.url("/v1/health");
 
     let proxy = server
@@ -220,19 +218,23 @@ async fn authentication_uses_the_real_tcp_peer() {
             (!address.is_loopback() && !address.is_unspecified()).then_some(address)
         })
         .expect("live peer test requires a non-loopback IPv4 interface");
-    let remote = format!("http://{interface}:{}/v1/health", server.addr.port());
-    let forged = server
-        .http
-        .get(&remote)
+    // Keep the listener on loopback and select a real non-loopback source on the client.
+    let remote = Client::builder()
+        .no_proxy()
+        .local_address(std::net::IpAddr::V4(interface))
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let forged = remote
+        .get(&url)
         .header("x-forwarded-for", "127.0.0.1")
         .header("tailscale-user-login", "forged@ts.net")
         .send()
         .await
         .unwrap();
     assert_error(forged, StatusCode::UNAUTHORIZED, "ERR_UNAUTHORIZED").await;
-    let authorized = server
-        .http
-        .get(&remote)
+    let authorized = remote
+        .get(&url)
         .bearer_auth(TOKEN)
         .send()
         .await

@@ -32,19 +32,17 @@ strict = sys.argv[4] == "1"
 manifest = json.loads((root / "formal/manifest.json").read_text(encoding="utf-8"))
 sync_commit = manifest["sync_commit"]
 
-def git_lines(args):
-    proc = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True)
-    if proc.returncode != 0:
-        return []
-    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+def changed_paths(*refs):
+    output = subprocess.check_output(
+        ["git", "diff", "--no-renames", "--name-only", "-z", *refs, "--"], cwd=root)
+    return set(output.decode(errors="surrogateescape").split("\0"))
 
-if staged:
-    changed = set(git_lines(["diff", "--cached", "--name-only"]))
-else:
-    committed = set(git_lines(["diff", "--name-only", f"{sync_commit}..HEAD"]))
-    working = set(git_lines(["diff", "--name-only"]))
-    staged_now = set(git_lines(["diff", "--cached", "--name-only"]))
-    changed = committed | working | staged_now
+changed = changed_paths("--cached")
+if not staged:
+    changed |= changed_paths(f"{sync_commit}..HEAD") | changed_paths()
+    changed.update(subprocess.check_output(
+        ["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=root
+    ).decode(errors="surrogateescape").split("\0"))
 
 report = {
     "sync_commit": sync_commit,
@@ -53,13 +51,13 @@ report = {
     "drifted_models": [],
 }
 
-for model in manifest.get("models", []):
-    covered = model.get("covered_files", [])
+for model in manifest["models"] + manifest["kani_proofs"] + manifest["code_harnesses"]:
+    covered = model["covered_files"]
     touched = sorted(f for f in covered if f in changed)
     if touched:
         report["status"] = "drift-detected"
         report["drifted_models"].append({
-            "model": model["name"],
+            "model": model.get("name") or model["path"],
             "touched_files": touched,
         })
 
