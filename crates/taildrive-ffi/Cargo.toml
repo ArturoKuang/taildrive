@@ -31,6 +31,8 @@ jni = "0.22.4"
 rustls-platform-verifier = "0.7.1"
 
 [dev-dependencies]
+serde.workspace = true
+serde_json.workspace = true
 async-trait.workspace = true
 proptest.workspace = true
 ring.workspace = true

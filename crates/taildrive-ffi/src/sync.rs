@@ -29,9 +29,9 @@ pub fn plan_folder_sync(
     remote_entries: Vec<SyncEntry>,
     baseline_entries: Vec<SyncEntry>,
 ) -> Result<Vec<SyncAction>, FfiError> {
-    let local = index(&local_entries)?;
-    let remote = index(&remote_entries)?;
-    let baseline = index(&baseline_entries)?;
+    let local = index(local_entries)?;
+    let remote = index(remote_entries)?;
+    let baseline = index(baseline_entries)?;
     let paths: BTreeSet<DrivePath> = local
         .keys()
         .chain(remote.keys())
@@ -73,9 +73,9 @@ pub fn plan_folder_sync(
 
     for path in active_paths {
         let name = path.to_string();
-        let l = local.get(&path).copied();
-        let r = remote.get(&path).copied();
-        let b = baseline.get(&path).copied();
+        let l = local.get(&path);
+        let r = remote.get(&path);
+        let b = baseline.get(&path);
 
         let action = match (l, r, b) {
             (Some(left), Some(right), base) if left.kind != right.kind => {
@@ -179,14 +179,21 @@ fn depth(path: &DrivePath) -> usize {
     path.as_str().bytes().filter(|&b| b == b'/').count()
 }
 
-fn index(entries: &[SyncEntry]) -> Result<BTreeMap<DrivePath, &SyncEntry>, FfiError> {
+fn index(entries: Vec<SyncEntry>) -> Result<BTreeMap<DrivePath, SyncEntry>, FfiError> {
     let mut index = BTreeMap::new();
-    for entry in entries {
+    for mut entry in entries {
         let path = parse_path(&entry.path)?;
         if (entry.kind == FileType::File) != entry.sha256.is_some() {
             return Err(FfiError::InvalidPath {
                 message: format!("expected a SHA-256 for files only: {path}"),
             });
+        }
+        // SHA-256 hex has two spellings. Keep invalid opaque values distinct.
+        if let Some(hash) = &mut entry.sha256
+            && hash.len() == 64
+            && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            hash.make_ascii_lowercase();
         }
         if index.insert(path.clone(), entry).is_some() {
             return Err(FfiError::InvalidPath {

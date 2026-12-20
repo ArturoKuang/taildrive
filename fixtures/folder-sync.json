@@ -1,0 +1,42 @@
+[
+  {
+    "name": "a remote edit survives a local folder deletion",
+    "local": {}, "remote": {"docs": null, "docs/note": "b"}, "baseline": {"docs": null, "docs/note": "a"},
+    "expected": ["CreateLocalFolder docs", "Download docs/note"]
+  },
+  {
+    "name": "a local addition survives a remote folder deletion",
+    "local": {"docs": null, "docs/new": "c"}, "remote": {}, "baseline": {"docs": null},
+    "expected": ["CreateRemoteFolder docs", "Upload docs/new"]
+  },
+  {
+    "name": "a kind conflict suppresses child actions",
+    "local": {"docs": null, "docs/note": "a"}, "remote": {"docs": "b"}, "baseline": {},
+    "expected": ["Conflict docs"]
+  },
+  {
+    "name": "forward actions precede bottom-up deletes",
+    "local": {"new": "a"}, "remote": {"x": null, "x/y": "b"}, "baseline": {"x": null, "x/y": "b"},
+    "expected": ["Upload new", "DeleteRemote x/y", "DeleteRemote x"]
+  },
+  {
+    "name": "remote deletion removes unchanged descendants first",
+    "local": {"x": null, "x/y": "b"}, "remote": {}, "baseline": {"x": null, "x/y": "b"},
+    "expected": ["DeleteLocal x/y", "DeleteLocal x"]
+  },
+  {
+    "name": "NFC equivalent edits conflict on one path",
+    "local": {"cafe\u0301": "a"}, "remote": {"café": "b"}, "baseline": {"café": "c"},
+    "expected": ["Conflict café"]
+  },
+  {
+    "name": "hex case alone is not an edit",
+    "local": {"note": "a"}, "remote": {"note": "A"}, "baseline": {},
+    "expected": []
+  },
+  {
+    "name": "baseline hashes accept either hex case",
+    "local": {"note": "a"}, "remote": {"note": "b"}, "baseline": {"note": "B"},
+    "expected": ["Upload note"]
+  }
+]
