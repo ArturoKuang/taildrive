@@ -1093,6 +1093,124 @@ async fn closing_one_download_does_not_fail_another_reader_of_the_same_block() {
     server.stop().await;
 }
 
+/// Pretends the last activity of every resumable session was `age` ago.
+fn age_uploads(dir: &TempDir, age: Duration) {
+    let conn = rusqlite::Connection::open(dir.path().join("taildrive.db")).unwrap();
+    let changed = conn
+        .execute(
+            "UPDATE uploads SET last_active = last_active - ?1",
+            [age.as_millis() as i64],
+        )
+        .unwrap();
+    assert!(changed > 0);
+}
+
+#[tokio::test]
+async fn abandoned_upload_session_gives_up_its_path_and_quota() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(config(&dir, 1000), None).await;
+    let client = server.typed();
+    let first = client
+        .init_upload(&upload_of("notes.bin", 600))
+        .await
+        .unwrap();
+    let part = Bytes::from(vec![b'a'; 600]);
+    client
+        .put_part(&first.upload_id, 1, UploadBody::from_bytes(part.clone()))
+        .await
+        .unwrap();
+
+    // A live session keeps its path, even when another request is slow to deliver.
+    client_error(
+        client
+            .init_upload(&upload_of("notes.bin", 601))
+            .await
+            .unwrap_err(),
+        StatusCode::CONFLICT,
+        "ERR_CONFLICT",
+    );
+    age_uploads(&dir, Duration::from_secs(120));
+    let target = format!("/v1/uploads/{}/parts/1", first.upload_id);
+    let busy = stalled_put(&server, &target, &part, 10).await;
+    until(|| !files(&dir.path().join("tmp")).is_empty()).await;
+    client_error(
+        client
+            .init_upload(&upload_of("notes.bin", 601))
+            .await
+            .unwrap_err(),
+        StatusCode::CONFLICT,
+        "ERR_CONFLICT",
+    );
+    drop(busy);
+    until(|| files(&dir.path().join("tmp")).is_empty()).await;
+
+    // The client was killed and the file changed size. Its next attempt replaces the session.
+    let second = client
+        .init_upload(&upload_of("notes.bin", 601))
+        .await
+        .unwrap();
+    assert_ne!(first.upload_id, second.upload_id);
+    client_error(
+        client.abort_upload(&first.upload_id).await.unwrap_err(),
+        StatusCode::NOT_FOUND,
+        "ERR_NOT_FOUND",
+    );
+    until(|| files(&dir.path().join("blobs")).is_empty()).await;
+
+    // Nobody returns for the replacement. After a day its quota is available again.
+    let body = || UploadBody::from_bytes(Bytes::from(vec![b'b'; 900]));
+    client_error(
+        client
+            .put_file("other.bin", body(), None, None)
+            .await
+            .unwrap_err(),
+        StatusCode::INSUFFICIENT_STORAGE,
+        "ERR_QUOTA_EXCEEDED",
+    );
+    age_uploads(&dir, Duration::from_secs(25 * 60 * 60));
+    client
+        .put_file("other.bin", body(), None, None)
+        .await
+        .unwrap();
+    client_error(
+        client.abort_upload(&second.upload_id).await.unwrap_err(),
+        StatusCode::NOT_FOUND,
+        "ERR_NOT_FOUND",
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn upload_sessions_from_an_older_database_keep_working() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(config(&dir, 1000), None).await;
+    let old = server
+        .typed()
+        .init_upload(&upload_of("old.bin", 3))
+        .await
+        .unwrap();
+    server.stop().await;
+    let conn = rusqlite::Connection::open(dir.path().join("taildrive.db")).unwrap();
+    let _ = conn.execute("ALTER TABLE uploads DROP COLUMN last_active", []);
+    drop(conn);
+
+    let server = Server::start(config(&dir, 1000), None).await;
+    let client = server.typed();
+    client
+        .put_part(
+            &old.upload_id,
+            1,
+            UploadBody::from_bytes(Bytes::from_static(b"abc")),
+        )
+        .await
+        .unwrap();
+    client
+        .complete_upload(&old.upload_id, &sha256_hex(b"abc"), None)
+        .await
+        .unwrap();
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn public_shares_are_read_only_expire_and_can_be_revoked() {
     let dir = tempfile::tempdir().unwrap();

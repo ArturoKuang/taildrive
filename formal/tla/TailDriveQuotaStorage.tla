@@ -268,22 +268,27 @@ PutCommit(w) ==
 (* (drive.rs:240-386, 490-513; db.rs:365-505)                                *)
 (* ------------------------------------------------------------------------- *)
 
-\* Drive::init_upload (atomic under reservations mutex + SQLite tx)
+\* Drive::init_upload (atomic under reservations mutex + SQLite tx). An idle session at the
+\* same path is replaced in that transaction, and its part joins garbage. The model leaves out
+\* the idle time, so it allows a replacement whenever no request holds the session's lock.
+\* Drive::expire_idle ends old sessions under the same guard and is an AbortUpload step.
 InitUpload(w, p, sz) ==
     /\ worker[w].pc = "idle"
-    /\ ~uploads[p].active
+    /\ uploads[p].active => (uploadReaders[p] = 0 /\ uploadWriter[p] = "NONE")
     /\ LET prev == CurrentFileSize(files, p)
            growth == Max(0, sz - prev)
-           pending == PendingBytes(files, uploads, "NONE")
+           pending == PendingBytes(files, uploads, p)
            resQ == ReservedQuota(worker, "NONE")
            resD == ReservedDisk(worker, "NONE")
            free == DiskFree(storage, worker)
+           oldPart == uploads[p].partKey
        IN
        /\ CheckDisk(free, resD, 0)
        /\ usedBytes + pending + resQ + growth <= QuotaLimit
        /\ uploads' = [uploads EXCEPT ![p] = [active |-> TRUE, size |-> sz, partKey |-> 0]]
+       /\ garbage' = IF oldPart /= 0 THEN garbage \cup {oldPart} ELSE garbage
        /\ UNCHANGED <<files, usedBytes, uploadReaders, uploadWriter,
-                      storage, garbage, nextBlobId, worker, openError>>
+                      storage, nextBlobId, worker, openError>>
 
 \* Drive::put_part Step 1: acquire upload_lock read guard + reserve_part + stage
 PutPartStart(w, p) ==

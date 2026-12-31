@@ -191,6 +191,7 @@
       "canary_expected_invariant": "QuotaNeverExceeded",
       "covered_files": [
         "crates/taildrive-server/src/drive.rs",
+        "crates/taildrive-server/src/drive/sessions.rs",
         "crates/taildrive-server/src/db.rs",
         "crates/taildrive-server/src/storage/mod.rs"
       ],
@@ -199,6 +200,7 @@
         "Drive::reserve_file",
         "Drive::reserve_part",
         "Drive::init_upload",
+        "Drive::expire_idle",
         "Drive::put_part",
         "Drive::complete",
         "Drive::commit_file",
@@ -320,6 +322,7 @@
       "path": "crates/taildrive-server/tests/formal_drive_quota.rs",
       "covered_files": [
         "crates/taildrive-server/src/drive.rs",
+        "crates/taildrive-server/src/drive/sessions.rs",
         "crates/taildrive-server/src/db.rs",
         "crates/taildrive-server/src/storage/mod.rs"
       ]

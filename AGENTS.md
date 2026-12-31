@@ -100,7 +100,7 @@ Whenever modifying any file in `formal/manifest.json` (`covered_files`), read `.
 
 | Model (`--model <Name>`) | Covered Files | Rust Formal Harness |
 | --- | --- | --- |
-| `TailDriveQuotaStorage` | `crates/taildrive-server/src/{drive.rs,db.rs,storage/mod.rs}` | `formal_drive_quota` |
+| `TailDriveQuotaStorage` | `crates/taildrive-server/src/{drive.rs,drive/sessions.rs,db.rs,storage/mod.rs}` | `formal_drive_quota` |
 | `TailDriveSync3Way` | `crates/taildrive-ffi/src/sync.rs`, Android `ThreeWaySyncPlanner.kt`, `clients/macos/Sources/TailDriveSyncKit/{SyncWorker.swift,LocalMirror.swift}` | `formal_sync_3way` |
 | `ReaderSyncProtocol` | `docs/reader-sync/SYNC_SPEC.md`, `crates/taildrive-server/src/reader/{wire.rs,store.rs,blobs.rs}` | `formal_reader_sync` |
 | Kani (`cargo kani -p taildrive-core`) | `crates/taildrive-core/src/{path.rs,update.rs}` | `formal_properties` |

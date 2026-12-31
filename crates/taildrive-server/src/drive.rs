@@ -1,5 +1,4 @@
 use std::{
-    hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
     sync::{
         Arc, Weak,
@@ -12,7 +11,7 @@ use futures_util::{StreamExt, stream};
 use rusqlite::Connection;
 use serde_json::json;
 use taildrive_core::{
-    models::{DeleteResponse, InitUploadResponse, QuotaInfo, QuotaStatus, UploadResponse},
+    models::{DeleteResponse, QuotaInfo, QuotaStatus, UploadResponse},
     path::DrivePath,
 };
 use tokio::{
@@ -23,16 +22,15 @@ use tokio_util::task::TaskTracker;
 
 use crate::{
     config::Config,
-    db::{self, Db, Entry, StartupResult, Upload, WriteFile},
+    db::{self, Db, Entry, StartupResult, WriteFile},
     error::{ApiError, ApiResult},
     storage::{ByteStream, Spool, StagedFile, StorageBackend, StorageError, free_on_disk},
     stream_cache::MetaCache,
     stream_engine::{OpenOutcome, StreamEngine},
 };
 
-const MIN_PART_SIZE: u64 = 1024 * 1024;
-const PART_SIZE: u64 = 8 * 1024 * 1024;
-const MAX_PART_SIZE: u64 = 16 * 1024 * 1024;
+pub(crate) mod sessions;
+
 const UPLOAD_LOCKS: usize = 64;
 const GC_CONCURRENCY: usize = 8;
 
@@ -190,7 +188,7 @@ impl Drive {
     }
 
     async fn reserve_file(
-        &self,
+        self: &Arc<Self>,
         file: &WriteFile,
         upload_id: Option<&str>,
     ) -> ApiResult<Arc<Reservation>> {
@@ -200,9 +198,11 @@ impl Drive {
         let if_match = file.if_match.clone();
         let resumable = upload_id.is_some();
         let upload_id = upload_id.map(str::to_owned);
+        let drive = self.clone();
         let (used, pending, previous) = self
             .db
             .run(move |conn| {
+                drive.expire_idle(conn)?;
                 let current = db::check_target(conn, &path, if_match.as_deref())?;
                 Ok((
                     db::used_bytes(conn)?,
@@ -248,77 +248,6 @@ impl Drive {
             .stage(body, file.size, &file.sha256, &reservation.disk_remaining, true)
             .await?;
         self.commit_file(file, staged, reservation, None).await
-    }
-
-    pub(crate) async fn init_upload(
-        self: &Arc<Self>,
-        path: DrivePath,
-        size: u64,
-        mime: String,
-        requested_part_size: Option<u64>,
-    ) -> ApiResult<InitUploadResponse> {
-        let part_size = requested_part_size
-            .map(|p| p.clamp(MIN_PART_SIZE, MAX_PART_SIZE))
-            .unwrap_or(PART_SIZE);
-        let drive = self.clone();
-        self.tasks
-            .spawn(async move {
-                let mut slots = drive.reservations.write().await;
-                let reserved = Reserved::collect(&mut slots, None);
-                let free = drive.disk().await?.spool_free;
-                drive.check_disk(free, reserved.disk, 0)?;
-                let limit = drive.quota_limit;
-                drive
-                    .db
-                    .run(move |conn| {
-                        let tx = conn.transaction()?;
-                        let current = db::check_target(&tx, &path, None)?;
-                        if let Some(existing) = db::find_upload_at(&tx, &path)? {
-                            if existing.size == size && existing.mime == mime {
-                                return Ok(InitUploadResponse {
-                                    upload_id: existing.id,
-                                    part_size: existing.part_size,
-                                });
-                            }
-                            return Err(ApiError::conflict(
-                                "another resumable upload exists for this path",
-                            ));
-                        }
-                        let used = db::used_bytes(&tx)?;
-                        let promised = db::pending_bytes(&tx, None)?.saturating_add(reserved.quota);
-                        let growth =
-                            size.saturating_sub(current.map_or(0, |entry| entry.item.size_bytes));
-                        if used
-                            .checked_add(promised)
-                            .and_then(|n| n.checked_add(growth))
-                            .is_none_or(|total| total > limit)
-                        {
-                            return Err(quota_exceeded(limit, used, promised, growth));
-                        }
-                        let upload = Upload {
-                            id: db::id("u"),
-                            path,
-                            size,
-                            mime,
-                            part_size,
-                        };
-                        db::insert_upload(&tx, &upload)?;
-                        tx.commit()?;
-                        Ok(InitUploadResponse {
-                            upload_id: upload.id,
-                            part_size: upload.part_size,
-                        })
-                    })
-                    .await
-            })
-            .await
-            .map_err(ApiError::internal)?
-    }
-
-    fn upload_lock(&self, id: &str) -> Arc<RwLock<()>> {
-        let mut hasher = DefaultHasher::new();
-        id.hash(&mut hasher);
-        self.upload_locks[hasher.finish() as usize % UPLOAD_LOCKS].clone()
     }
 
     pub(crate) async fn put_part(
@@ -435,8 +364,9 @@ impl Drive {
             })
             .await?;
         if !created || had_upload {
-            self.mark_and_collect_garbage().await;
+            self.has_garbage.store(true, Ordering::Release);
         }
+        self.collect_garbage().await;
         Ok((
             UploadResponse {
                 item,
@@ -492,31 +422,6 @@ impl Drive {
                     let _ = cleanup.await;
                 }
                 result
-            })
-            .await
-            .map_err(ApiError::internal)?
-    }
-
-    pub(crate) async fn abort(self: &Arc<Self>, id: String) -> ApiResult<()> {
-        let session = self.upload_lock(&id).write_owned().await;
-        let drive = self.clone();
-        self.tasks
-            .spawn(async move {
-                {
-                    let _mutex = drive.reservations.write().await;
-                    drive
-                        .db
-                        .run(move |conn| {
-                            let tx = conn.transaction()?;
-                            db::remove_upload(&tx, &id)?;
-                            tx.commit()?;
-                            Ok(())
-                        })
-                        .await?;
-                }
-                drop(session);
-                drive.mark_and_collect_garbage().await;
-                Ok(())
             })
             .await
             .map_err(ApiError::internal)?

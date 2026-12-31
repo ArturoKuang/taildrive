@@ -89,6 +89,7 @@ impl Db {
             connection.execute_batch(SCHEMA)?;
             crate::sync_mode::ensure_schema(&connection)?;
             crate::tree::ensure_schema(&connection)?;
+            crate::drive::sessions::ensure_schema(&connection)?;
             Ok(connection)
         })
         .await??;
@@ -528,6 +529,7 @@ pub(crate) fn record_part(
          ON CONFLICT(upload_id, part_num) DO UPDATE SET object_key = excluded.object_key, size_bytes = excluded.size_bytes",
         params![id, number, key, size],
     )?;
+    crate::drive::sessions::touch(conn, id)?;
     Ok(retired)
 }
 
