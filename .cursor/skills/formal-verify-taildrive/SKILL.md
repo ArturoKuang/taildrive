@@ -10,7 +10,7 @@ Manifest source of truth: `formal/manifest.json` (pinned `tla2tools.jar` SHA-256
 
 ---
 
-## 1. Coverage Map (`sync_commit: 0fee9b1`)
+## 1. Coverage Map (`sync_commit: cc0b1e4`)
 
 ### TLA+ Protocol & Concurrency Models (Gate G1)
 
