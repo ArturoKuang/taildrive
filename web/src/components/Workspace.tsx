@@ -451,6 +451,7 @@ export function Workspace({
       }
       const { item: updated, affected_count } = await setSyncMode(item.path, nextMode);
       const parent = parentFolderPath(updated.path);
+      const affectsCurrentFolder = path === updated.path || path.startsWith(`${updated.path}/`);
       setFolders((current) => {
         const next = new Map(current);
         const before = next.get(parent);
@@ -458,10 +459,13 @@ export function Workspace({
           next.set(parent, before.map((entry) => (entry.path === updated.path ? updated : entry)));
         }
         for (const key of next.keys()) {
-          if (key === updated.path || key.startsWith(`${updated.path}/`)) next.delete(key);
+          if (key !== path && (key === updated.path || key.startsWith(`${updated.path}/`))) {
+            next.delete(key);
+          }
         }
         return next;
       });
+      if (affectsCurrentFolder) refreshFolder();
       const countText = item.type === 'folder' && affected_count > 1 ? ` (${affected_count.toLocaleString()} items)` : '';
       setNotice({
         text: nextMode === 'online_only'
