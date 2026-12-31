@@ -571,7 +571,8 @@ internal class AppUpdateController(
 
     fun checkForUpdates(manual: Boolean, connection: Connection?, network: NetworkState) {
         val current = mutable.value
-        if (current.isBusy || (!manual && permissionPromptOpen)) return
+        // The phase stays unchanged while a cached APK is verified, so look at the job as well.
+        if (current.isBusy || downloadJob?.isActive == true || (!manual && permissionPromptOpen)) return
         if (checkJob?.isActive == true) {
             // A tap replaces a silent check so it always gets visible feedback.
             if (!manual) return
@@ -649,6 +650,7 @@ internal class AppUpdateController(
             } catch (failure: Exception) {
                 if (manual) {
                     mutable.update {
+                        if (it.phase != startPhase) return@update it
                         it.copy(phase = UpdatePhase.Error(formatUpdateError(failure), knownRelease))
                     }
                 } else {
@@ -664,6 +666,8 @@ internal class AppUpdateController(
         if (current.isBusy || downloadJob?.isActive == true) return
         val release = current.availableRelease ?: return
         val permissionPending = current.phase is UpdatePhase.NeedsInstallPermission
+        // A silent check must not change the release the user just chose.
+        checkJob?.cancel()
         downloadJob = scope.launch {
             val job = coroutineContext.job
             try {
@@ -823,6 +827,7 @@ internal class AppUpdateController(
             return
         }
         mutable.update { it.copy(phase = UpdatePhase.ReadyToInstall(pending.release, pending.apkFile)) }
+        checkJob?.cancel()
         downloadJob?.cancel()
         downloadJob = scope.launch { installStaged(pending.release, checkStagedApk(pending.release)) }
     }

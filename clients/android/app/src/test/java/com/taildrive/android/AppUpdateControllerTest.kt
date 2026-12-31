@@ -3,9 +3,12 @@ package com.taildrive.android
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
@@ -25,6 +28,8 @@ class AppUpdateControllerTest {
     private val payload = "verified-apk".encodeToByteArray()
     private val fromServer = release(49L, "https://home.example.ts.net/v1/updates/artifacts/app.apk")
     private val fromGithub = release(49L, "https://github.com/example/releases/app.apk")
+
+    private val newer = release(50L, "https://home.example.ts.net/v1/updates/artifacts/new.apk")
 
     // The download address is resolved again.
 
@@ -293,6 +298,53 @@ class AppUpdateControllerTest {
         assertEquals(before, phase)
     }
 
+    // A check never disturbs a running install or download.
+
+    @Test fun manualCheckDoesNotStartWhileTheCachedApkIsVerified() = harness {
+        val io = ManualDispatcher()
+        find(fromGithub)
+        stage(fromGithub)
+        controller = newController(io)
+        check()
+        io.runAll()
+        checkHandler = { throw IOException("unreachable") }
+        val before = checks
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        check()
+        io.runAll()
+        assertEquals(before, checks)
+        assertEquals(UpdatePhase.ReadyToInstall(fromGithub, staged(fromGithub)), phase)
+    }
+
+    @Test fun installTapStopsASilentCheckThatCouldChangeTheRelease() = harness {
+        find(fromGithub)
+        stage(fromGithub)
+        val io = ManualDispatcher()
+        controller = newController(io)
+        check()
+        io.runAll()
+        checkHandler = { available(newer) }
+        val seen = mutableListOf<UpdatePhase>()
+        val watching = scope.launch { controller.state.collect { seen += it.phase } }
+        controller.checkForUpdates(manual = false, connection = null, network = NetworkState.Disconnected)
+        io.runNext()
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        io.runAll()
+        watching.cancel()
+        assertFalse(UpdatePhase.Available(newer) in seen)
+        assertEquals(UpdateInstallAction.InstallApk(fromGithub, staged(fromGithub)), nextAction())
+    }
+
+    @Test fun failedManualCheckDoesNotReplaceAPhaseThatChangedMeanwhile() = harness {
+        find(fromGithub)
+        val answer = CompletableDeferred<Unit>()
+        checkHandler = { answer.await(); throw IOException("unreachable") }
+        check()
+        controller.markInstallPermissionRequired(fromGithub, stage(fromGithub))
+        answer.complete(Unit)
+        assertEquals(UpdatePhase.NeedsInstallPermission(fromGithub, staged(fromGithub)), phase)
+    }
+
     private fun release(build: Long, url: String) = AppUpdateRelease(
         version = "0.1.0-main.$build",
         channel = "main",
@@ -338,12 +390,12 @@ class AppUpdateControllerTest {
         var controller = newController()
         val phase get() = controller.state.value.phase
 
-        fun newController() = AppUpdateController(
+        fun newController(io: CoroutineDispatcher = Dispatchers.Unconfined) = AppUpdateController(
             scope = scope,
             backend = this,
             prefs = prefs,
             cacheRoot = dir,
-            ioDispatcher = Dispatchers.Unconfined,
+            ioDispatcher = io,
             clockMs = { now },
             isAbiSupported = { abiSupported },
             validateApk = { apkProblem },
@@ -392,6 +444,13 @@ class AppUpdateControllerTest {
             progress += onProgress
             downloadHandler(release.downloadUrl, File(destPath))
         }
+    }
+
+    private class ManualDispatcher : CoroutineDispatcher() {
+        private val queue = ArrayDeque<Runnable>()
+        override fun dispatch(context: CoroutineContext, block: Runnable) { queue += block }
+        fun runNext() = queue.removeFirst().run()
+        fun runAll() { while (queue.isNotEmpty()) runNext() }
     }
 
     private class TestPreferences : UpdatePreferences {
