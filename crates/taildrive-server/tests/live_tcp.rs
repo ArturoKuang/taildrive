@@ -2407,6 +2407,15 @@ async fn create_only_uploads_have_one_winner_and_never_overwrite() {
     // A condition that fails before assembly also frees the quota claim,
     // even if the client disappears and the server restarts before abort.
     server.stop().await;
+    // On a multi-thread runtime Axum can signal shutdown just before the
+    // final connection drops its router. Wait for exclusive ownership.
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(dir.path().join("spool.lock"))
+        .unwrap();
+    until(|| lock.try_lock().is_ok()).await;
+    drop(lock);
     let server = Server::start(config(&dir, 100_000), None).await;
     let client = server.typed();
     assert_eq!(read(&client, "new.md").await, winners[0]);
