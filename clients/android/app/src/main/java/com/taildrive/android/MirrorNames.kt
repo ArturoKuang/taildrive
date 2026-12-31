@@ -1,6 +1,8 @@
 package com.taildrive.android
 
 import java.io.File
+import java.nio.file.Files
+import java.util.Locale
 
 /**
  * Local names for drive items that Android's shared storage cannot hold.
@@ -32,22 +34,54 @@ internal object MirrorNames {
     /** Where [name] lives inside [dir]. Private storage and Android 10 may already hold the exact name. */
     fun resolve(dir: File, name: String): File {
         val exact = File(dir, name)
-        if (isStorable(name) || exact.isFile || exact.list()?.isNotEmpty() == true) return exact
+        // Android lets an app create folders with a refused name, but no file below them. Older
+        // versions left such folders behind, so only one that holds files is really in use.
+        if (isStorable(name) || exact.isFile || exact.isDirectory && holdsFiles(exact)) return exact
         return File(dir, safeName(name))
     }
 
-    /** Maps "parent drive path/safe local name" back to the drive path, for the items in [drivePaths]. */
-    fun aliases(drivePaths: Iterable<String>): Map<String, String> {
-        val out = HashMap<String, String>()
-        for (path in drivePaths) {
-            if (path.split('/').all(::isStorable)) continue
-            for (item in ancestorsOf(path) + path) {
-                val name = item.substringAfterLast('/')
-                if (!isStorable(name)) out[item.removeSuffix(name) + safeName(name)] = item
-            }
+    /** Whether there is anything besides folders below [dir]. True as well if that cannot be read. */
+    fun holdsFiles(dir: File): Boolean {
+        val children = listStrictly(dir) ?: return true
+        return children.any { child ->
+            !isIgnoredMirrorName(child.name) &&
+                (Files.isSymbolicLink(child.toPath()) || !child.isDirectory || holdsFiles(child))
         }
-        return out
     }
+
+    /** Moves a tree without files from [from] to [to]. Returns false if a folder could not be created there. */
+    fun moveFolders(from: File, to: File): Boolean {
+        if (!to.isDirectory && !to.mkdirs()) return false
+        val moved = listStrictly(from).orEmpty().filter { it.isDirectory && !isIgnoredMirrorName(it.name) }
+            .map { moveFolders(it, resolve(to, it.name)) }.all { it }
+        // Fails while something is left in it, such as Android's own files.
+        if (moved) from.delete()
+        return moved
+    }
+
+    /**
+     * Which of the offline [paths] would share a folder or file on the phone with an earlier one, and
+     * with which. Synced both, the files of one would be uploaded into the other.
+     */
+    fun clashes(paths: Collection<String>, ignoresCase: Boolean = true): Map<String, String> {
+        val taken = HashMap<String, String>()
+        val clashes = LinkedHashMap<String, String>()
+        for (path in paths) {
+            val places = (ancestorsOf(path) + path).associateBy { item ->
+                val name = safeName(item.substringAfterLast('/'))
+                item.substringBeforeLast('/', "") + "/" + if (ignoresCase) name.lowercase(Locale.ROOT) else name
+            }
+            val other = places.firstNotNullOfOrNull { (place, item) -> taken[place]?.takeIf { it != item } }
+            if (other != null) clashes[path] = other else taken += places
+        }
+        return clashes
+    }
+
+    /** Whether [root] has one file for two spellings of its name, as shared storage does. */
+    fun ignoresCase(root: File): Boolean = runCatching {
+        val name = root.name.map { if (it.isUpperCase()) it.lowercaseChar() else it.uppercaseChar() }.joinToString("")
+        Files.isSameFile(root.toPath(), File(root.parentFile, name).toPath())
+    }.getOrDefault(false)
 
     private fun String.utf8Size(): Int = toByteArray(Charsets.UTF_8).size
 

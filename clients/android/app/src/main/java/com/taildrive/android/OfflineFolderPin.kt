@@ -2,7 +2,6 @@ package com.taildrive.android
 
 import java.io.File
 import java.io.IOException
-import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -31,14 +30,32 @@ internal class OfflineFolderPin(
         active: () -> Boolean,
         connected: () -> Boolean,
         progress: (OfflinePinEvent.Progress) -> Unit,
+    ): FolderPinResult? {
+        repeat(2) {
+            try {
+                return download(account, path, repository, active, connected, progress)
+            } catch (_: MirrorMoved) {
+                // The user allowed file access meanwhile. Everything moves there first, then the rest follows.
+            }
+        }
+        return download(account, path, repository, active, connected, progress)
+    }
+
+    private suspend fun download(
+        account: String,
+        path: String,
+        repository: TailDriveRepository,
+        active: () -> Boolean,
+        connected: () -> Boolean,
+        progress: (OfflinePinEvent.Progress) -> Unit,
     ): FolderPinResult? = withContext(Dispatchers.IO) {
-        offline.forgetMissingFiles(account, path)
-        val root = offline.activeMirrorRoot(account)
+        val root = offline.openMirror(account)
+        offline.load(account).placeTakenBy(DrivePaths.normalize(path))?.let { throw IOException(sameNameHere(it)) }
+        offline.forgetMissingFiles(account, path, root)
         val dir = offline.resolveMirrorPath(root, path)
         var reconcile = dir.isDirectory && dir.listFiles().orEmpty().any { !isIgnoredMirrorName(it.name) }
         val folders = mutableListOf(DrivePaths.normalize(path))
         val files = mutableListOf<DriveItem>()
-        val names = HashSet<String>()
         var cursor = 0
         while (cursor < folders.size) {
             ensureActive()
@@ -53,25 +70,29 @@ internal class OfflineFolderPin(
             for (children in listings) {
                 for (child in children) {
                     if (isIgnoredMirrorName(child.name)) continue
-                    // Shared storage has room for one spelling of a name. The sync pass reports the other.
-                    if (!names.add(child.path.lowercase(Locale.ROOT))) {
-                        reconcile = true
-                        continue
-                    }
                     if (child.isFolder) folders += child.path else files += child
                 }
             }
         }
-        for (folder in folders) {
+        // The sync pass that follows reports everything left out here, and why.
+        val paths = offline.mirrorPaths(account, root, folders.first(), folders.toSet() + files.map { it.path })
+        val left = HashSet(paths.homeless.keys)
+        fun isLeftOut(item: String) = left.isNotEmpty() && (item in left || ancestorsOf(item).any { it in left })
+        for (folder in folders.filterNot(::isLeftOut)) {
             ensureActive()
             if (!active()) return@withContext null
+            if (isLeftOut(folder)) continue
             val target = offline.resolveMirrorPath(root, folder)
             if (!target.isDirectory && !target.mkdirs() && !target.isDirectory) {
-                throw IOException("Could not create offline folder: $folder")
+                if (folder == folders.first()) throw IOException("Could not create offline folder: $folder")
+                left += folder
             }
         }
+        if (left.isNotEmpty()) reconcile = true
+        folders.removeAll(::isLeftOut)
+        files.removeAll { isLeftOut(it.path) }
 
-        offline.markFolder(account, DrivePaths.normalize(path), root)
+        offline.markFolder(account, folders.first(), root)
 
         // A wave of large attachments must not hold up every small note.
         files.sortBy { it.sizeBytes }
@@ -87,7 +108,7 @@ internal class OfflineFolderPin(
             if (pending.isEmpty()) return
             try {
                 if (active()) {
-                    val installed = offline.installPinnedFiles(account, pending)
+                    val installed = offline.installPinnedFiles(account, pending, mirrorRoot = root)
                     if (installed.size != pending.size) reconcile = true
                 }
             } finally {
@@ -115,9 +136,9 @@ internal class OfflineFolderPin(
                     stage(repository, item, tracker)
                 }
             } catch (failure: DriveFailure) {
-                // The item was edited, removed or damaged on the server after the listing. Leave it
-                // to the sync pass that follows instead of failing the whole folder.
-                if (failure.status != 404 && failure.code !in ITEM_FAILURES) throw failure
+                // Something is wrong with this item only. Leave it to the sync pass that follows
+                // instead of failing the whole folder.
+                if (failure.status == 401 || failure.retryable && failure.code !in ITEM_FAILURES) throw failure
                 lock.withLock {
                     reconcile = true
                     tracker.completed(item)
@@ -156,7 +177,7 @@ internal class OfflineFolderPin(
         }
         ensureActive()
         if (!active()) return@withContext null
-        offline.markFolderPinned(account, path, extraSyncedFolders = folders)
+        offline.markFolderPinned(account, path, extraSyncedFolders = folders, mirrorRoot = root)
         FolderPinResult(total, reconcile)
     }
 

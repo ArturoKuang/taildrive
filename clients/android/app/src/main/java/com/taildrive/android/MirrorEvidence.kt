@@ -78,27 +78,74 @@ internal fun listStrictly(dir: File): List<File>? = try {
     null
 }
 
-/** Finds which of the [known] drive paths a local file belongs to. Earlier paths win. */
-internal class MirrorPaths(known: Collection<String>) {
-    private val exact = known.toHashSet()
-    private val aliases = MirrorNames.aliases(exact)
-    private val ignoringCase by lazy { known.groupBy { it.lowercase(Locale.ROOT) } }
+/**
+ * Decides which drive path each file below [root] belongs to.
+ *
+ * Two drive paths can share one place on the phone: names that differ only by case, and a name that
+ * equals the safe name of another. One of them owns the place and the others are [homeless].
+ */
+internal class MirrorPaths(
+    private val root: File,
+    private val synced: Set<String>,
+    private val server: Set<String> = emptySet(),
+    localNames: Set<String> = emptySet(),
+    private val place: (String) -> File?,
+) {
+    private val byPlace: Map<String, List<String>> = (synced + server + localNames).groupBy(::key)
+
+    /** Server paths that cannot be on the phone, with the path that owns their place. */
+    val homeless = LinkedHashMap<String, String>()
+
+    /** Synced paths that share a place. An older version mixed them up, so their baselines prove nothing. */
+    val mixedUp = HashSet<String>()
+
+    init {
+        val shared = byPlace.values.filter { it.size > 1 }
+        val ignoresCase = shared.isNotEmpty() && MirrorNames.ignoresCase(root)
+        for (paths in shared.sortedBy { it.first().count { char -> char == '/' } }) {
+            val sharing = paths.groupBy { path -> place(path)?.path?.let { if (ignoresCase) it.lowercase(Locale.ROOT) else it } }
+            for ((where, group) in sharing) if (where != null && group.size > 1) assignPlace(group)
+        }
+    }
+
+    private fun assignPlace(group: List<String>) {
+        val known = group.filter { it in synced }
+        if (known.size > 1) mixedUp += known
+        val candidates = group.filter { it in server && !isHomeless(it) }
+        val owner = known.singleOrNull { it in candidates }
+            ?: candidates.minWithOrNull(compareBy({ !it.split('/').all(MirrorNames::isStorable) }, { it }))
+        for (path in candidates) if (path != owner) homeless[path] = checkNotNull(owner)
+    }
+
+    fun isHomeless(path: String): Boolean =
+        homeless.isNotEmpty() && (path in homeless || ancestorsOf(path).any { it in homeless })
+
+    /** Equal for paths that may share a place on the phone. */
+    fun key(path: String): String = path.split('/').joinToString("/", transform = MirrorNames::safeName).lowercase(Locale.ROOT)
 
     /** The drive path of [child], or null when TailDrive does not allow its name. */
-    fun of(parentPath: String, child: File, siblingNames: Set<String>): String? {
-        val path = aliases["$parentPath/${child.name}"]
-            ?: runCatching { DrivePaths.child(parentPath, child.name) }.getOrNull()
-            ?: return null
-        if (path in exact) return path
-        // Shared storage ignores case. After a rename from Note.md to note.md, both names open the same
-        // file. Taken for two files, one would be uploaded as new and the other deleted.
-        return ignoringCase[path.lowercase(Locale.ROOT)].orEmpty().firstOrNull { other ->
-            val name = other.substringAfterLast('/')
-            other.substringBeforeLast('/', "") == parentPath && name !in siblingNames &&
-                runCatching { Files.isSameFile(File(child.parentFile, name).toPath(), child.toPath()) }.getOrDefault(false)
-        } ?: path
+    fun of(parentPath: String, child: File): String? {
+        val exact = runCatching { DrivePaths.child(parentPath, child.name) }.getOrNull()
+        val similar = byPlace[key("$parentPath/${child.name}")] ?: return exact
+        if (similar.singleOrNull() == exact && MirrorNames.isStorable(child.name)) return exact
+        val siblings = similar.filter { it.substringBeforeLast('/', "") == parentPath }
+        fun isHere(path: String): Boolean {
+            val file = MirrorNames.resolve(child.absoluteFile.parentFile!!, path.substringAfterLast('/'))
+            // Shared storage ignores case. After a rename from Note.md to note.md, both names open the same
+            // file. Taken for two files, one would be uploaded as new and the other deleted.
+            return file.name == child.name ||
+                runCatching { Files.isSameFile(file.toPath(), child.toPath()) }.getOrDefault(false)
+        }
+        return siblings.filter(::isHere).minWithOrNull(compareBy({ isHomeless(it) }, { it !in synced }, { it !in server }, { it }))
+            ?: exact?.takeIf { it in siblings }
+            // The safe name of an item that is stored under its real name.
+            ?: siblings.firstOrNull { MirrorNames.safeName(it.substringAfterLast('/')) == child.name }
+            ?: exact
     }
 }
+
+internal fun sameNameHere(owner: String) =
+    "Android cannot tell its name from ${owner.substringAfterLast('/')}. Rename one of them to sync both."
 
 /**
  * The name an app will give its file once it is complete. Android stores it as

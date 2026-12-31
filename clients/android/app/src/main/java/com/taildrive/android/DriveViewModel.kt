@@ -731,6 +731,11 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
         }
     }
 
+    fun dismissRestored() {
+        val account = state.value.connection?.accountKey ?: return
+        viewModelScope.launch(Dispatchers.IO) { drive.offline.forgetRestoredFolders(account) }
+    }
+
     fun toggleOfflinePin(item: DriveItem) {
         val connection = state.value.connection ?: return
         val account = connection.accountKey

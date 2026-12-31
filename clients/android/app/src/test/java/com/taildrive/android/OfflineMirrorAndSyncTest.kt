@@ -461,6 +461,7 @@ class OfflineMirrorAndSyncTest {
         repo.putFolder("Vault")
         repo.putFolder("Vault/Daily")
         repo.putFile("Vault/Daily/note.md", "v1")
+        repo.putFile("Vault/other.md", "other")
         val now = AtomicLong(1_700_000_000_000L)
         val store = OfflineStore(metadataDir) { sharedMirrorDir }
         val engine = OfflineSyncEngine(store, cacheDir, clockMs = { now.get() })
@@ -860,6 +861,7 @@ class OfflineMirrorAndSyncTest {
         val repo = InMemoryTailDriveRepository()
         repo.putFolder("Docs")
         repo.putFile("Docs/note.md", "original")
+        repo.putFile("Docs/other.md", "other")
         val store = OfflineStore(metadataDir) { sharedMirrorDir }
         val engine = OfflineSyncEngine(store, cacheDir)
         store.markFolderPinned("acct", "Docs")
@@ -873,7 +875,7 @@ class OfflineMirrorAndSyncTest {
         val result = engine.syncAccount("acct", repo)
         assertFalse(repo.exists("Docs/note.md"))
         assertEquals(1, result.deletedRemote)
-        assertEquals(emptyList<String>(), repo.listAll("Docs").map { it.name })
+        assertEquals(listOf("other.md"), repo.listAll("Docs").map { it.name })
         assertTrue(trash.exists())
         store.unpinFolder("acct", "Docs")
         assertEquals("original", trash.readText())

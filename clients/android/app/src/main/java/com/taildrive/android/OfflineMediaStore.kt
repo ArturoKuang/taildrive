@@ -87,6 +87,10 @@ internal data class OfflineIndex(
     val mirrorMarks: Map<String, String> = emptyMap(),
     /** Items under an offline folder that could not be synced at the last look, as "path@modified". */
     val unsyncable: Set<String> = emptySet(),
+    /** Real names of items that only the phone has, because it stores them under a safe name. */
+    val localNames: Set<String> = emptySet(),
+    /** Folders that lost their files on the phone and got them back. Listed until the user has seen it. */
+    val restoredFolders: Set<String> = emptySet(),
 ) {
     val totalBytes: Long get() = entries.values.sumOf { it.item.sizeBytes.coerceAtLeast(0L) }
     val hasPinnedTargets: Boolean get() = pinnedFolders.isNotEmpty() || pinnedFiles.isNotEmpty()
@@ -115,9 +119,16 @@ internal data class OfflineIndex(
     fun topLevelPinnedFolders(): List<String> =
         pinnedFolders.filter { pinnedAncestorOf(it) == null }.sorted()
 
+    /** The offline item in whose place [path] would end up, because the phone cannot tell their names apart. */
+    fun placeTakenBy(path: String): String? =
+        MirrorNames.clashes((pinnedFolders + pinnedFiles - path).toList() + path)[path]
+
     fun standalonePinnedEntries(): List<OfflineEntry> =
         pinnedFiles.mapNotNull { if (pinnedAncestorOf(it) == null) entries[it] else null }
 }
+
+/** File access was allowed or revoked meanwhile, so the offline files are now somewhere else. */
+internal class MirrorMoved : IOException("File access changed during the sync. Sync again.")
 
 internal data class UnpinResult(
     val removedFiles: Int = 0,
@@ -186,6 +197,60 @@ internal class OfflineStore(
         val dir = mirrorRootProvider() ?: privateMirrorRoot(accountKey)
         dir.mkdirs()
         return dir
+    }
+
+    /**
+     * Brings the offline files to where they belong and returns that root. Whoever compares files with
+     * the baseline keeps using this root: files anywhere else have nothing to do with the baseline.
+     */
+    fun openMirror(accountKey: String): File {
+        repeat(3) {
+            migrateToActiveMirrorIfNeeded(accountKey)
+            val root = activeMirrorRoot(accountKey)
+            if (load(accountKey).mirrorRoot == root.absolutePath) return root
+        }
+        throw MirrorMoved()
+    }
+
+    /** Throws [MirrorMoved] unless [root] is still where the offline files belong. */
+    fun requireMirror(accountKey: String, root: File) {
+        if (load(accountKey).mirrorRoot != root.absolutePath || activeMirrorRoot(accountKey) != root) throw MirrorMoved()
+    }
+
+    /** Updates the index with what was found below [root], unless the files have moved away from there. */
+    fun updateIndex(accountKey: String, root: File, transform: (OfflineIndex) -> OfflineIndex): OfflineIndex =
+        synchronized(lock) {
+            if (load(accountKey).mirrorRoot != root.absolutePath) throw MirrorMoved()
+            updateIndex(accountKey, transform)
+        }
+
+    fun mirrorPaths(accountKey: String, root: File, folderPath: String, server: Set<String>): MirrorPaths {
+        val index = load(accountKey)
+        fun isBelow(path: String) = path == folderPath || path.startsWith("$folderPath/")
+        return MirrorPaths(
+            root = root,
+            synced = (index.syncedFiles.keys + index.syncedFolders).filterTo(HashSet(), ::isBelow),
+            server = server,
+            localNames = index.localNames.filterTo(HashSet(), ::isBelow),
+        ) { path -> runCatching { resolveMirrorPath(root, path) }.getOrNull() }
+    }
+
+    /** Drops what is known about [paths] and everything below them, because their files are not on the phone. */
+    fun forgetItems(accountKey: String, paths: Set<String>) {
+        if (paths.isEmpty()) return
+        fun isForgotten(item: String) = item in paths || ancestorsOf(item).any { it in paths }
+        updateIndex(accountKey) { current ->
+            current.copy(
+                entries = current.entries.filterKeys { !isForgotten(it) },
+                syncedFiles = current.syncedFiles.filterKeys { !isForgotten(it) },
+                syncedFolders = current.syncedFolders.filterNot(::isForgotten).toSet(),
+                mirrorMarks = current.mirrorMarks - paths,
+            )
+        }
+    }
+
+    fun forgetRestoredFolders(accountKey: String) {
+        updateIndex(accountKey) { it.copy(restoredFolders = emptySet()) }
     }
 
     fun mirrorTarget(accountKey: String, drivePath: String): File =
@@ -259,7 +324,7 @@ internal class OfflineStore(
         }
         if (index.isInsidePinnedFolder(item.path)) {
             val live = runCatching { mirrorTarget(accountKey, item.path) }.getOrNull()
-            if (live != null && live.isFile) {
+            if (live != null && live.isFile && index.ownerOf(live, item.path) == null) {
                 if (item.sha256 == null) return live
                 val liveHash = runCatching { live.digest().hex }.getOrNull()
                 if (liveHash != null && liveHash.equals(item.sha256, ignoreCase = true)) {
@@ -278,10 +343,17 @@ internal class OfflineStore(
         }
         if (index.isInsidePinnedFolder(path)) {
             val live = runCatching { mirrorTarget(accountKey, path) }.getOrNull()
-            if (live != null && live.isFile) return live
+            if (live != null && live.isFile && index.ownerOf(live, path) == null) return live
         }
         return null
     }
+
+    /** The other path that already uses [file], because the phone cannot tell their names apart. */
+    private fun OfflineIndex.ownerOf(file: File, path: String): String? =
+        entries.entries.firstOrNull { (other, entry) ->
+            other != path && entry.localPath.equals(file.absolutePath, ignoreCase = true) &&
+                runCatching { Files.isSameFile(File(entry.localPath).toPath(), file.toPath()) }.getOrDefault(false)
+        }?.key
 
     fun installPinnedFile(
         accountKey: String,
@@ -299,8 +371,10 @@ internal class OfflineStore(
         accountKey: String,
         downloads: List<StagedPin>,
         explicitPin: Boolean = false,
+        mirrorRoot: File? = null,
     ): List<File> = synchronized(lock) {
-        val root = activeMirrorRoot(accountKey)
+        val root = mirrorRoot ?: openMirror(accountKey)
+        requireMirror(accountKey, root)
         val current = load(accountKey)
         val entries = LinkedHashMap(current.entries)
         val syncedFiles = LinkedHashMap(current.syncedFiles)
@@ -316,7 +390,10 @@ internal class OfflineStore(
                 // A local editor may have created this file during the download.
                 if (!explicitPin && target.isFile) continue
                 try {
-                    if (explicitPin) keepUnsyncedFile(root, path, target, setOf(sha, entries[path]?.localSha256))
+                    if (explicitPin) {
+                        (current.placeTakenBy(path) ?: current.ownerOf(target, path))?.let { throw IOException(sameNameHere(it)) }
+                        keepUnsyncedFile(accountKey, root, path, target, setOf(sha, entries[path]?.localSha256))
+                    }
                     installFileAtomically(tempFile, target, replace = explicitPin)
                 } catch (exists: java.nio.file.FileAlreadyExistsException) {
                     if (!explicitPin && target.isFile) continue
@@ -346,13 +423,12 @@ internal class OfflineStore(
         } finally {
             // Keep successfully installed files resumable even if a later move fails.
             if (installed.isNotEmpty()) {
-                updateIndex(accountKey) {
-                    current.copy(
+                updateIndex(accountKey, root) {
+                    it.copy(
                         entries = entries,
                         pinnedFiles = pinnedFiles,
                         syncedFiles = syncedFiles,
                         syncedFolders = syncedFolders,
-                        mirrorRoot = root.absolutePath,
                     )
                 }
                 for (path in replaced) deletePrivateFileIfUnreferenced(path, entries)
@@ -362,13 +438,21 @@ internal class OfflineStore(
     }
 
     /** Unpinning leaves edited files behind. Pinning again must not replace the only copy of an edit. */
-    private fun keepUnsyncedFile(root: File, path: String, target: File, known: Set<String?>) {
+    private fun keepUnsyncedFile(accountKey: String, root: File, path: String, target: File, known: Set<String?>) {
         if (!target.isFile || target.digest().hex in known) return
+        val (copyPath, copy) = freeCopyName(root, path)
+        // After a crash, a path that is indexed but missing would look like one the user deleted.
+        updateIndex(accountKey, root) {
+            it.copy(entries = it.entries - path, syncedFiles = it.syncedFiles - path, localNames = it.localNames + copyPath)
+        }
+        Files.move(target.toPath(), copy.toPath())
+    }
+
+    private fun freeCopyName(root: File, path: String): Pair<String, File> {
         for (attempt in 1..100) {
-            val copy = resolveMirrorPath(root, DrivePaths.conflict(path, "android", "local-$attempt"))
-            if (copy.exists()) continue
-            Files.move(target.toPath(), copy.toPath())
-            return
+            val copyPath = DrivePaths.conflict(path, "android", "local-$attempt")
+            val copy = resolveMirrorPath(root, copyPath)
+            if (!copy.exists()) return copyPath to copy
         }
         throw IOException("No free name for the edited copy of $path.")
     }
@@ -377,10 +461,12 @@ internal class OfflineStore(
         accountKey: String,
         folderPath: String,
         extraSyncedFolders: Collection<String> = emptyList(),
+        mirrorRoot: File? = null,
     ) {
         synchronized(lock) {
             val normalized = DrivePaths.normalize(folderPath)
-            val root = activeMirrorRoot(accountKey)
+            val root = mirrorRoot ?: openMirror(accountKey)
+            requireMirror(accountKey, root)
             val dir = resolveMirrorPath(root, normalized)
             if (!dir.isDirectory && !dir.mkdirs()) throw IOException("Could not create offline folder: $normalized")
             val current = load(accountKey)
@@ -388,14 +474,15 @@ internal class OfflineStore(
             val extraFolders = current.entries.keys
                 .filter { it.startsWith(prefix) }
                 .flatMap { ancestorFolders(it, minPrefix = normalized) }
+            // Listed as synced but missing here, a folder would look like one the user deleted.
             val normalizedExtras = extraSyncedFolders.map { DrivePaths.normalize(it) }
-            val next = current.copy(
-                pinnedFolders = current.pinnedFolders + normalized,
-                syncedFolders = current.syncedFolders + normalized + extraFolders + normalizedExtras,
-                mirrorRoot = root.absolutePath,
-            )
-            writeManifest(accountKey, next)
-            mutable.value = mutable.value + (accountKey to next)
+                .filter { resolveMirrorPath(root, it).isDirectory }
+            updateIndex(accountKey, root) {
+                it.copy(
+                    pinnedFolders = it.pinnedFolders + normalized,
+                    syncedFolders = it.syncedFolders + normalized + extraFolders + normalizedExtras,
+                )
+            }
         }
     }
 
@@ -425,11 +512,10 @@ internal class OfflineStore(
     }
 
     /** Pinning asks for local copies, so files that are not there are missing, not deleted. */
-    fun forgetMissingFiles(accountKey: String, folderPath: String) {
+    fun forgetMissingFiles(accountKey: String, folderPath: String, root: File) {
         val normalized = DrivePaths.normalize(folderPath)
         val prefix = "$normalized/"
-        updateIndex(accountKey) { current ->
-            val root = activeMirrorRoot(accountKey)
+        updateIndex(accountKey, root) { current ->
             val replaced = identifyFolder(accountKey, normalized, root) == MirrorIdentity.Replaced
             current.copy(
                 syncedFiles = current.syncedFiles.filterKeys {
@@ -457,7 +543,7 @@ internal class OfflineStore(
             (old to new).takeIf { same.getOrDefault(false) }
         }.toMap()
         if (renamed.isEmpty()) return
-        updateIndex(accountKey) { current ->
+        updateIndex(accountKey, root) { current ->
             current.copy(
                 entries = current.entries - renamed.keys,
                 syncedFiles = current.syncedFiles.mapKeys { (path, _) -> renamed[path] ?: path },
@@ -477,7 +563,7 @@ internal class OfflineStore(
         val dir = resolveMirrorPath(root, folderPath)
         if (!dir.isDirectory) return
         val mark = MirrorMark.write(dir)
-        updateIndex(accountKey) { current ->
+        updateIndex(accountKey, root) { current ->
             val others = current.mirrorMarks - folderPath
             current.copy(mirrorMarks = if (mark == null) others else others + (folderPath to mark))
         }
@@ -502,18 +588,26 @@ internal class OfflineStore(
             // means the file was never brought over, so keep baselines of files that are there and
             // recreate every synced folder. Anything else downloads again instead of being deleted.
             val nextSyncedFiles = LinkedHashMap(current.syncedFiles.filterKeys { it in current.entries })
-            val nextSyncedFolders = current.syncedFolders.filterTo(LinkedHashSet()) { folder ->
+            val nextLocalNames = LinkedHashSet(current.localNames)
+            val nextPinnedFiles = LinkedHashSet(current.pinnedFiles)
+            val taken = HashSet<String>()
+            val ignoresCase = MirrorNames.ignoresCase(targetRoot)
+            val clashes = MirrorNames.clashes(current.pinnedFolders + current.pinnedFiles, ignoresCase).keys
+            fun isLeftBehind(path: String) = clashes.any { path == it || path.startsWith("$it/") }
+            val nextSyncedFolders = current.syncedFolders.filterNot(::isLeftBehind).filterTo(LinkedHashSet()) { folder ->
                 runCatching { resolveMirrorPath(targetRoot, folder).run { isDirectory || mkdirs() } }.getOrDefault(false)
             }
             val oldPrivateFiles = mutableListOf<File>()
 
             for ((path, entry) in current.entries) {
                 val target = runCatching { resolveMirrorPath(targetRoot, path) }.getOrNull()
-                if (target == null) {
+                val oldFile = File(entry.localPath)
+                // Private storage can hold Note.md next to note.md, shared storage only one of them.
+                if (target == null || isLeftBehind(path) || !taken.add(if (ignoresCase) target.path.lowercase(Locale.ROOT) else target.path)) {
                     nextSyncedFiles.remove(path)
+                    if (oldFile.isFile && !isUnsyncedEdit(oldFile, entry)) oldPrivateFiles += oldFile
                     continue
                 }
-                val oldFile = File(entry.localPath)
                 if (target.absolutePath == oldFile.absolutePath && target.isFile) {
                     nextEntries[path] = entry
                     continue
@@ -528,8 +622,15 @@ internal class OfflineStore(
                         localPath = target.absolutePath,
                         localSha256 = liveSha ?: entry.localSha256,
                     )
-                    if (oldFile.isFile && LocalMirrorAccess.isInsideDirectory(metadataRoot, oldFile)) {
-                        oldPrivateFiles += oldFile
+                    if (oldFile.isFile) {
+                        val saved = !isUnsyncedEdit(oldFile, entry) || runCatching {
+                            if (oldFile.digest().hex == liveSha) return@runCatching
+                            val (copyPath, copy) = freeCopyName(targetRoot, path)
+                            copyFileAtomically(oldFile, copy)
+                            nextLocalNames += copyPath
+                            if (current.pinnedAncestorOf(path) == null) nextPinnedFiles += copyPath
+                        }.isSuccess
+                        if (saved) oldPrivateFiles += oldFile
                     }
                     migrated++
                     continue
@@ -543,9 +644,7 @@ internal class OfflineStore(
                             localPath = target.absolutePath,
                             localSha256 = entry.localSha256 ?: copiedSha,
                         )
-                        if (LocalMirrorAccess.isInsideDirectory(metadataRoot, oldFile)) {
-                            oldPrivateFiles += oldFile
-                        }
+                        oldPrivateFiles += oldFile
                         migrated++
                     }.onFailure {
                         nextEntries[path] = entry
@@ -562,13 +661,15 @@ internal class OfflineStore(
                 syncedFolders = nextSyncedFolders,
                 mirrorRoot = targetRootPath,
                 mirrorMarks = emptyMap(),
+                localNames = nextLocalNames,
+                pinnedFiles = nextPinnedFiles,
             )
             writeManifest(accountKey, next)
             mutable.value = mutable.value + (accountKey to next)
 
             val privateMirror = privateMirrorRoot(accountKey)
             for (oldFile in oldPrivateFiles) {
-                if (oldFile.delete()) {
+                if (LocalMirrorAccess.isInsideDirectory(metadataRoot, oldFile) && oldFile.delete()) {
                     pruneEmptyParents(oldFile.parentFile, stopAt = File(metadataRoot, sanitizeKey(accountKey)))
                 }
             }
@@ -577,6 +678,11 @@ internal class OfflineStore(
             }
             return migrated
         }
+    }
+
+    private fun isUnsyncedEdit(file: File, entry: OfflineEntry): Boolean {
+        val known = entry.localSha256 ?: entry.item.sha256 ?: return true
+        return !known.equals(runCatching { file.digest().hex }.getOrNull(), ignoreCase = true)
     }
 
     fun unpinFile(accountKey: String, path: String): UnpinResult {
@@ -624,6 +730,8 @@ internal class OfflineStore(
                 syncedFolders = remainingSyncedFolders,
                 mirrorMarks = current.mirrorMarks.filterKeys { it != folderPath && !it.startsWith(prefix) },
                 unsyncable = current.unsyncable.filterNot { it.startsWith(prefix) }.toSet(),
+                localNames = current.localNames.filterNot { it.startsWith(prefix) }.toSet(),
+                restoredFolders = current.restoredFolders - folderPath,
             )
             writeManifest(accountKey, next)
             mutable.value = mutable.value + (accountKey to next)
@@ -643,7 +751,9 @@ internal class OfflineStore(
             }
 
             // Clean up any empty directories under the mirrored folder, keeping untracked user edits safe.
+            // A folder that was never here may lead to a similarly named one, which must stay as it is.
             val mirroredDir = runCatching { mirrorTarget(accountKey, folderPath) }.getOrNull()
+                ?.takeIf { folderPath in current.syncedFolders }
             if (mirroredDir != null && mirroredDir.isDirectory) {
                 if (isUsingSharedMirror()) {
                     mirroredDir.walkBottomUp().forEach { node ->
@@ -712,13 +822,11 @@ internal class OfflineStore(
         // 1. Live directory scan when the mirrored folder exists on disk.
         val localDir = runCatching { mirrorTarget(accountKey, normalized) }.getOrNull()
         if (localDir != null && localDir.isDirectory) {
-            val listed = localDir.listFiles().orEmpty()
-            val names = listed.mapTo(HashSet()) { it.name }
-            val paths = MirrorPaths(index.entries.keys + index.syncedFolders)
-            for (child in listed) {
+            val paths = mirrorPaths(accountKey, activeMirrorRoot(accountKey), normalized, emptySet())
+            for (child in localDir.listFiles().orEmpty()) {
                 if (isIgnoredMirrorName(child.name)) continue
                 if (Files.isSymbolicLink(child.toPath())) continue
-                val childPath = paths.of(normalized, child, names) ?: continue
+                val childPath = paths.of(normalized, child) ?: continue
                 if (child.isDirectory) {
                     children[childPath] = summarizeLocalFolder(accountKey, index, childPath)
                 } else if (child.isFile) {

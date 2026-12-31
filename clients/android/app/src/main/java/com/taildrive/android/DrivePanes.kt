@@ -304,6 +304,7 @@ internal fun FilesPane(
     openLocally: (DriveItem) -> Unit,
     openFolderLocally: (String) -> Unit,
     syncOffline: () -> Unit,
+    dismissRestored: () -> Unit,
     enableSharedStorage: () -> Unit,
     obsidianTargetForFolder: (String) -> ObsidianVaultTarget?,
     openInObsidian: (ObsidianVaultTarget) -> Unit,
@@ -414,6 +415,7 @@ internal fun FilesPane(
                 onSyncNow = syncOffline,
             )
         }
+        restoredMessage(offlineIndex.restoredFolders)?.let { RestoredBanner(it, dismissRestored) }
 
         state.folderError?.takeIf { state.filter == FilesFilter.All }?.let { failure ->
             Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -712,6 +714,15 @@ private fun LocalMirrorBanner(
             HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
         }
     }
+}
+
+@Composable
+private fun RestoredBanner(message: String, dismiss: () -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(message, Modifier.weight(1f).padding(vertical = 8.dp), style = MaterialTheme.typography.bodySmall)
+        TextButton(onClick = dismiss) { Text("OK") }
+    }
+    HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
 }
 
 @Composable

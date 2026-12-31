@@ -592,6 +592,7 @@ private fun TailDriveApp(
                                 openLocally = model::openLocally,
                                 openFolderLocally = model::openFolderLocally,
                                 syncOffline = { model.syncOfflineNow(silent = false) },
+                                dismissRestored = model::dismissRestored,
                                 enableSharedStorage = {
                                     val target = if (state.filter == FilesFilter.Offline) state.offlinePath else state.path
                                     model.requestSharedStorageAccess(target)

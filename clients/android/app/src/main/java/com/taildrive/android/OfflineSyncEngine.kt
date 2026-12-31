@@ -51,6 +51,8 @@ internal data class OfflineSyncSummary(
     val skippedErrors: Int = 0,
     /** Why items were skipped, as "path: reason". Holds a few examples, not every item. */
     val problems: List<String> = emptyList(),
+    /** Folders that had lost their files on the phone and got them back from the server. */
+    val restoredFolders: Set<String> = emptySet(),
 ) {
     val totalChanges: Int get() = uploaded + downloaded + deletedRemote + deletedLocal + conflicts
 
@@ -62,7 +64,10 @@ internal data class OfflineSyncSummary(
         conflicts = conflicts + other.conflicts,
         skippedErrors = skippedErrors + other.skippedErrors,
         problems = (problems + other.problems).distinct().take(MAX_PROBLEMS),
+        restoredFolders = restoredFolders + other.restoredFolders,
     )
+
+    fun withoutProblems() = copy(skippedErrors = 0, problems = emptyList())
 
     /** Shown wherever the user looks for sync status. Null when everything is in sync. */
     fun problemMessage(): String? {
@@ -86,6 +91,15 @@ internal data class OfflineSyncSummary(
     companion object {
         const val MAX_PROBLEMS = 3
     }
+}
+
+/** The server has no trash, so an emptied folder comes back. The user has to know why, and how to empty it. */
+internal fun restoredMessage(folders: Set<String>): String? {
+    if (folders.isEmpty()) return null
+    val names = folders.sorted().map { it.substringAfterLast('/') }
+    val list = if (names.size == 1) names.single() else "${names.dropLast(1).joinToString(", ")} and ${names.last()}"
+    return "Files of $list were missing on this phone, so TailDrive restored them from the server. " +
+        "To delete files for good, delete them in the TailDrive app."
 }
 
 internal data class OfflineSyncState(
@@ -157,60 +171,20 @@ internal class OfflineSyncEngine(
     ): OfflineSyncSummary = syncLock.withLock {
         setState(accountKey) { it.copy(syncing = true, lastError = null) }
         try {
-            withContext(Dispatchers.IO) {
-                offline.migrateToActiveMirrorIfNeeded(accountKey)
-            }
-            val index = withContext(Dispatchers.IO) { offline.load(accountKey) }
-            val foldersToSync = if (onlyFolder != null) {
-                val normalized = DrivePaths.normalize(onlyFolder)
-                val root = index.pinnedAncestorOf(normalized) ?: normalized
-                if (root in index.pinnedFolders) listOf(root) else listOf(normalized)
-            } else {
-                index.topLevelPinnedFolders()
-            }
-            val standaloneFiles = if (onlyFolder != null) {
-                emptyList()
-            } else {
-                index.pinnedFiles.filter { index.pinnedAncestorOf(it) == null }.sorted()
-            }
-
-            if (foldersToSync.isEmpty() && standaloneFiles.isEmpty()) {
-                val now = clockMs()
-                setState(accountKey) {
-                    it.copy(syncing = false, lastSyncedAt = now, lastMessage = "No offline folders to sync", lastError = null)
-                }
-                return@withLock OfflineSyncSummary()
-            }
-
-            val quotaBox = QuotaBox(repository.health().quota)
-            var total = OfflineSyncSummary()
-
-            for (folder in foldersToSync) {
-                currentCoroutineContext().ensureActive()
-                total += syncPinnedFolder(accountKey, repository, folder, quotaBox)
-            }
-            if (standaloneFiles.isNotEmpty()) {
-                total += syncStandaloneFiles(accountKey, repository, standaloneFiles, quotaBox)
-            }
-
+            val total = syncMirror(accountKey, repository, onlyFolder)
             val now = clockMs()
-            withContext(Dispatchers.IO) {
-                offline.updateIndex(accountKey) { current ->
-                    current.copy(
-                        mirrorRoot = offline.activeMirrorRoot(accountKey).absolutePath,
-                        lastSyncedAt = now,
-                    )
-                }
+            if (total != null) {
+                withContext(Dispatchers.IO) { offline.updateIndex(accountKey) { it.copy(lastSyncedAt = now) } }
             }
             setState(accountKey) {
                 it.copy(
                     syncing = false,
                     lastSyncedAt = now,
-                    lastMessage = total.formatMessage(),
-                    lastError = total.problemMessage(),
+                    lastMessage = total?.formatMessage() ?: "No offline folders to sync",
+                    lastError = total?.problemMessage(),
                 )
             }
-            total
+            total ?: OfflineSyncSummary()
         } catch (cancelled: CancellationException) {
             setState(accountKey) { it.copy(syncing = false) }
             throw cancelled
@@ -222,19 +196,72 @@ internal class OfflineSyncEngine(
         }
     }
 
+    /**
+     * Syncs everything below one mirror root. If the user allows or revokes file access meanwhile, it
+     * starts over with the files that count from then on. Returns null when nothing is offline.
+     */
+    private suspend fun syncMirror(
+        accountKey: String,
+        repository: TailDriveRepository,
+        onlyFolder: String?,
+    ): OfflineSyncSummary? {
+        var total = OfflineSyncSummary()
+        var moves = 0
+        while (true) {
+            val mirrorRoot = withContext(Dispatchers.IO) { offline.openMirror(accountKey) }
+            val index = offline.load(accountKey)
+            val clashes = MirrorNames.clashes(index.pinnedFolders + index.pinnedFiles, MirrorNames.ignoresCase(mirrorRoot))
+            val foldersToSync = if (onlyFolder != null) {
+                val normalized = DrivePaths.normalize(onlyFolder)
+                val root = index.pinnedAncestorOf(normalized) ?: normalized
+                if (root in index.pinnedFolders) listOf(root) else listOf(normalized)
+            } else {
+                index.topLevelPinnedFolders()
+            }.filter { it !in clashes }
+            val standaloneFiles = if (onlyFolder != null) {
+                emptyList()
+            } else {
+                index.pinnedFiles.filter { index.pinnedAncestorOf(it) == null }.sorted()
+            }.filter { it !in clashes }
+            val blocked = clashes.filterKeys { index.pinnedAncestorOf(it) == null && (onlyFolder == null || it == onlyFolder) }
+            total += OfflineSyncSummary(
+                skippedErrors = blocked.size,
+                problems = blocked.map { (path, owner) -> "$path: ${sameNameHere(owner)}" }.take(OfflineSyncSummary.MAX_PROBLEMS),
+            )
+            offline.forgetItems(accountKey, blocked.keys)
+            if (foldersToSync.isEmpty() && standaloneFiles.isEmpty() && blocked.isEmpty()) return null
+
+            val quotaBox = QuotaBox(repository.health().quota)
+            try {
+                for (folder in foldersToSync) {
+                    currentCoroutineContext().ensureActive()
+                    total += syncPinnedFolder(accountKey, repository, folder, quotaBox, mirrorRoot)
+                }
+                if (standaloneFiles.isNotEmpty()) {
+                    total += syncStandaloneFiles(accountKey, repository, standaloneFiles, quotaBox, mirrorRoot)
+                }
+                return total
+            } catch (moved: MirrorMoved) {
+                if (++moves == MAX_MOVES) throw moved
+                total = total.withoutProblems()
+            }
+        }
+    }
+
     private suspend fun syncPinnedFolder(
         accountKey: String,
         repository: TailDriveRepository,
         folderPath: String,
         quotaBox: QuotaBox,
+        mirrorRoot: File,
     ): OfflineSyncSummary {
         var combined = OfflineSyncSummary()
         var previous: FolderPass? = null
         // Enough to notice a missing file, delete its server copy, and settle a lost race over it.
         repeat(3) {
-            val pass = runFolderSyncPass(accountKey, repository, folderPath, quotaBox, previous)
+            val pass = runFolderSyncPass(accountKey, repository, folderPath, quotaBox, mirrorRoot, previous)
             // The follow-up pass meets the same broken items again. Report only what is left.
-            combined = combined.copy(skippedErrors = 0, problems = emptyList()) + pass.summary
+            combined = combined.withoutProblems() + pass.summary
             if (!pass.needsFollowUp) return combined
             previous = pass
         }
@@ -246,24 +273,32 @@ internal class OfflineSyncEngine(
         repository: TailDriveRepository,
         folderPath: String,
         quotaBox: QuotaBox,
+        mirrorRoot: File,
         previous: FolderPass?,
     ): FolderPass = withContext(Dispatchers.IO) {
         val normalizedFolder = DrivePaths.normalize(folderPath)
         val prefix = "$normalizedFolder/"
         val remoteItems = ConcurrentHashMap(fetchRemoteSubtree(repository, normalizedFolder))
-        val mirrorRoot = offline.activeMirrorRoot(accountKey)
+        offline.requireMirror(accountKey, mirrorRoot)
         val localRootDir = offline.resolveMirrorPath(mirrorRoot, normalizedFolder)
         offline.followCaseChanges(accountKey, normalizedFolder, mirrorRoot, remoteItems.keys.toSet())
         val index = offline.load(accountKey)
         val identity = offline.identifyFolder(accountKey, normalizedFolder, mirrorRoot)
+        val paths = offline.mirrorPaths(accountKey, mirrorRoot, normalizedFolder, remoteItems.keys.toSet())
         val scan = if (Files.notExists(localRootDir.toPath())) {
             LocalScan()
         } else {
-            val knownPaths = index.syncedFiles.keys + index.syncedFolders + remoteItems.keys
-            scanLocalSubtree(localRootDir, normalizedFolder, MirrorPaths(knownPaths))
+            scanLocalSubtree(localRootDir, normalizedFolder, paths)
+        }
+        for ((path, owner) in paths.homeless) {
+            scan.uncertain += path
+            scan.problems[path] = sameNameHere(owner)
         }
         // Unmounted, replaced or hidden from the app halfway. The scan may have seen only a part.
-        fun folderChanged() = offline.identifyFolder(accountKey, normalizedFolder, mirrorRoot) != identity
+        fun folderChanged(): Boolean {
+            offline.requireMirror(accountKey, mirrorRoot)
+            return offline.identifyFolder(accountKey, normalizedFolder, mirrorRoot) != identity
+        }
         val scanAgain = FolderPass(
             OfflineSyncSummary(
                 skippedErrors = 1,
@@ -276,33 +311,36 @@ internal class OfflineSyncEngine(
             val problem = "$normalizedFolder: ${scan.problems[normalizedFolder]}"
             return@withContext FolderPass(OfflineSyncSummary(skippedErrors = 1, problems = listOf(problem)), false)
         }
-        val localItems = ConcurrentHashMap(scan.entries)
+        val localItems = ConcurrentHashMap(scan.entries.filterKeys { !scan.isUncertain(it) })
         remoteItems.keys.removeAll(scan::isUncertain)
 
         // A remote delete needs evidence that the user removed the item. Without it, forget the item
         // was ever synced, so it is restored from the server. That is the case when
         //  - this is not the folder the baseline describes, see [MirrorIdentity];
-        //  - it lost every file at once (cleared storage, a cleaner app). Hidden files do not count as
-        //    "something is left": file managers skip them, so an emptied Obsidian vault still has
-        //    .obsidian. Deleting some of the files still syncs as a delete;
+        //  - it lost every file (cleared storage, a cleaner app), or the only one it had. The server has no
+        //    trash. Hidden files do not count as "something is left": file managers skip them, so an
+        //    emptied Obsidian vault still has .obsidian. Deleting some of the files still syncs as a delete;
+        //  - two names shared one file, so nobody knows which of them it was, see [MirrorPaths];
         //  - something here cannot be synced and was not here before the file went missing. It may be
         //    that file under another name.
         fun isBelow(path: String) = path == normalizedFolder || path.startsWith(prefix)
         fun lostEvery(counts: (String) -> Boolean) =
             localItems.values.none { it.kind == SyncNodeKind.File && counts(it.path) } &&
-                index.syncedFiles.keys.count { it.startsWith(prefix) && !scan.isUncertain(it) && counts(it) } > 1
+                index.syncedFiles.keys.any { it.startsWith(prefix) && !scan.isUncertain(it) && counts(it) }
         val hasNewUnsyncable = !index.unsyncable.containsAll(scan.unsyncable)
-        val restoreMissing = identity != MirrorIdentity.Same || localItems.isEmpty() ||
-            lostEvery { true } || lostEvery { "/." !in it.removePrefix(normalizedFolder) } ||
-            hasNewUnsyncable
+        val lostFolder = identity != MirrorIdentity.Same || localItems.isEmpty() ||
+            lostEvery { true } || lostEvery { "/." !in it.removePrefix(normalizedFolder) }
         fun isGoneFromPhone(path: String) =
             runCatching { Files.notExists(offline.resolveMirrorPath(mirrorRoot, path).toPath()) }.getOrDefault(false)
         val forgotten = (index.syncedFiles.keys + index.syncedFolders).filterTo(HashSet()) { path ->
             isBelow(path) && when {
-                identity == MirrorIdentity.Replaced -> true
+                identity == MirrorIdentity.Replaced || path in paths.mixedUp || paths.isHomeless(path) -> true
                 scan.isUncertain(path) -> identity != MirrorIdentity.Same
-                else -> !localItems.containsKey(path) && (restoreMissing || !isGoneFromPhone(path))
+                else -> !localItems.containsKey(path) && (lostFolder || hasNewUnsyncable || !isGoneFromPhone(path))
             }
+        }
+        val restored = lostFolder && forgotten.any {
+            it in index.syncedFiles && !localItems.containsKey(it) && remoteItems[it]?.isFolder == false
         }
 
         val baselineNodes = buildList {
@@ -332,7 +370,7 @@ internal class OfflineSyncEngine(
         // Immediately record items already matching on both sides and prune absent baseline entries.
         val presentPaths = localItems.keys + remoteItems.keys
         fun isGone(path: String) = isBelow(path) && path !in presentPaths && !scan.isUncertain(path)
-        val updated = offline.updateIndex(accountKey) { current ->
+        val updated = offline.updateIndex(accountKey, mirrorRoot) { current ->
             val nextEntries = LinkedHashMap(current.entries)
             val nextSyncedFiles = LinkedHashMap(current.syncedFiles)
             val nextSyncedFolders = LinkedHashSet(current.syncedFolders)
@@ -340,7 +378,9 @@ internal class OfflineSyncEngine(
             // Prune stale baseline entries under this folder that exist nowhere.
             nextSyncedFiles.keys.removeAll(::isGone)
             nextSyncedFolders.removeAll(::isGone)
-            nextEntries.keys.removeAll { isBelow(it) && !localItems.containsKey(it) && !scan.isUncertain(it) }
+            nextEntries.keys.removeAll {
+                isBelow(it) && !localItems.containsKey(it) && (!scan.isUncertain(it) || paths.isHomeless(it))
+            }
 
             nextSyncedFiles.keys.removeAll(forgotten)
             nextSyncedFolders.removeAll(forgotten)
@@ -373,7 +413,9 @@ internal class OfflineSyncEngine(
                 entries = nextEntries,
                 syncedFiles = nextSyncedFiles,
                 syncedFolders = nextSyncedFolders,
-                mirrorRoot = mirrorRoot.absolutePath,
+                localNames = current.localNames.filter { !isBelow(it) || scan.isUncertain(it) }.toSet() +
+                    localItems.keys.filter { it !in remoteItems.keys && !MirrorNames.isStorable(it.substringAfterLast('/')) },
+                restoredFolders = if (restored) current.restoredFolders + normalizedFolder else current.restoredFolders,
                 // A file may have moved here after the scan saw it in its old place. The next pass tells.
                 unsyncable = current.unsyncable.filterNot { it.startsWith(prefix) }.toSet() +
                     scan.unsyncable.filter { it in current.unsyncable || it in previous?.unsyncable.orEmpty() },
@@ -387,8 +429,11 @@ internal class OfflineSyncEngine(
         }
 
         val problems = ConcurrentLinkedQueue(scan.problems.map { (path, reason) -> "$path: $reason" })
+        val restoredFolders = if (restored) setOf(normalizedFolder) else emptySet()
         if (actions.isEmpty()) {
-            val summary = OfflineSyncSummary(skippedErrors = problems.size, problems = problems.toList())
+            val summary = OfflineSyncSummary(
+                skippedErrors = problems.size, problems = problems.toList(), restoredFolders = restoredFolders,
+            )
             return@withContext FolderPass(summary, missing.isNotEmpty() || hasNewUnsyncable, missing, scan.unsyncable)
         }
 
@@ -403,7 +448,10 @@ internal class OfflineSyncEngine(
             unavailable += path
             problems += "$path: $reason"
         }
-        fun skip(path: String, failure: Throwable) = skip(path, failure.syncReason())
+        fun skip(path: String, failure: Throwable) {
+            if (failure is MirrorMoved) throw failure
+            skip(path, failure.syncReason())
+        }
         // The next pass reads the file again. Only the last pass reports it, if it changed once more.
         fun retryChanged(path: String, file: File) {
             if (file.isFile) skip(path, STILL_CHANGING) else unavailable += path
@@ -412,10 +460,13 @@ internal class OfflineSyncEngine(
 
         // The phone has room for one spelling of a name. The new one waits until the old one is gone.
         val leaving = (missing + actions.filter { it is SyncPlanAction.DeleteLocal || it is SyncPlanAction.DeleteRemote }
-            .map { it.path }).mapTo(HashSet()) { it.lowercase(Locale.ROOT) }
-        fun twinOf(path: String) = localItems.keys.firstOrNull { it != path && it.equals(path, ignoreCase = true) }
+            .map { it.path }).mapTo(HashSet(), paths::key)
+        fun twinOf(path: String): String? {
+            val key = paths.key(path)
+            return localItems.keys.firstOrNull { it != path && paths.key(it) == key }
+        }
         fun waitsForOldSpelling(path: String): Boolean {
-            if (path.lowercase(Locale.ROOT) !in leaving) return false
+            if (paths.key(path) !in leaving) return false
             unavailable += path
             needsFollowUp.set(true)
             return true
@@ -466,7 +517,7 @@ internal class OfflineSyncEngine(
                         continue
                     }
                     localItems[path] = LocalScanned(path, SyncNodeKind.Folder, target, 0L, null)
-                    offline.updateIndex(accountKey) { it.copy(syncedFolders = it.syncedFolders + path) }
+                    offline.updateIndex(accountKey, mirrorRoot) { it.copy(syncedFolders = it.syncedFolders + path) }
                     if (path == normalizedFolder) offline.markFolder(accountKey, path, mirrorRoot)
                 }
                 is SyncPlanAction.Conflict -> {
@@ -524,7 +575,7 @@ internal class OfflineSyncEngine(
                                     }
                                 }
                                 remoteItems[path] = created
-                                offline.updateIndex(accountKey) { it.copy(syncedFolders = it.syncedFolders + path) }
+                                offline.updateIndex(accountKey, mirrorRoot) { it.copy(syncedFolders = it.syncedFolders + path) }
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
                             } catch (failure: DriveFailure) {
@@ -584,7 +635,7 @@ internal class OfflineSyncEngine(
                             // Differs from the scan if the file changed just before the upload started.
                             val remoteSha = result.item.sha256 ?: digest.hex
                             if (!remoteSha.equals(digest.hex, ignoreCase = true)) needsFollowUp.set(true)
-                            offline.updateIndex(accountKey) { current ->
+                            offline.updateIndex(accountKey, mirrorRoot) { current ->
                                 current.copy(
                                     entries = current.entries + (
                                         path to OfflineEntry(
@@ -603,7 +654,6 @@ internal class OfflineSyncEngine(
                                             localSha256 = remoteSha,
                                         )
                                     ),
-                                    mirrorRoot = mirrorRoot.absolutePath,
                                 )
                             }
                             uploaded.incrementAndGet()
@@ -682,8 +732,11 @@ internal class OfflineSyncEngine(
                             // the user edited or created while it was downloading.
                             try {
                                 installFileAtomically(tmp, target, replace = expectedLocal != null) {
+                                    offline.requireMirror(accountKey, mirrorRoot)
                                     if (!validateTargetBeforeOverwrite(target, expectedLocal)) throw LocalFileChanged()
                                 }
+                            } catch (moved: MirrorMoved) {
+                                throw moved
                             } catch (changed: IOException) {
                                 if (changed !is LocalFileChanged && changed !is FileAlreadyExistsException) throw changed
                                 val twin = if (expectedLocal == null) twinOf(path) else null
@@ -764,7 +817,7 @@ internal class OfflineSyncEngine(
                         if (keptByAndroid || !local.file.exists() || local.file.delete()) {
                             localItems.remove(path)
                             hashCache.remove(local.file.absolutePath)
-                            offline.updateIndex(accountKey) { current ->
+                            offline.updateIndex(accountKey, mirrorRoot) { current ->
                                 val nextPinned = if (path == normalizedFolder) {
                                     current.pinnedFolders - normalizedFolder
                                 } else {
@@ -829,7 +882,7 @@ internal class OfflineSyncEngine(
                                     }
                                     if (newQuota != null) quotaBox.update(newQuota)
                                     remoteItems.remove(path)
-                                    offline.updateIndex(accountKey) { current ->
+                                    offline.updateIndex(accountKey, mirrorRoot) { current ->
                                         current.copy(
                                             entries = current.entries - path,
                                             syncedFiles = current.syncedFiles - path,
@@ -860,6 +913,7 @@ internal class OfflineSyncEngine(
             conflicts = conflicts.get(),
             skippedErrors = problems.size,
             problems = problems.take(OfflineSyncSummary.MAX_PROBLEMS),
+            restoredFolders = restoredFolders,
         )
         FolderPass(summary, needsFollowUp.get(), missing, scan.unsyncable)
     }
@@ -867,12 +921,12 @@ internal class OfflineSyncEngine(
     private suspend fun syncStandaloneFiles(
         accountKey: String,
         repository: TailDriveRepository,
-        paths: List<String>,
+        pinned: List<String>,
         quotaBox: QuotaBox,
+        mirrorRoot: File,
     ): OfflineSyncSummary = withContext(Dispatchers.IO) {
-        val mirrorRoot = offline.activeMirrorRoot(accountKey)
         val remoteByPath = HashMap<String, DriveItem>()
-        for (path in paths.distinctBy { it.substringBeforeLast('/', "") }) {
+        for (path in pinned.distinctBy { it.substringBeforeLast('/', "") }) {
             ensureActive()
             for (item in repository.listSiblings(path)) remoteByPath[item.path] = item
         }
@@ -913,8 +967,25 @@ internal class OfflineSyncEngine(
             }
         }
 
+        val known = offline.load(accountKey).syncedFiles.keys
+        val paths = MirrorPaths(
+            root = mirrorRoot,
+            synced = pinned.filterTo(HashSet()) { it in known },
+            server = pinned.filterTo(HashSet()) { it in remoteByPath },
+        ) { runCatching { offline.resolveMirrorPath(mirrorRoot, it) }.getOrNull() }
+        if (paths.homeless.isNotEmpty() || paths.mixedUp.isNotEmpty()) {
+            offline.updateIndex(accountKey, mirrorRoot) {
+                it.copy(
+                    entries = it.entries - paths.homeless.keys,
+                    syncedFiles = it.syncedFiles - paths.homeless.keys - paths.mixedUp,
+                )
+            }
+        }
+        for ((path, owner) in paths.homeless) problems += "$path: ${sameNameHere(owner)}"
+
         val changed = mutableListOf<String>()
         suspend fun syncFile(path: String, lastTry: Boolean) {
+            offline.requireMirror(accountKey, mirrorRoot)
             val index = offline.load(accountKey)
             val baseline = index.syncedFiles[path]
             val remote = remoteByPath[path]?.takeUnless { it.isFolder }
@@ -929,7 +1000,7 @@ internal class OfflineSyncEngine(
                         downloaded++
                     }
                     !localExists && remote == null -> {
-                        offline.updateIndex(accountKey) { current ->
+                        offline.updateIndex(accountKey, mirrorRoot) { current ->
                             current.copy(
                                 entries = current.entries - path,
                                 pinnedFiles = current.pinnedFiles - path,
@@ -942,7 +1013,7 @@ internal class OfflineSyncEngine(
                         if (baseline != null && liveSha.equals(baseline.sha256, ignoreCase = true)) {
                             localFile.delete()
                             hashCache.remove(localFile.absolutePath)
-                            offline.updateIndex(accountKey) { current ->
+                            offline.updateIndex(accountKey, mirrorRoot) { current ->
                                 current.copy(
                                     entries = current.entries - path,
                                     pinnedFiles = current.pinnedFiles - path,
@@ -978,14 +1049,16 @@ internal class OfflineSyncEngine(
                     failure.retryable || failure.status == 401 -> throw failure
                     else -> problems += "$path: ${failure.syncReason()}"
                 }
+            } catch (moved: MirrorMoved) {
+                throw moved
             } catch (failure: Exception) {
                 problems += "$path: ${failure.syncReason()}"
             }
         }
 
-        for (path in paths) {
+        for (path in pinned) {
             ensureActive()
-            syncFile(DrivePaths.normalize(path), lastTry = false)
+            if (!paths.isHomeless(path)) syncFile(DrivePaths.normalize(path), lastTry = false)
         }
         // Read files again that changed during their upload, after all others are done.
         for (path in changed.toList()) {
@@ -1017,6 +1090,7 @@ internal class OfflineSyncEngine(
             val downloadedSha = tmp.digest().hex
             val target = offline.resolveMirrorPath(mirrorRoot, remote.path)
             installFileAtomically(tmp, target, replace = expected != null) {
+                offline.requireMirror(accountKey, mirrorRoot)
                 if (!validateTargetBeforeOverwrite(target, expected)) {
                     hashCache.remove(target.absolutePath)
                     throw java.io.IOException("Offline file changed during download. Retry sync.")
@@ -1068,7 +1142,7 @@ internal class OfflineSyncEngine(
         localSha: String,
     ) {
         val now = clockMs()
-        offline.updateIndex(accountKey) { current ->
+        offline.updateIndex(accountKey, mirrorRoot) { current ->
             current.copy(
                 entries = current.entries + (
                     remote.path to OfflineEntry(
@@ -1087,7 +1161,6 @@ internal class OfflineSyncEngine(
                         localSha256 = localSha,
                     )
                 ),
-                mirrorRoot = mirrorRoot.absolutePath,
             )
         }
     }
@@ -1189,7 +1262,7 @@ internal class OfflineSyncEngine(
                     continue
                 }
                 if (Files.isSymbolicLink(child.toPath())) continue
-                val childPath = paths.of(parentPath, child, names)
+                val childPath = paths.of(parentPath, child)
                 if (childPath == null) {
                     // Nothing below can be synced either. Note each file, so that one moved in here later
                     // is not taken for a deleted one.
@@ -1200,11 +1273,17 @@ internal class OfflineSyncEngine(
                     }
                     continue
                 }
-                // Older versions created folders that Android then refused to fill. Once the safely
-                // named folder exists, drop that empty shell so it is not taken for a second folder.
-                if (!MirrorNames.isStorable(child.name) && File(dir, MirrorNames.safeName(child.name)).isDirectory &&
-                    child.isDirectory && child.delete()
-                ) continue
+                val place = MirrorNames.resolve(dir, childPath.substringAfterLast('/'))
+                if (place.name != child.name && Files.exists(place.toPath()) &&
+                    !runCatching { Files.isSameFile(place.toPath(), child.toPath()) }.getOrDefault(false)
+                ) {
+                    // The item is on the phone twice, under its real and its safe name. Older versions
+                    // created folders that Android then refused to fill. Those only have to go.
+                    if (!child.isDirectory || MirrorNames.holdsFiles(child) || !MirrorNames.moveFolders(child, place)) {
+                        scan.addUnreadable(childPath, child, "This phone has it twice, also as ${child.name}. Remove one of them.")
+                    }
+                    continue
+                }
                 if (child.isDirectory) {
                     entries[childPath] = LocalScanned(childPath, SyncNodeKind.Folder, child, 0L, null)
                     queue.add(childPath to child)
@@ -1306,12 +1385,14 @@ internal class OfflineSyncEngine(
             val siblingFile = offline.resolveMirrorPath(mirrorRoot, siblingPath)
             if (siblingFile.exists()) continue
             siblingFile.parentFile?.mkdirs()
-            offline.updateIndex(accountKey) { current ->
+            offline.updateIndex(accountKey, mirrorRoot) { current ->
                 current.copy(
                     entries = current.entries - local.path,
                     pinnedFiles = if (pinCopy) current.pinnedFiles + siblingPath else current.pinnedFiles,
                     syncedFiles = current.syncedFiles - local.path,
                     syncedFolders = current.syncedFolders - local.path,
+                    // The next scan has to recognise the copy, even if this phone needs a safe name for it.
+                    localNames = current.localNames + siblingPath,
                 )
             }
             Files.move(local.file.toPath(), siblingFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
@@ -1347,14 +1428,13 @@ internal class OfflineSyncEngine(
         fun flush() {
             lastFlush = clockMs()
             if (entries.isEmpty()) return
-            offline.updateIndex(accountKey) { current ->
+            offline.updateIndex(accountKey, mirrorRoot) { current ->
                 val added = entries.mapValues { (path, entry) ->
                     entry.copy(pinnedAt = current.entries[path]?.pinnedAt ?: entry.pinnedAt)
                 }
                 current.copy(
                     entries = current.entries + added,
                     syncedFiles = current.syncedFiles + baselines,
-                    mirrorRoot = mirrorRoot.absolutePath,
                 )
             }
             entries.clear()
@@ -1392,6 +1472,7 @@ internal class OfflineSyncEngine(
     private companion object {
         const val RACY_CLEAN_WINDOW_MS = 2000L
         const val CHECKPOINT_FILES = 64
+        const val MAX_MOVES = 3
         const val CHECKPOINT_MS = 2000L
         const val UNREADABLE_FOLDER = "This phone could not read the folder."
         const val REFUSED_NAME = "TailDrive cannot use this name. Rename it to sync it."
@@ -1406,8 +1487,6 @@ private fun Throwable.syncReason(): String = when (this) {
     is java.nio.file.FileSystemException -> reason
     else -> message?.substringAfterLast(": ")
 }.orEmpty().ifBlank { javaClass.simpleName }
-
-private fun sameNameHere(twin: String) = "Android cannot tell its name from ${twin.substringAfterLast('/')}."
 
 private fun hasAncestorIn(path: String, set: Set<String>): Boolean =
     ancestorsOf(path).any { it in set }

@@ -66,6 +66,69 @@ class OfflineSyncSafetyTest : OfflineSyncTestCase() {
     }
 
     @Test
+    fun aFileThePhoneRefusesToWriteDoesNotStopTheFolder() = runBlocking {
+        seedNotes()
+        repo.putFolder("Notes/Closed")
+        repo.putFile("Notes/Closed/a.md", "closed")
+        val closed = File(shared, "Notes/Closed")
+        assertTrue(closed.mkdirs() && closed.setWritable(false))
+
+        assertEquals(FolderPinResult(5, true), pin("Notes"))
+        assertEquals("Top", File(shared, "Notes/top.md").readText())
+        assertFalse(store.load("acct").syncedFiles.containsKey("Notes/Closed/a.md"))
+        repeat(2) {
+            val summary = sync()
+            assertEquals(OfflineSyncSummary(skippedErrors = 1, problems = summary.problems), summary)
+            assertTrue("${summary.problems}", summary.problems.single().startsWith("Notes/Closed/a.md: "))
+            assertEquals("closed", repo.readText("Notes/Closed/a.md"))
+        }
+        assertTrue(closed.setWritable(true))
+        assertEquals(OfflineSyncSummary(downloaded = 1), sync())
+        assertEquals("closed", File(closed, "a.md").readText())
+    }
+
+    @Test
+    fun aLocalFileInPlaceOfAServerFolderDoesNotStopTheRest() = runBlocking {
+        seedNotes()
+        File(shared, "Notes").mkdirs()
+        File(shared, "Notes/Daily").writeText("a file of mine")
+        assertEquals(FolderPinResult(1, true), pin("Notes"))
+        assertEquals("Top", File(shared, "Notes/top.md").readText())
+
+        assertEquals(1, sync().conflicts)
+        assertServerIntact()
+        repeat(3) { assertEquals("Note $it", File(shared, "Notes/Daily/$it.md").readText()) }
+        val copy = repo.listAll("Notes").single { "(conflict" in it.name }
+        assertEquals("a file of mine", repo.readText(copy.path))
+        assertEquals(OfflineSyncSummary(), sync())
+    }
+
+    @Test
+    fun oneFileTheServerRefusesDoesNotStopTheFolder() = runBlocking {
+        seedNotes()
+        val refusing = object : TailDriveRepository by repo {
+            override suspend fun download(path: String, destination: File, progress: (TransferProgress) -> Unit) {
+                if (path == "Notes/top.md") throw DriveFailure("ERR_FORBIDDEN", "This file is not allowed.", 403)
+                repo.download(path, destination, progress)
+            }
+        }
+        assertEquals(FolderPinResult(4, true), pin("Notes", refusing))
+        assertEquals("Note 1", File(shared, "Notes/Daily/1.md").readText())
+        repeat(2) {
+            assertEquals(listOf("Notes/top.md: This file is not allowed."), sync(refusing).problems)
+            assertServerIntact()
+        }
+        // Without a valid token nothing works, so that still stops the folder.
+        val signedOut = object : TailDriveRepository by repo {
+            override suspend fun download(path: String, destination: File, progress: (TransferProgress) -> Unit) =
+                throw DriveFailure("ERR_UNAUTHORIZED", "Sign in again.", 401)
+        }
+        repo.putFolder("Other")
+        repo.putFile("Other/a.md", "a")
+        assertEquals("Sign in again.", runCatching { pin("Other", signedOut) }.exceptionOrNull()?.message)
+    }
+
+    @Test
     fun aFolderLeftEmptyByAnOlderVersionIsNotTakenForASecondFolder() = runBlocking {
         repo.putFolder("Vault")
         repo.putFolder("Vault/Q: why?")
@@ -73,7 +136,8 @@ class OfflineSyncSafetyTest : OfflineSyncTestCase() {
         File(shared, "Vault/Q: why?").mkdirs()
         pin("Vault")
         sync()
-        assertEquals(1, File(shared, "Vault").list()?.count { !isIgnoredMirrorName(it) })
+        val names = File(shared, "Vault").list()!!.filterNot(::isIgnoredMirrorName)
+        assertEquals(listOf(MirrorNames.safeName("Q: why?")), names)
         assertEquals("inner", store.mirrorTarget("acct", "Vault/Q: why?/inner.md").readText())
         assertEquals(1, repo.listAll("Vault").size)
     }
@@ -146,7 +210,7 @@ class OfflineSyncSafetyTest : OfflineSyncTestCase() {
         // Browsing the app must not turn "missing" into "emptied by the user".
         store.localFolder("acct", "Notes")
         store.listOfflineItems("acct", "")
-        assertEquals(0, sync().deletedRemote)
+        assertEquals(OfflineSyncSummary(downloaded = 4, restoredFolders = setOf("Notes")), sync())
         assertServerIntact()
         assertEquals("Note 2", File(shared, "Notes/Daily/2.md").readText())
 
@@ -159,6 +223,58 @@ class OfflineSyncSafetyTest : OfflineSyncTestCase() {
         assertTrue(File(shared, "Notes/top.md").delete())
         assertEquals(1, sync().deletedRemote)
         assertFalse(repo.exists("Notes/top.md"))
+    }
+
+    @Test
+    fun theLastFileOfAFolderIsRestoredAndTheAppSaysHowToDeleteIt() = runBlocking {
+        seedNotes()
+        repo.putFolder("Vault")
+        repo.putFolder("Vault/.obsidian")
+        repo.putFile("Vault/.obsidian/app.json", "{}")
+        repo.putFile("Vault/only.md", "only")
+        pin("Notes")
+        pin("Vault")
+        // Deleting some of the files still is a delete, and needs no explanation.
+        for (path in listOf("Notes/Daily/0.md", "Notes/Daily/1.md", "Notes/Daily/2.md")) {
+            assertTrue(File(shared, path).delete())
+            assertEquals(OfflineSyncSummary(deletedRemote = 1), sync())
+            assertFalse(repo.exists(path))
+        }
+        assertEquals(null, restoredMessage(store.load("acct").restoredFolders))
+
+        assertTrue(File(shared, "Notes/top.md").delete())
+        assertTrue(File(shared, "Vault/only.md").delete())
+        val restored = setOf("Notes", "Vault")
+        assertEquals(OfflineSyncSummary(downloaded = 2, restoredFolders = restored), sync())
+        assertEquals("Top", repo.readText("Notes/top.md"))
+        assertEquals("Top", File(shared, "Notes/top.md").readText())
+        assertEquals("only", File(shared, "Vault/only.md").readText())
+
+        // The explanation stays until the user has seen it, across syncs and restarts.
+        assertEquals(OfflineSyncSummary(), sync())
+        store = openStore()
+        assertEquals(restored, store.load("acct").restoredFolders)
+        assertEquals(
+            "Files of Notes and Vault were missing on this phone, so TailDrive restored them from the server. " +
+                "To delete files for good, delete them in the TailDrive app.",
+            restoredMessage(store.load("acct").restoredFolders),
+        )
+        store.forgetRestoredFolders("acct")
+        assertEquals(null, restoredMessage(store.load("acct").restoredFolders))
+
+        // Deleting the last file inside the app: first on the server, then here.
+        repo.delete("Notes/top.md", recursive = false)
+        assertEquals(1, store.unpinFile("acct", "Notes/top.md").removedFiles)
+        // On another device: the sync removes it here.
+        repo.remove("Vault/only.md")
+        assertEquals(OfflineSyncSummary(deletedLocal = 1), sync())
+        assertEquals(OfflineSyncSummary(), sync())
+        for (path in listOf("Notes/top.md", "Vault/only.md")) {
+            assertFalse(repo.exists(path))
+            assertFalse(File(shared, path).exists())
+        }
+        assertTrue(repo.exists("Notes") && repo.exists("Vault/.obsidian/app.json"))
+        assertEquals(emptySet<String>(), store.load("acct").restoredFolders)
     }
 
     @Test

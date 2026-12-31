@@ -80,7 +80,7 @@ class RemoteDeleteEvidenceTest : OfflineSyncTestCase() {
         local("Notes/Daily/1.md").writeText("Note 1")
 
         val summary = sync()
-        assertEquals(OfflineSyncSummary(downloaded = 3), summary)
+        assertEquals(OfflineSyncSummary(downloaded = 3, restoredFolders = setOf("Notes")), summary)
         assertServerIntact()
         assertPhoneIntact()
 
@@ -124,7 +124,7 @@ class RemoteDeleteEvidenceTest : OfflineSyncTestCase() {
         // Later than the original by more than the clock slack.
         Thread.sleep(1100)
         assertTrue(copy.copyRecursively(local("Notes")))
-        assertEquals(OfflineSyncSummary(uploaded = 1, downloaded = 1), sync())
+        assertEquals(OfflineSyncSummary(uploaded = 1, downloaded = 1, restoredFolders = setOf("Notes")), sync())
         assertEquals("Note 2", local("Notes/Daily/2.md").readText())
         assertEquals("Top edited", repo.readText("Notes/top.md"))
     }

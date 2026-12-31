@@ -23,6 +23,7 @@ abstract class OfflineSyncTestCase {
 
     @Before
     fun setUp() {
+        onMirrorLookup = {}
         tempRoot = Files.createTempDirectory("td-sync-safety").toFile()
         metadataDir = File(tempRoot, "app/offline").apply { mkdirs() }
         shared = File(tempRoot, "storage/Documents/TailDrive").apply { mkdirs() }
