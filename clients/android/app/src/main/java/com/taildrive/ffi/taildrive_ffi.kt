@@ -725,6 +725,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_taildrive_ffi_checksum_method_taildrivefficlient_delete_path(
     ): Int
+    external fun uniffi_taildrive_ffi_checksum_method_taildrivefficlient_delete_unchanged(
+    ): Int
     external fun uniffi_taildrive_ffi_checksum_method_taildrivefficlient_download_file(
     ): Int
     external fun uniffi_taildrive_ffi_checksum_method_taildrivefficlient_download_with_progress(
@@ -785,6 +787,8 @@ internal object UniffiLib {
     external fun uniffi_taildrive_ffi_fn_method_taildrivefficlient_create_share(`ptr`: Long,`path`: RustBuffer.ByValue,`expiresInSeconds`: Long,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
     external fun uniffi_taildrive_ffi_fn_method_taildrivefficlient_delete_path(`ptr`: Long,`path`: RustBuffer.ByValue,`recursive`: Byte,uniffi_out_err: UniffiRustCallStatus,
+    ): RustBuffer.ByValue
+    external fun uniffi_taildrive_ffi_fn_method_taildrivefficlient_delete_unchanged(`ptr`: Long,`path`: RustBuffer.ByValue,`id`: RustBuffer.ByValue,`etag`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
     external fun uniffi_taildrive_ffi_fn_method_taildrivefficlient_download_file(`ptr`: Long,`remotePath`: RustBuffer.ByValue,`destLocalPath`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
     ): Unit
@@ -991,6 +995,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_taildrive_ffi_checksum_method_taildrivefficlient_delete_path() and 0xFFFF) != 1429) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_taildrive_ffi_checksum_method_taildrivefficlient_delete_unchanged() and 0xFFFF) != 38520) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_taildrive_ffi_checksum_method_taildrivefficlient_download_file() and 0xFFFF) != 54620) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1018,10 +1025,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_taildrive_ffi_checksum_method_taildrivefficlient_set_sync_mode() and 0xFFFF) != 46344) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_taildrive_ffi_checksum_method_taildrivefficlient_upload_file() and 0xFFFF) != 16826) {
+    if ((lib.uniffi_taildrive_ffi_checksum_method_taildrivefficlient_upload_file() and 0xFFFF) != 21335) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_taildrive_ffi_checksum_method_taildrivefficlient_upload_with_progress() and 0xFFFF) != 52830) {
+    if ((lib.uniffi_taildrive_ffi_checksum_method_taildrivefficlient_upload_with_progress() and 0xFFFF) != 8442) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_taildrive_ffi_checksum_constructor_taildrivefficlient_new() and 0xFFFF) != 42139) {
@@ -1496,6 +1503,13 @@ public interface TailDriveFfiClientInterface {
 
     fun `deletePath`(`path`: kotlin.String, `recursive`: kotlin.Boolean): DeleteResponse
 
+    /**
+     * Deletes a file or empty folder that is still the item from the caller's listing. Sync
+     * uses this so it never removes a version it has not seen. Fails with `409 ERR_CONFLICT`
+     * when the item changed and `409 ERR_NOT_EMPTY` when the folder gained children.
+     */
+    fun `deleteUnchanged`(`path`: kotlin.String, `id`: kotlin.String, `etag`: kotlin.String?): DeleteResponse
+
     fun `downloadFile`(`remotePath`: kotlin.String, `destLocalPath`: kotlin.String)
 
     fun `downloadWithProgress`(`remotePath`: kotlin.String, `destLocalPath`: kotlin.String, `observer`: TransferObserver?)
@@ -1514,8 +1528,16 @@ public interface TailDriveFfiClientInterface {
 
     fun `setSyncMode`(`path`: kotlin.String, `syncMode`: SyncMode): SetSyncModeResponse
 
+    /**
+     * See `upload_with_progress` for `if_match`.
+     */
     fun `uploadFile`(`remotePath`: kotlin.String, `localFilePath`: kotlin.String, `ifMatch`: kotlin.String?): UploadResult
 
+    /**
+     * `if_match` is the ETag of the version to replace. `None` creates the file. When another
+     * device changed or created the path first, the server keeps its version and this fails with
+     * `409 ERR_CONFLICT`. There is no unconditional overwrite.
+     */
     fun `uploadWithProgress`(`remotePath`: kotlin.String, `localFilePath`: kotlin.String, `ifMatch`: kotlin.String?, `observer`: TransferObserver?): UploadResult
 
     companion object
@@ -1696,6 +1718,28 @@ open class TailDriveFfiClient: Disposable, AutoCloseable, TailDriveFfiClientInte
 
 
 
+    /**
+     * Deletes a file or empty folder that is still the item from the caller's listing. Sync
+     * uses this so it never removes a version it has not seen. Fails with `409 ERR_CONFLICT`
+     * when the item changed and `409 ERR_NOT_EMPTY` when the folder gained children.
+     */
+    @Throws(FfiException::class)override fun `deleteUnchanged`(`path`: kotlin.String, `id`: kotlin.String, `etag`: kotlin.String?): DeleteResponse {
+            return FfiConverterTypeDeleteResponse.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_taildrive_ffi_fn_method_taildrivefficlient_delete_unchanged(
+        it,
+
+        FfiConverterString.lower(`path`),
+        FfiConverterString.lower(`id`),
+        FfiConverterOptionalString.lower(`etag`),_status)
+}
+    }
+    )
+    }
+
+
+
     @Throws(FfiException::class)override fun `downloadFile`(`remotePath`: kotlin.String, `destLocalPath`: kotlin.String)
         =
     callWithHandle {
@@ -1834,6 +1878,9 @@ open class TailDriveFfiClient: Disposable, AutoCloseable, TailDriveFfiClientInte
 
 
 
+    /**
+     * See `upload_with_progress` for `if_match`.
+     */
     @Throws(FfiException::class)override fun `uploadFile`(`remotePath`: kotlin.String, `localFilePath`: kotlin.String, `ifMatch`: kotlin.String?): UploadResult {
             return FfiConverterTypeUploadResult.lift(
     callWithHandle {
@@ -1851,6 +1898,11 @@ open class TailDriveFfiClient: Disposable, AutoCloseable, TailDriveFfiClientInte
 
 
 
+    /**
+     * `if_match` is the ETag of the version to replace. `None` creates the file. When another
+     * device changed or created the path first, the server keeps its version and this fails with
+     * `409 ERR_CONFLICT`. There is no unconditional overwrite.
+     */
     @Throws(FfiException::class)override fun `uploadWithProgress`(`remotePath`: kotlin.String, `localFilePath`: kotlin.String, `ifMatch`: kotlin.String?, `observer`: TransferObserver?): UploadResult {
             return FfiConverterTypeUploadResult.lift(
     callWithHandle {

@@ -16,7 +16,7 @@ mod android;
 use std::{fs::File, io::Read, sync::Arc, time::Duration};
 
 use taildrive_core::{
-    client::{ClientError, TailDriveClient},
+    client::{ClientError, TailDriveClient, WriteCondition},
     hash::Sha256Hasher,
     models::CreateShareRequest,
     path::{PathError, conflict_path, parse_folder_path, parse_path},
@@ -192,6 +192,7 @@ impl TailDriveFfiClient {
             .block_on(self.client.set_sync_mode(path.as_str(), sync_mode))?)
     }
 
+    /// See `upload_with_progress` for `if_match`.
     pub fn upload_file(
         &self,
         remote_path: String,
@@ -201,6 +202,9 @@ impl TailDriveFfiClient {
         self.upload_with_progress(remote_path, local_file_path, if_match, None)
     }
 
+    /// `if_match` is the ETag of the version to replace. `None` creates the file. When another
+    /// device changed or created the path first, the server keeps its version and this fails with
+    /// `409 ERR_CONFLICT`. There is no unconditional overwrite.
     pub fn upload_with_progress(
         &self,
         remote_path: String,
@@ -213,7 +217,9 @@ impl TailDriveFfiClient {
             &self.client,
             remote.as_str(),
             local_file_path.as_ref(),
-            if_match.as_deref(),
+            if_match
+                .as_deref()
+                .map_or(WriteCondition::CreateOnly, WriteCondition::IfMatch),
             observer.map(Arc::from),
             &self.upload_slots,
             &self.leftovers,
@@ -242,6 +248,23 @@ impl TailDriveFfiClient {
             observer.map(Arc::from),
             &self.download_slots,
         ))
+    }
+
+    /// Deletes a file or empty folder that is still the item from the caller's listing. Sync
+    /// uses this so it never removes a version it has not seen. Fails with `409 ERR_CONFLICT`
+    /// when the item changed and `409 ERR_NOT_EMPTY` when the folder gained children.
+    pub fn delete_unchanged(
+        &self,
+        path: String,
+        id: String,
+        etag: Option<String>,
+    ) -> Result<DeleteResponse, FfiError> {
+        let path = parse_path(&path)?;
+        Ok(self.runtime.block_on(self.client.delete_unchanged(
+            path.as_str(),
+            &id,
+            etag.as_deref(),
+        ))?)
     }
 
     pub fn delete_path(&self, path: String, recursive: bool) -> Result<DeleteResponse, FfiError> {

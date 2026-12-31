@@ -213,10 +213,16 @@ async fn authentication_uses_the_real_tcp_peer() {
 
     let interface = nix::ifaddrs::getifaddrs()
         .unwrap()
-        .find_map(|interface| {
+        .filter_map(|interface| {
             let address = interface.address?.as_sockaddr_in()?.ip();
-            (!address.is_loopback() && !address.is_unspecified()).then_some(address)
+            let tunnel = interface
+                .flags
+                .contains(nix::net::if_::InterfaceFlags::IFF_POINTOPOINT);
+            (!address.is_loopback() && !address.is_unspecified()).then_some((tunnel, address))
         })
+        // An active VPN tunnel can come first and cannot route to loopback.
+        .min_by_key(|(tunnel, _)| *tunnel)
+        .map(|(_, address)| address)
         .expect("live peer test requires a non-loopback IPv4 interface");
     // Keep the listener on loopback and select a real non-loopback source on the client.
     let remote = Client::builder()
@@ -233,12 +239,7 @@ async fn authentication_uses_the_real_tcp_peer() {
         .await
         .unwrap();
     assert_error(forged, StatusCode::UNAUTHORIZED, "ERR_UNAUTHORIZED").await;
-    let authorized = remote
-        .get(&url)
-        .bearer_auth(TOKEN)
-        .send()
-        .await
-        .unwrap();
+    let authorized = remote.get(&url).bearer_auth(TOKEN).send().await.unwrap();
     assert_eq!(authorized.status(), StatusCode::OK);
     server.stop().await;
 }
@@ -1949,5 +1950,272 @@ async fn health_change_seq_and_tree_endpoint_track_mutations_and_pagination() {
     let h2 = client.health().await.unwrap();
     assert!(h2.change_seq.unwrap() > seq1);
 
+    server.stop().await;
+}
+
+async fn read(client: &TailDriveClient, path: &str) -> Bytes {
+    let response = client.download(path, None).await.unwrap();
+    response.bytes().await.unwrap()
+}
+
+fn delete_if_match(server: &Server, path: &str, tag: &str) -> reqwest::RequestBuilder {
+    server
+        .http
+        .delete(server.url("/v1/files"))
+        .bearer_auth(TOKEN)
+        .query(&[("path", path)])
+        .header("if-match", tag)
+}
+
+fn create_only(server: &Server, path: &str, body: Bytes) -> reqwest::RequestBuilder {
+    server
+        .http
+        .put(server.url("/v1/files"))
+        .bearer_auth(TOKEN)
+        .query(&[("path", path)])
+        .header("if-none-match", "*")
+        .header("x-content-sha256", sha256_hex(&body))
+        .body(body)
+}
+
+/// One device deletes the version it last saw while another uploads a new one.
+#[tokio::test]
+async fn conditional_delete_keeps_a_version_the_deleter_never_saw() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(config(&dir, 1000), None).await;
+    let client = server.typed();
+    let seen = put(&client, "note.md", b"v1").await.item.etag.unwrap();
+    let newer = put(&client, "note.md", b"v2 from another device").await;
+
+    let lost = delete_if_match(&server, "note.md", &seen)
+        .send()
+        .await
+        .unwrap();
+    let error = assert_error(lost, StatusCode::CONFLICT, "ERR_CONFLICT").await;
+    assert_eq!(
+        error.error.details["current_etag"].as_str(),
+        newer.item.etag.as_deref()
+    );
+    assert!(!error.error.retryable);
+    assert_eq!(read(&client, "note.md").await, "v2 from another device");
+
+    let current = newer.item.etag.unwrap();
+    let done = delete_if_match(&server, "note.md", &current)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(done.status(), StatusCode::OK);
+    let gone = delete_if_match(&server, "note.md", &current)
+        .send()
+        .await
+        .unwrap();
+    assert_error(gone, StatusCode::NOT_FOUND, "ERR_NOT_FOUND").await;
+
+    // Clients that predate the header keep their unconditional delete.
+    put(&client, "legacy.md", b"v1").await;
+    client.delete_file("legacy.md", false).await.unwrap();
+    server.stop().await;
+}
+
+/// `recursive=false` protects a folder's children, not a file that took the folder's place.
+#[tokio::test]
+async fn conditional_folder_delete_keeps_the_file_that_replaced_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(config(&dir, 1000), None).await;
+    let client = server.typed();
+    let seen = client.create_folder("Notes").await.unwrap();
+    client.delete_file("Notes", false).await.unwrap();
+    put(&client, "Notes", b"now a file").await;
+
+    let lost = delete_if_match(&server, "Notes", &format!("\"{}\"", seen.id))
+        .send()
+        .await
+        .unwrap();
+    assert_error(lost, StatusCode::CONFLICT, "ERR_CONFLICT").await;
+    assert_eq!(read(&client, "Notes").await, "now a file");
+
+    let folder = client.create_folder("Empty").await.unwrap();
+    let done = delete_if_match(&server, "Empty", &format!("\"{}\"", folder.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(done.status(), StatusCode::OK);
+    server.stop().await;
+}
+
+/// A condition the server cannot read is refused. It never becomes an unconditional write.
+#[tokio::test]
+async fn malformed_preconditions_are_refused_and_change_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(config(&dir, 1000), None).await;
+    let client = server.typed();
+    let item = put(&client, "note.md", b"v1").await.item;
+    let sha = item.sha256.clone().unwrap();
+    let body = Bytes::from_static(b"must not land");
+    let session = client
+        .init_upload(&InitUploadRequest {
+            path: "note.md".to_owned(),
+            size_bytes: body.len() as u64,
+            mime: None,
+            part_size: None,
+        })
+        .await
+        .unwrap();
+    client
+        .put_part(&session.upload_id, 1, UploadBody::from_bytes(body.clone()))
+        .await
+        .unwrap();
+    let complete = format!("/v1/uploads/{}/complete", session.upload_id);
+    let write = |method: &str, name: &str, values: &[&[u8]]| {
+        let request = match method {
+            "PUT" => server.http.put(server.url("/v1/files")).body(body.clone()),
+            "DELETE" => server.http.delete(server.url("/v1/files")),
+            _ => server.http.post(server.url(&complete)),
+        };
+        let request = request
+            .bearer_auth(TOKEN)
+            .query(&[("path", "note.md")])
+            .header("x-content-sha256", sha256_hex(&body));
+        let request = values
+            .iter()
+            .fold(request, |request, value| request.header(name, *value));
+        async move { request.send().await.unwrap() }
+    };
+
+    let half_open = format!("\"{sha}");
+    let weak_bare = format!("W/{sha}");
+    let malformed: &[&[&[u8]]] = &[
+        &[b""],
+        &[b" "],
+        &[b","],
+        &[b"\"\""],
+        &[b"\"other\","],
+        &[b"\"other\",,\"more\""],
+        &[b"\"other\" \"more\""],
+        &[b"\"a b\""],
+        &[b"*, \"other\""],
+        &[b"\"other\", *"],
+        &[b"W/*"],
+        &[b"w/\"other\""],
+        &[b"other"],
+        &[b"true"],
+        &[b"\"caf\xc3\xa9\""],
+        &[half_open.as_bytes()],
+        &[weak_bare.as_bytes()],
+        // Repeated headers are one list.
+        &[b"\"other\"", b"*"],
+        &[b"\"other\"", b""],
+        &[b"*", b"*"],
+    ];
+    for name in ["if-match", "if-none-match"] {
+        for values in malformed {
+            for method in ["PUT", "DELETE", "complete"] {
+                let response = write(method, name, values).await;
+                let shown: Vec<_> = values.iter().map(|v| String::from_utf8_lossy(v)).collect();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::BAD_REQUEST,
+                    "{method} {name}: {shown:?}"
+                );
+                assert_error(response, StatusCode::BAD_REQUEST, "ERR_BAD_REQUEST").await;
+                assert_eq!(read(&client, "note.md").await, "v1");
+            }
+        }
+    }
+
+    // Valid conditions that must refuse the write.
+    let strong = format!("\"{sha}\"");
+    let weak = format!("W/{strong}");
+    let upper = format!("\"{}\"", sha.to_uppercase());
+    let refused: &[(&str, &[&[u8]])] = &[
+        ("if-none-match", &[weak.as_bytes()]),
+        ("if-none-match", &[b"\"other\"", strong.as_bytes()]),
+        ("if-none-match", &[b"\"a,b\", W/\"c\"", weak.as_bytes()]),
+        ("if-none-match", &[sha.as_bytes()]),
+        ("if-none-match", &[upper.as_bytes()]),
+        // If-Match uses the strong comparison.
+        ("if-match", &[weak.as_bytes()]),
+        ("if-match", &[b"\"other\"", b"\"more\""]),
+    ];
+    for (name, values) in refused {
+        for method in ["PUT", "DELETE", "complete"] {
+            let response = write(method, name, values).await;
+            assert_error(response, StatusCode::CONFLICT, "ERR_CONFLICT").await;
+            assert_eq!(read(&client, "note.md").await, "v1", "{method} {name}");
+        }
+    }
+
+    // The current version may be anywhere in the list. Older clients may send the bare SHA-256.
+    let done = write("PUT", "if-match", &[b"\"other\"", strong.as_bytes()]).await;
+    assert_eq!(done.status(), StatusCode::OK);
+    let current = sha256_hex(&body);
+    let done = write("DELETE", "if-match", &[current.as_bytes()]).await;
+    assert_eq!(done.status(), StatusCode::OK);
+    client.abort_upload(&session.upload_id).await.unwrap();
+    server.stop().await;
+}
+
+/// Every device believes the path is free. Exactly one may create it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_only_uploads_have_one_winner_and_never_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(config(&dir, 100_000), None).await;
+    let client = server.typed();
+    let barrier = Barrier::new(8);
+    let results = join_all((0..8).map(|index| {
+        let (server, barrier) = (&server, &barrier);
+        async move {
+            let body = Bytes::from(format!("device {index}"));
+            barrier.wait().await;
+            let response = create_only(server, "new.md", body.clone())
+                .send()
+                .await
+                .unwrap();
+            (response, body)
+        }
+    }))
+    .await;
+    let mut winners = Vec::new();
+    for (response, body) in results {
+        if response.status() == StatusCode::CREATED {
+            winners.push(body);
+        } else {
+            assert_error(response, StatusCode::CONFLICT, "ERR_CONFLICT").await;
+        }
+    }
+    assert_eq!(winners.len(), 1);
+    assert_eq!(read(&client, "new.md").await, winners[0]);
+    let stored = client.list_files("", None, None).await.unwrap().items;
+    assert_eq!(stored[0].version, 1);
+
+    // A multipart upload finds out when it completes.
+    let body = Bytes::from_static(b"multipart loser");
+    let session = client
+        .init_upload(&InitUploadRequest {
+            path: "new.md".to_owned(),
+            size_bytes: body.len() as u64,
+            mime: None,
+            part_size: None,
+        })
+        .await
+        .unwrap();
+    client
+        .put_part(&session.upload_id, 1, UploadBody::from_bytes(body.clone()))
+        .await
+        .unwrap();
+    let complete = server
+        .http
+        .post(server.url(&format!("/v1/uploads/{}/complete", session.upload_id)))
+        .bearer_auth(TOKEN)
+        .header("if-none-match", "*")
+        .header("x-content-sha256", sha256_hex(&body))
+        .send()
+        .await
+        .unwrap();
+    assert_error(complete, StatusCode::CONFLICT, "ERR_CONFLICT").await;
+    assert_eq!(read(&client, "new.md").await, winners[0]);
+    client.abort_upload(&session.upload_id).await.unwrap();
+    until(|| files(&dir.path().join("blobs")).len() == 1).await;
+    assert!(files(&dir.path().join("tmp")).is_empty());
     server.stop().await;
 }

@@ -411,11 +411,28 @@ internal suspend fun uploadToDrive(
     siblingItems: List<DriveItem>? = null,
     coordinator: TransferCoordinator? = null,
 ): DriveItem {
-    val siblings = siblingItems ?: try {
-        repository.listAll(path.substringBeforeLast('/', ""))
-    } catch (failure: DriveFailure) {
-        if (failure.status == 404 || failure.code == "ERR_NOT_FOUND") emptyList() else throw failure
+    var siblings = siblingItems ?: repository.listSiblings(path)
+    repeat(2) {
+        try {
+            return uploadToFreeName(repository, path, source, conflictTag, progress, siblings, coordinator)
+        } catch (failure: DriveFailure) {
+            if (!failure.isLostRace) throw failure
+        }
+        // Another device took the name during the upload, so pick one from a fresh listing.
+        siblings = repository.listSiblings(path)
     }
+    return uploadToFreeName(repository, path, source, conflictTag, progress, siblings, coordinator)
+}
+
+private suspend fun uploadToFreeName(
+    repository: TailDriveRepository,
+    path: String,
+    source: UploadSource,
+    conflictTag: String,
+    progress: (TransferProgress) -> Unit,
+    siblings: List<DriveItem>,
+    coordinator: TransferCoordinator?,
+): DriveItem {
     val target = if (coordinator != null) {
         when (val reservation = coordinator.reserveTarget(path, source.digest.hex, conflictTag, siblings)) {
             is TargetReservation.AlreadyPresent -> return reservation.item

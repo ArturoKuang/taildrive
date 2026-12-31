@@ -10,7 +10,7 @@ use std::{
 use bytes::Bytes;
 use futures_util::stream;
 use taildrive_core::{
-    client::{TailDriveClient, UploadBody, retry},
+    client::{TailDriveClient, UploadBody, WriteCondition, retry},
     hash::{Sha256Hasher, sha256_hex},
     models::{InitUploadRequest, InitUploadResponse, UploadResponse},
 };
@@ -164,7 +164,7 @@ pub(crate) async fn upload(
     client: &TailDriveClient,
     remote: &str,
     local: &Path,
-    if_match: Option<&str>,
+    condition: WriteCondition<'_>,
     observer: Option<Arc<dyn TransferObserver>>,
     permits: &Arc<Semaphore>,
     leftovers: &Arc<Leftovers>,
@@ -186,7 +186,7 @@ pub(crate) async fn upload(
         let clearing = async { Ok(leftovers.clear(client, remote).await?) };
         tracker.stop.guard(clearing).await?;
         if size <= SINGLE_UPLOAD_LIMIT {
-            send_whole(client, remote, source, if_match, mime, &tracker, permits).await
+            send_whole(client, remote, source, condition, mime, &tracker, permits).await
         } else {
             let session = InitUploadRequest {
                 path: remote.to_owned(),
@@ -194,7 +194,7 @@ pub(crate) async fn upload(
                 mime: mime.map(str::to_owned),
                 part_size: Some(preferred_part_size(size)),
             };
-            send_parts(client, &session, source, if_match, &tracker, permits, leftovers).await
+            send_parts(client, &session, source, condition, &tracker, permits, leftovers).await
         }
     };
     let response = tracker
@@ -213,7 +213,7 @@ async fn send_whole(
     client: &TailDriveClient,
     remote: &str,
     mut source: UploadSource,
-    if_match: Option<&str>,
+    condition: WriteCondition<'_>,
     mime: Option<&str>,
     tracker: &UploadTracker,
     permits: &Arc<Semaphore>,
@@ -236,7 +236,7 @@ async fn send_whole(
         tracker.stop.begin_commit()?;
     }
     let (body, _) = tracker.build_body(bytes, digest.clone(), true);
-    let put = client.put_file(remote, body, mime, if_match);
+    let put = client.put_file(remote, body, mime, condition);
     let uploaded = Uploaded {
         client,
         remote,
@@ -250,7 +250,7 @@ async fn send_parts(
     client: &TailDriveClient,
     request: &InitUploadRequest,
     source: UploadSource,
-    if_match: Option<&str>,
+    condition: WriteCondition<'_>,
     tracker: &Arc<UploadTracker>,
     permits: &Arc<Semaphore>,
     leftovers: &Arc<Leftovers>,
@@ -261,7 +261,7 @@ async fn send_parts(
         sha256 = upload_parts_parallel(client, &session, source, tracker, permits).await?;
         tracker.report_exact(tracker.total)?;
         tracker.stop.begin_commit()?;
-        let complete = client.complete_upload(&session.upload_id, &sha256, if_match);
+        let complete = client.complete_upload(&session.upload_id, &sha256, condition);
         let committed = tracker.stop.guard(async { Ok(complete.await?) }).await?;
         committed.ok_or(FfiError::Cancelled)
     };

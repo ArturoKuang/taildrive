@@ -282,7 +282,7 @@ mod tests {
                 size: 1200,
                 sha256: sha_a,
                 mime: "image/jpeg".into(),
-                if_match: None,
+                condition: Default::default(),
             },
             "obj1",
             None,
@@ -295,7 +295,7 @@ mod tests {
                 size: 300,
                 sha256: sha_b,
                 mime: "text/markdown".into(),
-                if_match: None,
+                condition: Default::default(),
             },
             "obj2",
             None,
@@ -308,7 +308,7 @@ mod tests {
                 size: 50,
                 sha256: sha_c,
                 mime: "text/plain".into(),
-                if_match: None,
+                condition: Default::default(),
             },
             "obj3",
             None,
@@ -349,7 +349,13 @@ mod tests {
         assert_eq!(got, expected);
 
         // Delete advances change_seq too.
-        db::delete_tree(&conn, &parse_path("s23-extra").unwrap(), true).unwrap();
+        db::delete_tree(
+            &conn,
+            &parse_path("s23-extra").unwrap(),
+            true,
+            &Default::default(),
+        )
+        .unwrap();
         let seq3 = current_change_seq(&conn).unwrap();
         assert!(seq3 > seq2);
     }

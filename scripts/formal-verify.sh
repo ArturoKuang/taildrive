@@ -221,20 +221,27 @@ for model in models:
         print(out[-2500:], file=sys.stderr)
         failed = True
 
-    # Canary check: MUST FAIL on expected invariant
-    canary_rel = model["canary_config"]
-    expected_inv = model["canary_expected_invariant"]
-    crc, celapsed, cgen, cdistinct, _, cviolated, cout = run_tlc(spec_rel, canary_rel, f"{name}-canary")
-    canary_killed = (crc != 0) and (expected_inv in cout)
-    if canary_killed:
-        print(f"  [KILL] {name} canary rejected as expected ({expected_inv}, {celapsed}s)")
-    else:
-        print(
-            f"  [FAIL] {name} canary was NOT killed on {expected_inv!r} (exit={crc}, violated={cviolated})!",
-            file=sys.stderr,
-        )
-        print(cout[-2000:], file=sys.stderr)
-        failed = True
+    # Canary checks: each MUST FAIL on its expected invariant
+    canaries = []
+    for canary in [
+        {"config": model["canary_config"], "expected_invariant": model["canary_expected_invariant"]},
+        *model.get("extra_canaries", []),
+    ]:
+        canary_rel = canary["config"]
+        expected_inv = canary["expected_invariant"]
+        label = pathlib.Path(canary_rel).stem
+        crc, celapsed, _, _, _, cviolated, cout = run_tlc(spec_rel, canary_rel, label)
+        killed = crc != 0 and cviolated == expected_inv
+        if killed:
+            print(f"  [KILL] {label} rejected as expected ({expected_inv}, {celapsed}s)")
+        else:
+            print(
+                f"  [FAIL] {label} was NOT killed on {expected_inv!r} (exit={crc}, violated={cviolated})!",
+                file=sys.stderr,
+            )
+            print(cout[-2000:], file=sys.stderr)
+            failed = True
+        canaries.append({**canary, "killed": killed, "violated": cviolated, "elapsed_sec": celapsed})
 
     results.append({
         "name": name,
@@ -247,11 +254,7 @@ for model in models:
         "diameter": diam,
         "elapsed_sec": elapsed,
         "violated": violated,
-        "canary_config": canary_rel,
-        "canary_expected_invariant": expected_inv,
-        "canary_killed": canary_killed,
-        "canary_violated": cviolated,
-        "canary_elapsed_sec": celapsed,
+        "canaries": canaries,
         "covered_files": model.get("covered_files", []),
         "properties": model.get("properties", []),
         "bounds": model.get("bounds", {}),
@@ -429,11 +432,14 @@ lines = [
     "",
     "## TLA+ Models & Negative Canary Proofs",
     "",
-    "| Model | Status | States Generated | Distinct States | Depth | Time | Canary Killed (`Expected Invariant`) |",
+    "| Model | Status | States Generated | Distinct States | Depth | Time | Canaries Killed (`Expected Invariant`) |",
     "| --- | --- | ---: | ---: | ---: | ---: | --- |",
 ]
 for r in g1_results:
-    canary_cell = f"YES (`{r['canary_expected_invariant']}`)" if r["canary_killed"] else f"NO (`{r['canary_expected_invariant']}`)"
+    canary_cell = "<br>".join(
+        f"{'YES' if c['killed'] else 'NO'} `{pathlib.Path(c['config']).stem}` (`{c['expected_invariant']}`)"
+        for c in r["canaries"]
+    )
     lines.append(
         f"| `{r['name']}` | **{r['status'].upper()}** | {r['states_generated'] or '-'} | {r['distinct_states'] or '-'} | {r['diameter'] or '-'} | {r['elapsed_sec']}s | {canary_cell} |"
     )

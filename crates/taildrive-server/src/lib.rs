@@ -6,6 +6,7 @@ mod db;
 mod drive;
 pub mod error;
 mod media_ticket;
+mod precondition;
 pub mod reader;
 pub mod storage;
 mod stream_cache;
