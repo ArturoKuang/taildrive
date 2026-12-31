@@ -91,8 +91,8 @@ internal data class OfflineIndex(
     val localNames: Set<String> = emptySet(),
     /** Folders that lost their files on the phone and got them back. Listed until the user has seen it. */
     val restoredFolders: Set<String> = emptySet(),
-    /** SHA-256 of uploads by path that may have arrived without this phone knowing, see [isOwnUpload]. */
-    val unconfirmedUploads: Map<String, Set<String>> = emptyMap(),
+    /** Uploads by path and SHA-256 that may have arrived without this phone knowing, see [recentUploads]. */
+    val unconfirmedUploads: Map<String, Map<String, Long>> = emptyMap(),
 ) {
     val totalBytes: Long get() = entries.values.sumOf { it.item.sizeBytes.coerceAtLeast(0L) }
     val hasPinnedTargets: Boolean get() = pinnedFolders.isNotEmpty() || pinnedFiles.isNotEmpty()
@@ -445,7 +445,12 @@ internal class OfflineStore(
         val (copyPath, copy) = freeCopyName(root, path)
         // After a crash, a path that is indexed but missing would look like one the user deleted.
         updateIndex(accountKey, root) {
-            it.copy(entries = it.entries - path, syncedFiles = it.syncedFiles - path, localNames = it.localNames + copyPath)
+            it.copy(
+                entries = it.entries - path,
+                syncedFiles = it.syncedFiles - path,
+                unconfirmedUploads = it.unconfirmedUploads - path,
+                localNames = it.localNames + copyPath,
+            )
         }
         Files.move(target.toPath(), copy.toPath())
     }

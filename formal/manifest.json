@@ -207,7 +207,7 @@
       "non_goals": [
         "POSIX symlink traversal rejection, .DS_Store filtering, and APFS mtime/inode hash-cache invalidation.",
         "How Android decides that a missing file is no proof of a delete (folder marks, unreadable or refused items, names that differ only by case, files that moved to another storage). StartSync models the result. RemoteDeleteEvidenceTest.kt, MirrorRootChangeTest.kt and SharedPlaceTest.kt cover the decision.",
-        "An upload without an answer that the server saves only while the next sync replaces it. CancelledUploadTest.kt covers it.",
+        "An upload without an answer that the server saves only while the next sync replaces it, and the 15 minutes after which Android stops remembering one. A file deleted in between can then come back. CancelledUploadTest.kt covers both.",
         "Network transport retries, per-path SyncControl pause/block UI state, and streaming download progress callbacks.",
         "Clients that send no precondition: older app versions, and deletes a user confirms in an app. The server still applies those unconditionally."
       ]

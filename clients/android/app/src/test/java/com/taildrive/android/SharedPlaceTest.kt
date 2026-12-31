@@ -468,6 +468,33 @@ class SharedPlaceTest : OfflineSyncTestCase() {
     }
 
     @Test
+    fun aCopyNobodyElseKnowsKeepsItsRealNameWhenItsFolderIsSetAside() = runBlocking {
+        val path = "Vault/docs/Meeting: 10am?.md"
+        listOf("Vault", "Vault/docs").forEach(repo::putFolder)
+        repo.putFile("Vault/plain.md", "plain")
+        repo.putFile(path, "v1")
+        pin("Vault")
+        mirrored(path).writeText("from the phone")
+        repo.putFile(path, "from the Mac")
+        val full = object : TailDriveRepository by repo {
+            override suspend fun upload(
+                path: String,
+                source: UploadSource,
+                progress: (TransferProgress) -> Unit,
+                ifMatch: String?,
+            ): UploadResult = throw DriveFailure("ERR_DISK_FLOOR", "The server is out of space.", 507)
+        }
+        assertEquals(1, sync(full).conflicts)
+        repo.remove(path)
+        repo.remove("Vault/docs")
+        repo.putFile("Vault/docs", "a file now")
+        repeat(2) { sync() }
+        val folder = repo.listAll("Vault").single { it.isFolder }
+        val names = repo.listAll(folder.path).map { it.name }
+        assertTrue("$names", names.single { "(conflict" in it }.startsWith("Meeting: 10am? (conflict android-"))
+    }
+
+    @Test
     fun aFolderSetAsideForAFileInOtherCaseIsForgottenAsWell() = runBlocking {
         assumeCaseIsIgnored()
         // Names the phone refuses need no such case: their safe names differ by more than case.

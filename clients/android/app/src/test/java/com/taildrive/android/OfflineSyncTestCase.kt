@@ -18,12 +18,16 @@ abstract class OfflineSyncTestCase {
     internal lateinit var store: OfflineStore
     protected var sharedAccess = true
 
+    /** How far the phone's clock has moved on since the test started. */
+    @Volatile protected var elapsedMs = 0L
+
     /** Runs whenever the app asks where the mirror is, which it does at several points of every sync. */
     protected var onMirrorLookup: () -> Unit = {}
 
     @Before
     fun setUp() {
         onMirrorLookup = {}
+        elapsedMs = 0L
         tempRoot = Files.createTempDirectory("td-sync-safety").toFile()
         metadataDir = File(tempRoot, "app/offline").apply { mkdirs() }
         shared = File(tempRoot, "storage/Documents/TailDrive").apply { mkdirs() }
@@ -47,7 +51,9 @@ abstract class OfflineSyncTestCase {
         OfflineFolderPin(store, TransferCoordinator(), cacheDir).pin("acct", folder, from, { true }, { true }) { }
 
     internal suspend fun sync(from: TailDriveRepository = repo): OfflineSyncSummary =
-        OfflineSyncEngine(store, cacheDir).syncAccount("acct", from)
+        OfflineSyncEngine(store, cacheDir, clockMs = ::now).syncAccount("acct", from)
+
+    protected fun now(): Long = System.currentTimeMillis() + elapsedMs
 
     protected fun seedNotes() {
         repo.putFolder("Notes")

@@ -40,6 +40,7 @@
  *   - UploadAnswerLost: the sync ends during an upload, by a cancel or a crash, without learning
  *     whether the server saved the file. Android remembers what it sent (UnconfirmedUploads.kt), and
  *     StartSync takes exactly that content on the server for its own upload. macOS remembers nothing.
+ *     Android forgets after 15 minutes, and is then like a client that never remembered.
  *
  * A lost race is 409 ERR_CONFLICT, and the client then looks up the winner. An
  * upload keeps the local file as a conflict copy only if the server has another

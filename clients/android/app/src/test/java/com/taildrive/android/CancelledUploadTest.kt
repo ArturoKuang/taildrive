@@ -44,13 +44,23 @@ class CancelledUploadTest : OfflineSyncTestCase() {
         path: String,
         outcome: Outcome,
         dispatcher: CoroutineDispatcher = Dispatchers.Default,
+        whileSending: () -> Unit = {},
         action: suspend () -> Unit,
     ) {
         native.health()
-        val sending = client.interruptUpload(path, outcome)
+        cancelWhen(client.interruptUpload(path, outcome), dispatcher, whileSending, action)
+    }
+
+    private suspend fun cancelWhen(
+        sending: CompletableDeferred<Unit>,
+        dispatcher: CoroutineDispatcher = Dispatchers.Default,
+        whileSending: () -> Unit = {},
+        action: suspend () -> Unit,
+    ) {
         val job = CoroutineScope(dispatcher).launch { action() }
         withTimeout(10_000) {
             sending.await()
+            whileSending()
             job.cancelAndJoin()
         }
         assertTrue(job.isCancelled)
@@ -103,7 +113,7 @@ class CancelledUploadTest : OfflineSyncTestCase() {
         assertEquals("Top v2", repo.readText("Notes/top.md"))
         assertEquals(phone("Notes/top.md").digest().hex, recorded.sha256)
         assertEquals(repo.etag("Notes/top.md"), recorded.etag)
-        assertEquals(emptyMap<String, Set<String>>(), store.load("acct").unconfirmedUploads)
+        assertEquals(emptyMap<String, Map<String, Long>>(), store.load("acct").unconfirmedUploads)
         assertEquals(OfflineSyncSummary(), sync(native))
     }
 
@@ -177,22 +187,33 @@ class CancelledUploadTest : OfflineSyncTestCase() {
     @Test
     fun onlyUploadsWithoutAnAnswerAreRemembered() = runBlocking {
         seedPinnedNotes()
-        // The server refuses the first file, and the second one is cancelled before the third starts.
-        for (name in listOf("1-refused", "2-cancelled", "3-waiting")) phone("Notes/$name.md").writeText(name)
-        repo.onBeforeUpload = { throw DriveFailure("ERR_FORBIDDEN", "Not allowed.", 403) }
-        cancelDuringUpload("Notes/2-cancelled.md", Outcome.NotSaved) {
+        // In no fixed order, the server refuses one file, and the next is cancelled before the last starts.
+        val files = List(3) { "Notes/new $it.md" }.onEach { phone(it).writeText(it) }
+        val sending = CompletableDeferred<Unit>()
+        native.health()
+        repo.onBeforeUpload = { path ->
+            (files - path).forEach { client.interruptUpload(it, Outcome.NotSaved, sending) }
+            throw DriveFailure("ERR_FORBIDDEN", "Not allowed.", 403)
+        }
+        var whileSending = emptySet<String>()
+        cancelWhen(sending, whileSending = { whileSending = store.load("acct").unconfirmedUploads.keys }) {
             OfflineSyncEngine(store, cacheDir, TransferCoordinator(maxUploads = 1)).syncAccount("acct", native)
         }
-        assertEquals(setOf("Notes/2-cancelled.md"), store.load("acct").unconfirmedUploads.keys)
+        val (refused, cancelled) = client.uploads
+        val waiting = (files - refused - cancelled).single()
+        assertEquals("a refusal settles an upload at once", setOf(cancelled, waiting), whileSending)
+        assertEquals(setOf(cancelled), store.load("acct").unconfirmedUploads.keys)
 
         // So the same content from another device is not taken for an upload of this phone.
-        repo.putFile("Notes/1-refused.md", "1-refused")
-        repo.putFile("Notes/3-waiting.md", "3-waiting")
-        assertTrue(phone("Notes/1-refused.md").delete())
-        assertTrue(phone("Notes/3-waiting.md").delete())
+        for (path in listOf(refused, waiting)) {
+            repo.putFile(path, path)
+            assertTrue(phone(path).delete())
+        }
         assertEquals(OfflineSyncSummary(uploaded = 1, downloaded = 2), sync(native))
-        assertEquals("1-refused", phone("Notes/1-refused.md").readText())
-        assertEquals("3-waiting", repo.readText("Notes/3-waiting.md"))
+        for (path in listOf(refused, waiting)) {
+            assertEquals(path, phone(path).readText())
+            assertEquals(path, repo.readText(path))
+        }
     }
 
     @Test
@@ -205,6 +226,128 @@ class CancelledUploadTest : OfflineSyncTestCase() {
         repo.putFile("Notes/new.md", "same")
         assertEquals(OfflineSyncSummary(downloaded = 1), sync(native))
         assertEquals("same", phone("Notes/new.md").readText())
+    }
+
+    /**
+     * After an upload that never arrived, another device writes the same content. The phone was offline
+     * for [minutes], and sees that only now.
+     */
+    private suspend fun meetTheSameContent(path: String, minutes: Int) {
+        phone(path).writeText("same")
+        cancelDuringUpload(path, Outcome.NotSaved) { sync(native) }
+        repo.putFile(path, "same")
+        elapsedMs += minutes * 60_000L
+    }
+
+    @Test
+    fun anOldUploadWithoutAnAnswerIsNotTakenForAnotherDevicesFile() = runBlocking {
+        seedPinnedNotes()
+        // The last one is a clock that was set back.
+        for (minutes in listOf(16, 24 * 60, -5)) {
+            for (syncedBefore in listOf(true, false)) {
+                val case = "$minutes, $syncedBefore"
+                val deleted = "Notes/deleted $case.md"
+                val edited = "Notes/edited $case.md"
+                if (syncedBefore) listOf(deleted, edited).forEach { repo.putFile(it, "v1") }
+                sync(native)
+
+                meetTheSameContent(deleted, minutes)
+                assertTrue(phone(deleted).delete())
+                assertEquals(case, OfflineSyncSummary(downloaded = 1), sync(native))
+                assertEquals("same", repo.readText(deleted))
+                assertEquals("same", phone(deleted).readText())
+
+                meetTheSameContent(edited, minutes)
+                phone(edited).writeText("edited here")
+                assertEquals(case, 1, sync(native).conflicts)
+                assertEquals("same", repo.readText(edited))
+                assertEquals("edited here", conflictCopies().single { it.name.startsWith("edited $case") }.readText())
+            }
+        }
+    }
+
+    @Test
+    fun anUploadIsForgottenOnceBothSidesAgree() = runBlocking {
+        seedPinnedNotes()
+        meetTheSameContent("Notes/top.md", 0)
+        assertEquals(OfflineSyncSummary(), sync(native))
+        assertEquals(emptySet<String>(), store.load("acct").unconfirmedUploads.keys)
+    }
+
+    @Test
+    fun anOldUploadOfASingleOfflineFileIsNotTakenForAnotherDevicesVersion() = runBlocking {
+        repo.putFile("Single.md", "v1")
+        val item = native.listAll("").single()
+        store.installPinnedFile("acct", item, File(tempRoot, "dl").apply { writeText("v1") })
+        meetTheSameContent("Single.md", 16)
+        phone("Single.md").writeText("edited here")
+        assertEquals(1, sync(native).conflicts)
+        assertEquals("same", repo.readText("Single.md"))
+        assertEquals("edited here", conflictCopies().single().readText())
+    }
+
+    @Test
+    fun aRefusedUploadOfASingleOfflineFileIsForgottenAtOnce() = runBlocking {
+        repo.putFile("Single.md", "v1")
+        val item = native.listAll("").single()
+        store.installPinnedFile("acct", item, File(tempRoot, "dl").apply { writeText("v1") })
+        phone("Single.md").writeText("same")
+        repo.onBeforeUpload = { throw DriveFailure("ERR_FORBIDDEN", "Not allowed.", 403) }
+        assertEquals(1, sync(native).skippedErrors)
+        repo.putFile("Single.md", "same")
+        phone("Single.md").writeText("edited here")
+        assertEquals(1, sync(native).conflicts)
+        assertEquals("same", repo.readText("Single.md"))
+    }
+
+    @Test
+    fun aFolderSetAsideTakesItsUnansweredUploadsAlong() = runBlocking {
+        val refusedName = "Notes/Daily/10am?.md"
+        val new = "Notes/Daily/new.md"
+        val daily = List(3) { "Notes/Daily/$it.md" }
+        seedNotes()
+        repo.putFile(refusedName, "v1")
+        pin("Notes", native)
+        phone(new).writeText("same")
+        cancelDuringUpload(new, Outcome.NotSaved) { sync(native) }
+        // Files that cannot be read cannot be compared, so their uploads stay open.
+        val unreadable = listOf(refusedName, new)
+        unreadable.forEach { assertTrue(store.mirrorTarget("acct", it).setReadable(false)) }
+        (daily + refusedName).forEach(repo::remove)
+        repo.putFile("Notes/Daily", "a file now")
+        // Another device soon brings the folder back, with the very content this phone had tried to upload.
+        var passes = 0
+        repo.onBeforeList = {
+            if (it == "Notes" && ++passes == 2) {
+                repo.putFolder("Notes/Daily")
+                (daily + unreadable).forEach { path -> repo.putFile(path, "same") }
+                shared.walk().filter(File::isFile).forEach { file -> file.setReadable(true) }
+            }
+        }
+        val first = sync(native)
+        assertEquals(1, first.conflicts)
+        assertEquals(0, first.deletedRemote + List(3) { sync(native).deletedRemote }.sum())
+        assertEquals("same", repo.readText(new))
+        val copy = repo.listAll("Notes").single { it.isFolder && "(conflict" in it.name }
+        assertEquals("v1", repo.readText("${copy.path}/10am?.md"))
+        assertEquals("same", repo.readText("${copy.path}/new.md"))
+    }
+
+    @Test
+    fun theAgeOfAnUploadCountsFromItsEnd() = runBlocking {
+        seedPinnedNotes()
+        repo.putFile("Single.md", "v1")
+        val item = native.listAll("").single { it.path == "Single.md" }
+        store.installPinnedFile("acct", item, File(tempRoot, "dl").apply { writeText("v1") })
+        for (path in listOf("Notes/top.md", "Single.md")) {
+            phone(path).writeText("takes an hour")
+            cancelDuringUpload(path, Outcome.SavedButNotKnown, whileSending = { elapsedMs += 60 * 60_000L }) { sync(native) }
+            elapsedMs += 14 * 60_000L
+            phone(path).writeText("edited right after")
+            assertEquals(path, OfflineSyncSummary(uploaded = 1), sync(native))
+            assertEquals("edited right after", repo.readText(path))
+        }
+        assertEquals(emptyList<File>(), conflictCopies())
     }
 
     @Test
@@ -224,7 +367,7 @@ class CancelledUploadTest : OfflineSyncTestCase() {
             assertEquals("second $outcome", repo.readText("Single.md"))
         }
         assertEquals(emptyList<File>(), conflictCopies())
-        assertEquals(emptyMap<String, Set<String>>(), store.load("acct").unconfirmedUploads)
+        assertEquals(emptyMap<String, Map<String, Long>>(), store.load("acct").unconfirmedUploads)
     }
 
     @Test
@@ -262,8 +405,11 @@ private class FakeNativeClient(private val server: InMemoryTailDriveRepository) 
     private val interrupted = ConcurrentHashMap<String, Pair<Outcome, CompletableDeferred<Unit>>>()
 
     /** The next upload of [path] runs until it is cancelled. The result completes when it is running. */
-    fun interruptUpload(path: String, outcome: Outcome): CompletableDeferred<Unit> =
-        CompletableDeferred<Unit>().also { interrupted[path] = outcome to it }
+    fun interruptUpload(
+        path: String,
+        outcome: Outcome,
+        sending: CompletableDeferred<Unit> = CompletableDeferred(),
+    ): CompletableDeferred<Unit> = sending.also { interrupted[path] = outcome to it }
 
     override fun uploadWithProgress(
         remotePath: String,
