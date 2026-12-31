@@ -6,8 +6,8 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
     sync::{
-        Arc, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -19,12 +19,11 @@ use taildrive_core::{
     models::{DeleteResponse, InitUploadResponse, QuotaInfo, QuotaStatus, UploadResponse},
     path::DrivePath,
 };
-use tokio::{
-    sync::{Mutex, RwLock},
-};
+use tokio::sync::{Mutex, RwLock};
 use tokio_util::task::TaskTracker;
 
 use crate::{
+    capacity::{Reservation, Reservations, Reserved, reserve},
     config::Config,
     db::{self, Db, Entry, StartupResult, Upload, WriteFile},
     error::{ApiError, ApiResult},
@@ -48,45 +47,12 @@ pub(crate) struct Drive {
     spool_dir: PathBuf,
     quota_limit: u64,
     floor: u64,
-    reservations: RwLock<Vec<Weak<Reservation>>>,
+    pub(crate) reservations: Reservations,
     upload_locks: [Arc<RwLock<()>>; UPLOAD_LOCKS],
     reads: reads::Reads,
     garbage_lock: Mutex<()>,
     has_garbage: AtomicBool,
     tasks: TaskTracker,
-}
-
-struct Reservation {
-    quota: u64,
-    disk_remaining: Arc<AtomicU64>,
-}
-
-#[derive(Default)]
-struct Reserved {
-    quota: u64,
-    disk: u64,
-}
-
-impl Reserved {
-    fn collect(
-        reservations: &mut Vec<Weak<Reservation>>,
-        exclude: Option<&Arc<Reservation>>,
-    ) -> Self {
-        let mut total = Self::default();
-        reservations.retain(|weak| {
-            let Some(reservation) = weak.upgrade() else {
-                return false;
-            };
-            if !exclude.is_some_and(|excluded| Arc::ptr_eq(excluded, &reservation)) {
-                total.quota = total.quota.saturating_add(reservation.quota);
-                total.disk = total
-                    .disk
-                    .saturating_add(reservation.disk_remaining.load(Ordering::Relaxed));
-            }
-            true
-        });
-        total
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -114,7 +80,7 @@ impl Drive {
             spool_dir,
             quota_limit: config.quota_bytes,
             floor: config.free_floor_bytes,
-            reservations: RwLock::new(Vec::new()),
+            reservations: Reservations::default(),
             upload_locks: std::array::from_fn(|_| Arc::new(RwLock::new(()))),
             reads: reads::Reads::default(),
             garbage_lock: Mutex::new(()),
@@ -639,15 +605,6 @@ impl Drive {
             let _ = self.db.run(move |conn| db::forget_garbage(conn, removed)).await;
         }
     }
-}
-
-fn reserve(slots: &mut Vec<Weak<Reservation>>, quota: u64, disk: u64) -> Arc<Reservation> {
-    let reservation = Arc::new(Reservation {
-        quota,
-        disk_remaining: Arc::new(AtomicU64::new(disk)),
-    });
-    slots.push(Arc::downgrade(&reservation));
-    reservation
 }
 
 fn quota_exceeded(limit: u64, used: u64, promised: u64, requested: u64) -> ApiError {

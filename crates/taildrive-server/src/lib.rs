@@ -1,5 +1,6 @@
 mod api;
 mod auth;
+mod capacity;
 pub mod config;
 mod content;
 mod db;
@@ -59,7 +60,7 @@ impl App {
     ) -> StartupResult<Self> {
         // Acquire the data directory lock before either store performs recovery.
         let drive = Drive::new(&config, storage.clone()).await?;
-        let reader = reader::Reader::open(&config, storage).await?;
+        let reader = reader::Reader::open(&config, storage, drive.reservations.clone()).await?;
         let thumbnails = Arc::new(thumbnails::ThumbnailService::new(&config.data_dir));
         Ok(Self {
             state: Arc::new(AppState {

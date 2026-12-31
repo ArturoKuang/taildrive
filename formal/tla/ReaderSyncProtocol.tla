@@ -3,7 +3,7 @@
  * Formal TLA+ specification of the Reader Sync Protocol (SYNC_SPEC rev 3.2)
  * hosted inside TailDrive under /v1/reader.
  *
- * Faithful to implementation files (HEAD fc03a50):
+ * Implementation mapping (see formal/manifest.json for the reviewed revision):
  *   - crates/taildrive-server/src/reader/wire.rs:
  *       same, decide, position_rejection, decide_position
  *   - crates/taildrive-server/src/reader/store.rs:
@@ -20,7 +20,9 @@
  *     the provisional transaction before tx.commit(), rolling back all tables;
  *     client retry with the same (batchId, changeId) then applies cleanly once.
  *   - Blobs::put checks free_floor_bytes (507 disk_full) only for book blobs;
- *     record endpoints never consult disk free space.
+ *     record endpoints never consult disk free space. Admission counts
+ *     committed and pending books under the shared reservation lock. A
+ *     successful publish atomically converts reserved to committed capacity.
  *)
 
 EXTENDS Naturals, Sequences, FiniteSets, TLC
@@ -140,14 +142,14 @@ VARIABLES
     replayViolation,        \* Ghost flag: TRUE iff replay mutated state or mismatched reuse was accepted
     \* --- Blob store & disk_full isolation (§0.1, §5.7, blobs.rs) ---
     diskFull,               \* BOOLEAN: TRUE when server free disk is below free_floor_bytes
-    primaryBlobStored,      \* BOOLEAN: primary book blob complete in blobs table
+    books,                  \* Pending and committed content-addressed uploads
     diskFullBlockedRecord   \* Ghost flag: TRUE iff disk_full blocked a record/book/resolve endpoint
 
 vars == <<
     seq, bookFiles, bookDocIds, bookMeta, bookRegOk,
     head, recVersions, conflict, unmergedWrites,
     posRec, nextCid, appliedChanges, pendingCrash, replayViolation,
-    diskFull, primaryBlobStored, diskFullBlockedRecord
+    diskFull, books, diskFullBlockedRecord
 >>
 
 BookMetaDomain ==
@@ -188,7 +190,7 @@ Init ==
     /\ pendingCrash = FALSE
     /\ replayViolation = FALSE
     /\ diskFull = FALSE
-    /\ primaryBlobStored = FALSE
+    /\ books = [pending |-> {}, stored |-> {}]
     /\ diskFullBlockedRecord = FALSE
 
 (* ------------------------------------------------------------------------- *)
@@ -215,7 +217,7 @@ RegisterBook(entry) ==
            /\ UNCHANGED <<seq, bookFiles, bookDocIds, bookMeta,
                           head, recVersions, conflict, unmergedWrites,
                           posRec, nextCid, appliedChanges, pendingCrash,
-                          replayViolation, diskFull, primaryBlobStored,
+                          replayViolation, diskFull, books,
                           diskFullBlockedRecord>>
        \* Rule 2: non-empty docId matching a live book of the SAME format -> "attached"
        ELSE IF d /= "none" /\ bookDocIds[<<f, d>>] /= "NONE" THEN
@@ -230,7 +232,7 @@ RegisterBook(entry) ==
               /\ UNCHANGED <<bookDocIds, bookRegOk,
                              head, recVersions, conflict, unmergedWrites,
                              posRec, nextCid, appliedChanges, pendingCrash,
-                             replayViolation, diskFull, primaryBlobStored,
+                             replayViolation, diskFull, books,
                              diskFullBlockedRecord>>
        \* Rule 3: create new book with bookId = sha, version = 1
        ELSE
@@ -246,7 +248,7 @@ RegisterBook(entry) ==
               /\ UNCHANGED <<bookRegOk,
                              head, recVersions, conflict, unmergedWrites,
                              posRec, nextCid, appliedChanges, pendingCrash,
-                             replayViolation, diskFull, primaryBlobStored,
+                             replayViolation, diskFull, books,
                              diskFullBlockedRecord>>
 
 (* ------------------------------------------------------------------------- *)
@@ -265,7 +267,7 @@ PushFreshNote(base, inc) ==
            /\ UNCHANGED <<seq, bookFiles, bookDocIds, bookMeta, bookRegOk,
                           head, recVersions, conflict, unmergedWrites,
                           posRec, nextCid, appliedChanges, pendingCrash,
-                          replayViolation, diskFull, primaryBlobStored>>
+                          replayViolation, diskFull, books>>
        \* Unregistered book -> per-change rejection unknown_book (no record/seq mutation)
        ELSE IF ~PrimaryBookLive THEN
            /\ UNCHANGED vars
@@ -291,7 +293,7 @@ PushFreshNote(base, inc) ==
                          status |-> "applied", seq |-> nseq]]
                   /\ UNCHANGED <<bookFiles, bookDocIds, bookMeta, bookRegOk,
                                  conflict, posRec, pendingCrash, replayViolation,
-                                 diskFull, primaryBlobStored, diskFullBlockedRecord>>
+                                 diskFull, books, diskFullBlockedRecord>>
              [] dec = "FastForward" ->
                /\ seq < MaxSeq
                /\ LET nseq == seq + 1
@@ -318,7 +320,7 @@ PushFreshNote(base, inc) ==
                          status |-> "applied", seq |-> nseq]]
                   /\ UNCHANGED <<bookFiles, bookDocIds, bookMeta, bookRegOk,
                                  conflict, posRec, pendingCrash, replayViolation,
-                                 diskFull, primaryBlobStored, diskFullBlockedRecord>>
+                                 diskFull, books, diskFullBlockedRecord>>
              [] dec = "NoopHead" \/ dec = "NoopConflict" ->
                /\ UNCHANGED vars
              [] dec = "OpenConflict" ->
@@ -337,7 +339,7 @@ PushFreshNote(base, inc) ==
                          status |-> "conflict", seq |-> nseq]]
                   /\ UNCHANGED <<bookFiles, bookDocIds, bookMeta, bookRegOk,
                                  recVersions, posRec, pendingCrash, replayViolation,
-                                 diskFull, primaryBlobStored, diskFullBlockedRecord>>
+                                 diskFull, books, diskFullBlockedRecord>>
              [] dec = "AppendConflict" ->
                /\ seq < MaxSeq
                /\ LET nseq == seq + 1
@@ -352,7 +354,7 @@ PushFreshNote(base, inc) ==
                          status |-> "conflict", seq |-> nseq]]
                   /\ UNCHANGED <<bookFiles, bookDocIds, bookMeta, bookRegOk,
                                  recVersions, posRec, pendingCrash, replayViolation,
-                                 diskFull, primaryBlobStored, diskFullBlockedRecord>>
+                                 diskFull, books, diskFullBlockedRecord>>
              [] dec = "RejectBadBase" ->
                /\ UNCHANGED vars
 
@@ -375,7 +377,7 @@ ReplayOrReuseChange(cid, altBase, altInc) ==
        /\ UNCHANGED <<seq, bookFiles, bookDocIds, bookMeta, bookRegOk,
                       head, recVersions, conflict, unmergedWrites,
                       posRec, nextCid, appliedChanges, pendingCrash,
-                      diskFull, primaryBlobStored, diskFullBlockedRecord>>
+                      diskFull, books, diskFullBlockedRecord>>
 
 (* ------------------------------------------------------------------------- *)
 (* Action 4: Crash-before-commit & retry (§8.4, store.rs:560-567)            *)
@@ -391,7 +393,7 @@ BeginCrashablePush ==
     /\ UNCHANGED <<seq, bookFiles, bookDocIds, bookMeta, bookRegOk,
                    head, recVersions, conflict, unmergedWrites,
                    posRec, nextCid, appliedChanges, replayViolation,
-                   diskFull, primaryBlobStored, diskFullBlockedRecord>>
+                   diskFull, books, diskFullBlockedRecord>>
 
 CrashBeforeCommitRollback ==
     /\ pendingCrash
@@ -400,7 +402,7 @@ CrashBeforeCommitRollback ==
     /\ UNCHANGED <<seq, bookFiles, bookDocIds, bookMeta, bookRegOk,
                    head, recVersions, conflict, unmergedWrites,
                    posRec, nextCid, appliedChanges, replayViolation,
-                   diskFull, primaryBlobStored, diskFullBlockedRecord>>
+                   diskFull, books, diskFullBlockedRecord>>
 
 (* ------------------------------------------------------------------------- *)
 (* Action 5: ResolveConflict (§5.5, store.rs:996-1053)                       *)
@@ -432,7 +434,7 @@ ResolveConflict(base, inc) ==
               /\ unmergedWrites' = {inc}
               /\ UNCHANGED <<bookFiles, bookDocIds, bookMeta, bookRegOk,
                              posRec, nextCid, appliedChanges, pendingCrash,
-                             replayViolation, diskFull, primaryBlobStored,
+                             replayViolation, diskFull, books,
                              diskFullBlockedRecord>>
 
 (* ------------------------------------------------------------------------- *)
@@ -463,7 +465,7 @@ PushPosition(caller, owner, base, deleted, payload) ==
                   /\ UNCHANGED <<bookFiles, bookDocIds, bookMeta, bookRegOk,
                                  head, recVersions, conflict, unmergedWrites,
                                  nextCid, appliedChanges, pendingCrash,
-                                 replayViolation, diskFull, primaryBlobStored,
+                                 replayViolation, diskFull, books,
                                  diskFullBlockedRecord>>
            ELSE IF dec = "NoopHead" THEN
                UNCHANGED vars
@@ -479,7 +481,7 @@ PushPosition(caller, owner, base, deleted, payload) ==
                   /\ UNCHANGED <<bookFiles, bookDocIds, bookMeta, bookRegOk,
                                  head, recVersions, conflict, unmergedWrites,
                                  nextCid, appliedChanges, pendingCrash,
-                                 replayViolation, diskFull, primaryBlobStored,
+                                 replayViolation, diskFull, books,
                                  diskFullBlockedRecord>>
 
 (* ------------------------------------------------------------------------- *)
@@ -494,22 +496,34 @@ ToggleDiskFull ==
     /\ UNCHANGED <<seq, bookFiles, bookDocIds, bookMeta, bookRegOk,
                    head, recVersions, conflict, unmergedWrites,
                    posRec, nextCid, appliedChanges, pendingCrash,
-                   replayViolation, primaryBlobStored, diskFullBlockedRecord>>
+                   replayViolation, books, diskFullBlockedRecord>>
 
-UploadPrimaryBlob ==
+\* Two distinct unit-size uploads compete for the last unit of book quota.
+\* diskFull includes disk promised to concurrent Drive writers. Pending
+\* capacity covers hashing and publishing. Interruptions release the slot.
+BookKeys == {PrimarySha, "other"}
+BookLimit == 1
+BookUsage == Cardinality(books.pending) + Cardinality(books.stored)
+
+BookStep(k) ==
     /\ ~pendingCrash
-    /\ IF primaryBlobStored THEN
-           \* Duplicate blob: 200 OK even if diskFull
-           UNCHANGED vars
-       ELSE IF diskFull THEN
-           \* 507 disk_full — blob not stored, records unaffected
-           UNCHANGED vars
-       ELSE
-           /\ primaryBlobStored' = TRUE
-           /\ UNCHANGED <<seq, bookFiles, bookDocIds, bookMeta, bookRegOk,
-                          head, recVersions, conflict, unmergedWrites,
-                          posRec, nextCid, appliedChanges, pendingCrash,
-                          replayViolation, diskFull, diskFullBlockedRecord>>
+    /\ UNCHANGED <<seq, bookFiles, bookDocIds, bookMeta, bookRegOk,
+                   head, recVersions, conflict, unmergedWrites,
+                   posRec, nextCid, appliedChanges, pendingCrash,
+                   replayViolation, diskFull, diskFullBlockedRecord>>
+    /\ IF k \in books.stored THEN
+           UNCHANGED books  \* Duplicate succeeds even if diskFull.
+       ELSE IF k \in books.pending THEN
+           \/ books' = [books EXCEPT !.pending = @ \ {k}]
+           \/ /\ ~diskFull
+              /\ books' = [books EXCEPT !.pending = @ \ {k}, !.stored = @ \cup {k}]
+       ELSE IF diskFull \/ BookUsage >= BookLimit THEN
+           UNCHANGED books  \* 507, no body admitted.
+       ELSE books' = [books EXCEPT !.pending = @ \cup {k}]
+
+BookCapacitySafe ==
+    /\ BookUsage <= BookLimit
+    /\ books.stored \cap books.pending = {}
 
 (* ------------------------------------------------------------------------- *)
 (* Next-state relation                                                       *)
@@ -529,7 +543,7 @@ Next ==
     \/ \E b \in AllowedBase, inc \in CanonContents : ResolveConflict(b, inc)
     \/ \E caller, owner \in Devices, b \in {0, 1}, del \in BOOLEAN, p \in Payloads :
            PushPosition(caller, owner, b, del, p)
-    \/ UploadPrimaryBlob
+    \/ \E k \in BookKeys : BookStep(k)
     \/ ToggleDiskFull
 
 Spec == Init /\ [][Next]_vars
@@ -553,7 +567,7 @@ TypeOK ==
     /\ pendingCrash \in BOOLEAN
     /\ replayViolation \in BOOLEAN
     /\ diskFull \in BOOLEAN
-    /\ primaryBlobStored \in BOOLEAN
+    /\ books \in [pending : SUBSET BookKeys, stored : SUBSET BookKeys]
     /\ diskFullBlockedRecord \in BOOLEAN
 
 \* Every persisted version and live record carries a valid, strictly increasing,

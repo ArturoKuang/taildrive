@@ -2110,3 +2110,46 @@ async fn active_media_stream_survives_overwrite_and_releases_blob() {
     until(|| files(&dir.path().join("blobs")).len() == 1).await;
     server.stop().await;
 }
+
+#[tokio::test]
+async fn reader_book_admission_observes_inflight_drive_disk_reservations() {
+    let dir = TempDir::new().unwrap();
+    let storage = DelayedStorage::new(&dir, 10, false).await;
+    let server = Server::start(config(&dir, 100), Some(storage)).await;
+    let pair = server
+        .http
+        .post(server.url("/v1/reader/v1/pairing/tokens"))
+        .bearer_auth(TOKEN)
+        .json(&serde_json::json!({"kind": "mac"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    let device = server.http.post(server.url("/v1/reader/v1/pairing/redeem"))
+        .json(&serde_json::json!({"token":pair["token"],"deviceId":"reader","platform":"macos","name":"test"}))
+        .send().await.unwrap().json::<serde_json::Value>().await.unwrap();
+    let mut socket = TcpStream::connect(server.addr).await.unwrap();
+    let headers = format!(
+        "PUT /v1/files?path=pending HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: 8\r\nX-Content-SHA256: {}\r\n\r\nx",
+        sha256_hex(b"xxxxxxxx")
+    );
+    socket.write_all(headers.as_bytes()).await.unwrap();
+    until(|| !files(&dir.path().join("tmp")).is_empty()).await;
+    let book = server
+        .http
+        .put(server.url(&format!("/v1/reader/v1/blobs/{}", sha256_hex(b"book"))))
+        .bearer_auth(device["credential"].as_str().unwrap())
+        .body("book")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(book.status(), StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(
+        book.json::<serde_json::Value>().await.unwrap()["error"]["code"],
+        "disk_full"
+    );
+    drop(socket);
+    server.stop().await;
+}

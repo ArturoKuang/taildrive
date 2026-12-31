@@ -913,3 +913,28 @@ async fn reader_recovery_retries_valid_bytes_after_publish_error() {
     assert_eq!(std::fs::read(dest).unwrap(), data);
     srv.stop().await;
 }
+
+#[tokio::test]
+async fn concurrent_reader_books_reserve_capacity_until_commit() {
+    let srv = start(tempfile::tempdir().unwrap(), |c| c.reader_book_quota_bytes = Some(10)).await;
+    let cred = srv.pair("reader", "macos").await;
+    let first = sha(b"123456");
+    let mut stream = tokio::net::TcpStream::connect(srv.addr).await.unwrap();
+    let request = format!(
+        "PUT /v1/reader/v1/blobs/{first} HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer {cred}\r\nContent-Length: 6\r\n\r\n12345"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    wait_offset(&srv, &cred, &first, 5).await;
+    let second = put(&srv, &cred, &sha(b"abcdef"), b"abcdef".to_vec(), None).await;
+    assert_eq!(second.status(), StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(second.json::<Value>().await.unwrap()["error"]["code"], "quota_exceeded");
+    assert_eq!(srv.push(&cred, "still-syncing", vec![]).await.0, StatusCode::OK);
+    stream.write_all(b"6").await.unwrap();
+    use tokio::io::AsyncReadExt;
+    let mut status = [0; 12];
+    stream.read_exact(&mut status).await.unwrap();
+    assert_eq!(&status, b"HTTP/1.1 201");
+    drop(stream);
+    assert_eq!(put(&srv, &cred, &sha(b"abcd"), b"abcd".to_vec(), None).await.status(), StatusCode::CREATED);
+    srv.stop().await;
+}
