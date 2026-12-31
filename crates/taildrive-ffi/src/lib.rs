@@ -1,3 +1,4 @@
+mod control;
 mod download;
 mod models;
 mod sync;

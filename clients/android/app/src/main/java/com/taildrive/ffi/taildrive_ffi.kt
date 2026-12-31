@@ -3218,7 +3218,8 @@ public object FfiConverterTypeUpdateCheck : FfiConverterRustBuffer<UpdateCheck>{
 
 
 /**
- * Return false to cancel. During upload, bytes represent body data sent;
+ * Return false to cancel. Also called with unchanged values while no bytes move, so that a
+ * stalled transfer can be cancelled. During upload, bytes represent body data sent;
  * completion still depends on the server verifying and committing the file.
  * Dispatch UI updates to the platform's UI thread. Do not invoke blocking
  * TailDrive client operations from this callback.

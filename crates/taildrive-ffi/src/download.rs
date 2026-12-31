@@ -18,12 +18,13 @@ use taildrive_core::{
 use tokio::{
     fs::File,
     io::{AsyncWriteExt, BufWriter},
-    sync::{Notify, OwnedSemaphorePermit, Semaphore},
+    sync::{OwnedSemaphorePermit, Semaphore},
 };
 
 use crate::{
     FfiError,
-    transfer::{TransferObserver, acquire_transfer_permit, report},
+    control::StopSignal,
+    transfer::{TransferObserver, report},
 };
 
 const DOWNLOAD_WRITE_BUF: usize = 1024 * 1024;
@@ -45,86 +46,105 @@ pub(crate) async fn download(
 
     #[cfg(unix)]
     {
-        // Speculative first-stripe GET eliminates the serial HEAD RTT for ALL file sizes:
-        // - <= 2 MiB: completes in 1 HTTP request / 1 RTT total!
-        // - > 2 MiB: discovers size/ETag/SHA-256 from 206 headers while stripe 0 is already
-        //   streaming, and immediately fans out parallel workers for stripes 1..N!
-        let first_permit = permits
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| FfiError::Cancelled)?;
-        let first_range = format!("bytes=0-{}", FIRST_STRIPE_BYTES - 1);
-        match client.download(remote, Some(&first_range)).await {
-            Ok(resp) if resp.status().as_u16() == 206 => {
-                if let Some((start, end_incl, total)) = parse_content_range(&resp)
-                    && start == 0
-                {
-                    let first_end = end_incl.saturating_add(1);
-                    if first_end >= total {
-                        return stream_response_to_file(resp, total, dest, observer.as_deref())
-                            .await;
-                    }
-                    if let (Some(etag), Some(sha256)) = (
-                        header_non_empty(&resp, "etag"),
-                        header_non_empty(&resp, "x-content-sha256"),
-                    ) {
-                        let meta = ParallelMeta {
-                            size: total,
-                            first_end,
-                            etag,
-                            sha256,
-                        };
-                        match download_parallel_striped(
-                            client,
-                            remote,
-                            dest,
-                            (resp, first_permit),
-                            &meta,
-                            observer.clone(),
-                            permits,
-                        )
-                        .await
-                        {
-                            Ok(()) => return Ok(()),
-                            Err(ParallelOutcome::Mutated) => {
-                                // File changed mid-download (`If-Range` triggered); fall through to atomic single-stream.
-                            }
-                            Err(ParallelOutcome::Error(err)) => return Err(err),
-                        }
-                    }
-                }
-            }
-            Ok(resp) if resp.status().as_u16() == 200 => {
-                let total = resp.content_length().unwrap_or(0);
-                return stream_response_to_file(resp, total, dest, observer.as_deref()).await;
-            }
-            Ok(_) => {}
-            Err(ClientError::Api { status, .. } | ClientError::UnexpectedStatus(status))
-                if status.as_u16() == 416 =>
-            {
-                // 0-byte empty file: fall through to standard GET below.
-            }
-            Err(err) => return Err(err.into()),
+        let state = Arc::new(DownloadState::new(observer.clone()));
+        let ranged = download_ranged(client, remote, dest, permits, &state);
+        if state.watch(ranged).await? {
+            return Ok(());
         }
     }
 
-    let _permit = permits
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| FfiError::Cancelled)?;
-    let response = client.download(remote, None).await?;
-    let total = response.content_length().unwrap_or(0);
-    stream_response_to_file(response, total, dest, observer.as_deref()).await
+    let state = DownloadState::new(observer);
+    let whole = async {
+        let _permit = state.stop.acquire(permits).await?;
+        let response = client.download(remote, None).await?;
+        let total = response.content_length().unwrap_or(0);
+        stream_response_to_file(response, total, dest, &state).await
+    };
+    let done = state.watch(state.stop.guard(whole)).await?;
+    done.ok_or(FfiError::Cancelled)
+}
+
+/// Returns false when the file has to be fetched with a plain GET instead.
+#[cfg(unix)]
+async fn download_ranged(
+    client: &TailDriveClient,
+    remote: &str,
+    dest: &Path,
+    permits: &Arc<Semaphore>,
+    state: &Arc<DownloadState>,
+) -> Result<bool, FfiError> {
+    // Speculative first-stripe GET eliminates the serial HEAD RTT for ALL file sizes:
+    // - <= 2 MiB: completes in 1 HTTP request / 1 RTT total!
+    // - > 2 MiB: discovers size/ETag/SHA-256 from 206 headers while stripe 0 is already
+    //   streaming, and immediately fans out parallel workers for stripes 1..N!
+    let Some(first_permit) = state.stop.acquire(permits).await? else {
+        return Ok(false);
+    };
+    let first_range = format!("bytes=0-{}", FIRST_STRIPE_BYTES - 1);
+    let first = state
+        .stop
+        .guard(async { Ok(client.download(remote, Some(&first_range)).await) });
+    let resp = match first.await? {
+        Some(Ok(resp)) => resp,
+        // 0-byte empty file: a plain GET handles it.
+        Some(Err(ClientError::Api { status, .. } | ClientError::UnexpectedStatus(status)))
+            if status.as_u16() == 416 =>
+        {
+            return Ok(false);
+        }
+        Some(Err(err)) => return Err(err.into()),
+        None => return Ok(false),
+    };
+    let total = match resp.status().as_u16() {
+        200 => resp.content_length().unwrap_or(0),
+        206 => match parse_content_range(&resp) {
+            Some((0, end_incl, total)) if end_incl.saturating_add(1) >= total => total,
+            Some((0, end_incl, total)) => {
+                let (Some(etag), Some(sha256)) = (
+                    header_non_empty(&resp, "etag"),
+                    header_non_empty(&resp, "x-content-sha256"),
+                ) else {
+                    return Ok(false);
+                };
+                let meta = ParallelMeta {
+                    size: total,
+                    first_end: end_incl.saturating_add(1),
+                    etag,
+                    sha256,
+                };
+                let first_stripe = (resp, first_permit);
+                return match download_parallel_striped(
+                    client,
+                    remote,
+                    dest,
+                    first_stripe,
+                    &meta,
+                    permits,
+                    state,
+                )
+                .await
+                {
+                    Ok(()) => Ok(true),
+                    // Changed mid-download (`If-Range` triggered): use the atomic single stream.
+                    Err(ParallelOutcome::Mutated) => Ok(false),
+                    Err(ParallelOutcome::Error(err)) => Err(err),
+                };
+            }
+            _ => return Ok(false),
+        },
+        _ => return Ok(false),
+    };
+    let streamed = stream_response_to_file(resp, total, dest, state);
+    Ok(state.stop.guard(streamed).await?.is_some())
 }
 
 async fn stream_response_to_file(
     response: Response,
     total: u64,
     dest: &Path,
-    observer: Option<&dyn TransferObserver>,
+    state: &DownloadState,
 ) -> Result<(), FfiError> {
+    state.total.store(total, Ordering::Relaxed);
     let expected_hash =
         header_non_empty(&response, "x-content-sha256").ok_or_else(|| FfiError::Integrity {
             message: "download has no SHA-256 checksum".into(),
@@ -137,13 +157,11 @@ async fn stream_response_to_file(
     let mut writer = BufWriter::with_capacity(DOWNLOAD_WRITE_BUF, File::from_std(file));
     let mut stream = response.bytes_stream();
     let mut sha256 = Sha256Hasher::new();
-    let mut received = 0_u64;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(ClientError::from)?;
         writer.write_all(&chunk).await?;
         sha256.update(&chunk);
-        received += chunk.len() as u64;
-        report(observer, received, total)?;
+        state.advance(chunk.len() as u64)?;
     }
     if sha256.finish() != expected_hash {
         return Err(FfiError::Integrity {
@@ -151,7 +169,7 @@ async fn stream_response_to_file(
         });
     }
     writer.flush().await?;
-    report(observer, received, total)?;
+    state.advance(0)?;
     temp_path.persist(dest).map_err(|error| error.error)?;
     Ok(())
 }
@@ -218,32 +236,52 @@ enum HashSlice {
     OnDisk { offset: u64, len: usize },
 }
 
-#[cfg(unix)]
 struct DownloadState {
-    total: u64,
+    total: AtomicU64,
     received: AtomicU64,
-    cancelled: AtomicBool,
-    aborted: AtomicBool,
+    #[cfg(unix)]
     mutated: AtomicBool,
-    stop_notify: Notify,
+    stop: StopSignal,
     observer: Option<Arc<dyn TransferObserver>>,
 }
 
-#[cfg(unix)]
 impl DownloadState {
-    fn abort(&self) {
-        self.aborted.store(true, Ordering::Release);
-        self.stop_notify.notify_waiters();
+    fn new(observer: Option<Arc<dyn TransferObserver>>) -> Self {
+        Self {
+            total: AtomicU64::new(0),
+            received: AtomicU64::new(0),
+            #[cfg(unix)]
+            mutated: AtomicBool::new(false),
+            stop: StopSignal::default(),
+            observer,
+        }
     }
 
-    fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-        self.stop_notify.notify_waiters();
+    /// Counts received bytes and asks the observer whether to go on.
+    fn advance(&self, bytes: u64) -> Result<(), FfiError> {
+        self.received.fetch_add(bytes, Ordering::Relaxed);
+        let (received, total) = self.progress();
+        report(self.observer.as_deref(), received, total).inspect_err(|_| self.stop.cancel())
     }
 
+    /// Received and total bytes. The total is zero until the server has sent it.
+    fn progress(&self) -> (u64, u64) {
+        let received = self.received.load(Ordering::Relaxed);
+        match self.total.load(Ordering::Relaxed) {
+            0 => (received, 0),
+            total => (received.min(total), total),
+        }
+    }
+
+    async fn watch<T>(&self, work: impl Future<Output = T>) -> T {
+        let observer = self.observer.as_deref();
+        self.stop.watch(observer, || self.progress(), work).await
+    }
+
+    #[cfg(unix)]
     fn mark_mutated(&self) {
         self.mutated.store(true, Ordering::Release);
-        self.abort();
+        self.stop.abort();
     }
 }
 
@@ -257,9 +295,10 @@ async fn download_parallel_striped(
     dest: &Path,
     first_stripe: (Response, OwnedSemaphorePermit),
     meta: &ParallelMeta,
-    observer: Option<Arc<dyn TransferObserver>>,
     permits: &Arc<Semaphore>,
+    state: &Arc<DownloadState>,
 ) -> Result<(), ParallelOutcome> {
+    state.total.store(meta.size, Ordering::Relaxed);
     let dir = dest
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -277,15 +316,6 @@ async fn download_parallel_striped(
     let stripes = Arc::new(stripes);
     // Stripe 0 is already open in `first_stripe`; remaining workers steal starting at index 1.
     let next_idx = Arc::new(AtomicUsize::new(1));
-    let state = Arc::new(DownloadState {
-        total: meta.size,
-        received: AtomicU64::new(0),
-        cancelled: AtomicBool::new(false),
-        aborted: AtomicBool::new(false),
-        mutated: AtomicBool::new(false),
-        stop_notify: Notify::new(),
-        observer,
-    });
 
     // Dedicated pipelined writer -> ordered streaming hasher:
     // HTTP workers never wait on disk `pwrite` before fetching the next stripe; a single
@@ -378,31 +408,30 @@ async fn download_parallel_striped(
         handles.push(tokio::spawn(async move {
             if let Some((resp, first_permit)) = first {
                 let (start, end) = stripes[0];
-                let res = fetch_and_drain_stripe(&client, &remote, &etag, start, end, Some(resp), &state).await;
+                let fetch = fetch_and_drain_stripe(&client, &remote, &etag, start, end, Some(resp), &state);
+                let res = state.stop.guard(fetch).await;
                 drop(first_permit);
-                let Some(bytes) = res.inspect_err(|_| state.abort())? else { return Ok(()); };
+                let Some(bytes) = res.inspect_err(|_| state.stop.abort())?.flatten() else { return Ok(()); };
                 if write_tx.send((0, start, bytes)).await.is_err() {
-                    state.abort();
+                    state.stop.abort();
                     return Err(FfiError::Io { message: "download disk writer closed".into() });
                 }
             }
 
             loop {
-                if state.cancelled.load(Ordering::Acquire) { return Err(FfiError::Cancelled); }
-                if state.aborted.load(Ordering::Acquire) || next_idx.load(Ordering::Relaxed) >= stripes.len() {
+                if state.stop.should_stop()? || next_idx.load(Ordering::Relaxed) >= stripes.len() {
                     return Ok(());
                 }
-                let Some(stripe_permit) = acquire_transfer_permit(
-                    &permits, &state.cancelled, Some(&state.aborted), &state.stop_notify,
-                ).await? else { return Ok(()); };
+                let Some(stripe_permit) = state.stop.acquire(&permits).await? else { return Ok(()); };
                 let idx = next_idx.fetch_add(1, Ordering::Relaxed);
                 if idx >= stripes.len() { return Ok(()); }
                 let (start, end) = stripes[idx];
-                let res = fetch_and_drain_stripe(&client, &remote, &etag, start, end, None, &state).await;
+                let fetch = fetch_and_drain_stripe(&client, &remote, &etag, start, end, None, &state);
+                let res = state.stop.guard(fetch).await;
                 drop(stripe_permit);
-                let Some(bytes) = res.inspect_err(|_| state.abort())? else { return Ok(()); };
+                let Some(bytes) = res.inspect_err(|_| state.stop.abort())?.flatten() else { return Ok(()); };
                 if write_tx.send((idx, start, bytes)).await.is_err() {
-                    state.abort();
+                    state.stop.abort();
                     return Err(FfiError::Io { message: "download disk writer closed".into() });
                 }
             }
@@ -481,8 +510,6 @@ async fn fetch_and_drain_stripe(
     let expected_len = (end - start) as usize;
     let mut attempt = 0usize;
     loop {
-        if state.cancelled.load(Ordering::Acquire) { return Err(FfiError::Cancelled); }
-        if state.aborted.load(Ordering::Acquire) { return Ok(None); }
         let resp = match initial.take() {
             Some(resp) => Ok(resp),
             None => client.download_if_range(remote, &range_hdr, etag).await.map_err(FfiError::from),
@@ -503,10 +530,7 @@ async fn fetch_and_drain_stripe(
             {
                 let delay = RETRY_BACKOFF[attempt];
                 attempt += 1;
-                tokio::select! {
-                    _ = tokio::time::sleep(delay) => {}
-                    _ = state.stop_notify.notified() => {}
-                }
+                tokio::time::sleep(delay).await;
             }
             Err(err) => return Err(err),
         }
@@ -537,11 +561,7 @@ async fn drain_stripe(
         let len = chunk.len() as u64;
         buf.extend_from_slice(&chunk);
         attempt_received += len;
-        let done = state.received.fetch_add(len, Ordering::Relaxed) + len;
-        if state.observer.as_deref().is_some_and(|obs| !obs.progress(done.min(state.total), state.total)) {
-            state.cancel();
-            return Err(FfiError::Cancelled);
-        }
+        state.advance(len)?;
     }
     if buf.len() != expected_len {
         return Err(FfiError::Integrity { message: "partial download stripe length mismatch".into() });
