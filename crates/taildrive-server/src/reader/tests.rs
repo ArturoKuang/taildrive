@@ -894,3 +894,22 @@ async fn stale_range_from_zero_preserves_reader_progress() {
     assert_eq!(done.status(), StatusCode::CREATED);
     srv.stop().await;
 }
+
+#[tokio::test]
+async fn reader_recovery_retries_valid_bytes_after_publish_error() {
+    let srv = fresh().await;
+    let cred = srv.pair("reader", "macos").await;
+    let data = b"book";
+    let hex = sha(data);
+    let dest = srv.dir.path().join("blobs/reader/sha256").join(&hex);
+    // A directory occupying the destination simulates a backend failure.
+    std::fs::create_dir_all(&dest).unwrap();
+    assert_eq!(put(&srv, &cred, &hex, data.to_vec(), None).await.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let srv = start(srv.stop().await, |_| {}).await;
+    assert!(srv.app.state.reader.blobs.part_exists(&hex).await);
+    std::fs::remove_dir(&dest).unwrap();
+    let srv = start(srv.stop().await, |_| {}).await;
+    assert_eq!(head(&srv, &cred, &hex).await.0, StatusCode::OK);
+    assert_eq!(std::fs::read(dest).unwrap(), data);
+    srv.stop().await;
+}

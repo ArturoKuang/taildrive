@@ -3,7 +3,7 @@
 //! resume by offset, and are SHA-256 verified before they are published.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::Read,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -92,18 +92,25 @@ impl Blobs {
         fs::create_dir_all(&self.uploads_dir).await?;
         let uploads = store.run(|conn, _| Ok(store::uploads(conn)?)).await?;
         let now = store.clock.now().unix_timestamp();
-        let mut known = Vec::new();
+        let mut known = HashSet::new();
         for (sha, total, started_at) in uploads {
-            let len = fs::metadata(self.part(&sha)).await.map(|m| m.len()).ok();
-            let stale = now - started_at > STALE_UPLOAD.as_secs() as i64;
-            match len {
-                Some(len) if len == total && !stale => {
-                    if self.finish(store, &sha, total).await.is_err() {
-                        tracing::warn!(%sha, "discarded a complete upload whose hash did not match");
-                    }
+            if now - started_at > STALE_UPLOAD.as_secs() as i64 {
+                self.discard(store, &sha).await?;
+                continue;
+            }
+            let len = match fs::metadata(self.part(&sha)).await {
+                Ok(meta) => meta.len(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    self.discard(store, &sha).await?;
+                    continue;
                 }
-                Some(_) if !stale => known.push(format!("{sha}.part")),
-                _ => self.discard(store, &sha).await?,
+                Err(error) => return Err(error.into()),
+            };
+            // A tracked file is never an orphan. finish discards bad hashes
+            // itself, but a read or backend error must leave the part for retry.
+            known.insert(format!("{sha}.part"));
+            if len == total && let Err(error) = self.finish(store, &sha, total).await {
+                tracing::warn!(%sha, code = error.code, "could not finish Reader upload during recovery");
             }
         }
         let mut dir = fs::read_dir(&self.uploads_dir).await?;
@@ -155,12 +162,22 @@ impl Blobs {
         }
         let key = object_key(sha);
         self.storage.publish(&key, &path).await?;
-        // local-fs renames the file away; other backends copy it, so drop the spool copy.
-        let _ = fs::remove_file(&path).await;
         let sha = sha.to_owned();
         store
-            .run(move |conn, store| Ok(store::insert_blob(conn, &sha, total, &key, store.clock.now())?))
-            .await
+            .run(move |conn, store| {
+                let tx = conn.transaction()?;
+                store::insert_blob(&tx, &sha, total, &key, store.clock.now())?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await?;
+        // Only drop a copied spool file after the metadata is durable.
+        if let Err(error) = fs::remove_file(&path).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%error, "could not remove published Reader staging file");
+        }
+        Ok(())
     }
 
     pub(crate) async fn head(&self, store: &Store, sha: String) -> SyncResult<Response> {
