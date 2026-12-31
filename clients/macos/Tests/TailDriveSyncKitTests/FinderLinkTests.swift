@@ -84,16 +84,11 @@ final class FinderLinkTests: XCTestCase {
     }
 
     func testPublishedFolderCanChangeAndUnusableValuesAreRejected() throws {
-        let domain = "com.taildrive.tests.finder.\(UUID().uuidString)"
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        // A path keeps the test's preferences out of the user's Preferences folder.
+        let domain = root.appendingPathComponent("finder").path
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer {
-            for key in ["TailDriveSyncFolder", "TailDriveLinkSecret"] {
-                CFPreferencesSetAppValue(key as CFString, nil, domain as CFString)
-            }
-            CFPreferencesAppSynchronize(domain as CFString)
-            try? FileManager.default.removeItem(at: root)
-        }
+        defer { try? FileManager.default.removeItem(at: root) }
         XCTAssertNil(FinderBridge.folder(domain: domain))
         XCTAssertNil(FinderBridge.secret(domain: domain))
 
