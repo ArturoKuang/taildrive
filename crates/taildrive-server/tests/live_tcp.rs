@@ -2027,7 +2027,7 @@ async fn conditional_folder_delete_keeps_the_file_that_replaced_it() {
     client.delete_file("Notes", false).await.unwrap();
     put(&client, "Notes", b"now a file").await;
 
-    let lost = delete_if_match(&server, "Notes", &seen.id)
+    let lost = delete_if_match(&server, "Notes", &format!("\"{}\"", seen.id))
         .send()
         .await
         .unwrap();
@@ -2035,11 +2035,123 @@ async fn conditional_folder_delete_keeps_the_file_that_replaced_it() {
     assert_eq!(read(&client, "Notes").await, "now a file");
 
     let folder = client.create_folder("Empty").await.unwrap();
-    let done = delete_if_match(&server, "Empty", &folder.id)
+    let done = delete_if_match(&server, "Empty", &format!("\"{}\"", folder.id))
         .send()
         .await
         .unwrap();
     assert_eq!(done.status(), StatusCode::OK);
+    server.stop().await;
+}
+
+/// A condition the server cannot read is refused. It never becomes an unconditional write.
+#[tokio::test]
+async fn malformed_preconditions_are_refused_and_change_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(config(&dir, 1000), None).await;
+    let client = server.typed();
+    let item = put(&client, "note.md", b"v1").await.item;
+    let sha = item.sha256.clone().unwrap();
+    let body = Bytes::from_static(b"must not land");
+    let session = client
+        .init_upload(&InitUploadRequest {
+            path: "note.md".to_owned(),
+            size_bytes: body.len() as u64,
+            mime: None,
+            part_size: None,
+        })
+        .await
+        .unwrap();
+    client
+        .put_part(&session.upload_id, 1, UploadBody::from_bytes(body.clone()))
+        .await
+        .unwrap();
+    let complete = format!("/v1/uploads/{}/complete", session.upload_id);
+    let write = |method: &str, name: &str, values: &[&[u8]]| {
+        let request = match method {
+            "PUT" => server.http.put(server.url("/v1/files")).body(body.clone()),
+            "DELETE" => server.http.delete(server.url("/v1/files")),
+            _ => server.http.post(server.url(&complete)),
+        };
+        let request = request
+            .bearer_auth(TOKEN)
+            .query(&[("path", "note.md")])
+            .header("x-content-sha256", sha256_hex(&body));
+        let request = values
+            .iter()
+            .fold(request, |request, value| request.header(name, *value));
+        async move { request.send().await.unwrap() }
+    };
+
+    let half_open = format!("\"{sha}");
+    let weak_bare = format!("W/{sha}");
+    let malformed: &[&[&[u8]]] = &[
+        &[b""],
+        &[b" "],
+        &[b","],
+        &[b"\"\""],
+        &[b"\"other\","],
+        &[b"\"other\",,\"more\""],
+        &[b"\"other\" \"more\""],
+        &[b"\"a b\""],
+        &[b"*, \"other\""],
+        &[b"\"other\", *"],
+        &[b"W/*"],
+        &[b"w/\"other\""],
+        &[b"other"],
+        &[b"true"],
+        &[b"\"caf\xc3\xa9\""],
+        &[half_open.as_bytes()],
+        &[weak_bare.as_bytes()],
+        // Repeated headers are one list.
+        &[b"\"other\"", b"*"],
+        &[b"\"other\"", b""],
+        &[b"*", b"*"],
+    ];
+    for name in ["if-match", "if-none-match"] {
+        for values in malformed {
+            for method in ["PUT", "DELETE", "complete"] {
+                let response = write(method, name, values).await;
+                let shown: Vec<_> = values.iter().map(|v| String::from_utf8_lossy(v)).collect();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::BAD_REQUEST,
+                    "{method} {name}: {shown:?}"
+                );
+                assert_error(response, StatusCode::BAD_REQUEST, "ERR_BAD_REQUEST").await;
+                assert_eq!(read(&client, "note.md").await, "v1");
+            }
+        }
+    }
+
+    // Valid conditions that must refuse the write.
+    let strong = format!("\"{sha}\"");
+    let weak = format!("W/{strong}");
+    let upper = format!("\"{}\"", sha.to_uppercase());
+    let refused: &[(&str, &[&[u8]])] = &[
+        ("if-none-match", &[weak.as_bytes()]),
+        ("if-none-match", &[b"\"other\"", strong.as_bytes()]),
+        ("if-none-match", &[b"\"a,b\", W/\"c\"", weak.as_bytes()]),
+        ("if-none-match", &[sha.as_bytes()]),
+        ("if-none-match", &[upper.as_bytes()]),
+        // If-Match uses the strong comparison.
+        ("if-match", &[weak.as_bytes()]),
+        ("if-match", &[b"\"other\"", b"\"more\""]),
+    ];
+    for (name, values) in refused {
+        for method in ["PUT", "DELETE", "complete"] {
+            let response = write(method, name, values).await;
+            assert_error(response, StatusCode::CONFLICT, "ERR_CONFLICT").await;
+            assert_eq!(read(&client, "note.md").await, "v1", "{method} {name}");
+        }
+    }
+
+    // The current version may be anywhere in the list. Older clients may send the bare SHA-256.
+    let done = write("PUT", "if-match", &[b"\"other\"", strong.as_bytes()]).await;
+    assert_eq!(done.status(), StatusCode::OK);
+    let current = sha256_hex(&body);
+    let done = write("DELETE", "if-match", &[current.as_bytes()]).await;
+    assert_eq!(done.status(), StatusCode::OK);
+    client.abort_upload(&session.upload_id).await.unwrap();
     server.stop().await;
 }
 

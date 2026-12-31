@@ -503,7 +503,7 @@ fn read_json<T>(payload: Result<Json<T>, JsonRejection>) -> ApiResult<T> {
     })
 }
 
-pub(crate) fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> ApiResult<Option<&'a str>> {
+fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> ApiResult<Option<&'a str>> {
     headers
         .get(name)
         .map(|header| {
