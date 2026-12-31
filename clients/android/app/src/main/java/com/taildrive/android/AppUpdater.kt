@@ -94,7 +94,13 @@ internal sealed interface UpdatePhase {
     }
     data class ReadyToInstall(val release: AppUpdateRelease, val apkFile: File) : UpdatePhase
     data class NeedsInstallPermission(val release: AppUpdateRelease, val apkFile: File) : UpdatePhase
-    data class Error(val message: String, val release: AppUpdateRelease? = null) : UpdatePhase
+
+    /** [release] can be retried. [rejected] can never be installed on this device, so it is only explained. */
+    data class Error(
+        val message: String,
+        val release: AppUpdateRelease? = null,
+        val rejected: AppUpdateRelease? = null,
+    ) : UpdatePhase
 }
 
 internal data class UpdateState(
@@ -127,7 +133,9 @@ internal data class UpdateState(
             is UpdatePhase.Downloading -> true
             is UpdatePhase.ReadyToInstall -> dismissedBuildNumber != current.release.buildNumber
             is UpdatePhase.NeedsInstallPermission -> dismissedBuildNumber != current.release.buildNumber
-            is UpdatePhase.Error -> current.release != null && dismissedBuildNumber != current.release.buildNumber
+            is UpdatePhase.Error -> (current.rejected ?: current.release).let {
+                it != null && dismissedBuildNumber != it.buildNumber
+            }
             UpdatePhase.Idle, UpdatePhase.Checking, UpdatePhase.UpToDate -> false
         }
 
@@ -144,6 +152,10 @@ internal sealed interface UpdateInstallAction {
 @Serializable
 internal data class PendingInstall(val release: AppUpdateRelease, val awaitingPermission: Boolean)
 
+/** A download that failed the package check. The same file would fail again, so it is not offered again. */
+@Serializable
+internal data class RejectedApk(val sha256: String, val message: String)
+
 internal interface UpdatePreferences {
     var autoCheckEnabled: Boolean
     var lastCheckedAtMs: Long
@@ -152,6 +164,7 @@ internal interface UpdatePreferences {
 
     /** After a restart this is looked up again rather than shown from memory. */
     var newestSeen: AppUpdateRelease?
+    var rejectedApk: RejectedApk?
 }
 
 internal class SharedPrefsUpdateStore(context: Context) : UpdatePreferences {
@@ -193,7 +206,16 @@ internal class SharedPrefsUpdateStore(context: Context) : UpdatePreferences {
             prefs.edit().putString(KEY_NEWEST_SEEN, value?.let { driveJson.encodeToString(it) }).apply()
         }
 
+    override var rejectedApk: RejectedApk?
+        get() = prefs.getString(KEY_REJECTED_APK, null)?.let { json ->
+            runCatching { driveJson.decodeFromString<RejectedApk>(json) }.getOrNull()
+        }
+        set(value) {
+            prefs.edit().putString(KEY_REJECTED_APK, value?.let { driveJson.encodeToString(it) }).apply()
+        }
+
     private companion object {
+        const val KEY_REJECTED_APK = "rejected_apk"
         const val KEY_NEWEST_SEEN = "newest_seen"
         const val KEY_AUTO_CHECK = "auto_check_enabled"
         const val KEY_LAST_CHECKED_AT = "last_checked_at_ms"
@@ -518,7 +540,10 @@ internal class AppUpdateController(
     private fun UpdateState.withNewestSeen() = copy(
         newestSeen = when (phase) {
             UpdatePhase.Idle, UpdatePhase.UpToDate -> null
-            else -> listOfNotNull(newestSeen, availableRelease).maxByOrNull { it.buildNumber }
+            // A file that can't be installed must not count as a newer release to wait for.
+            else -> listOfNotNull(newestSeen, availableRelease)
+                .filter { it.sha256 != (phase as? UpdatePhase.Error)?.rejected?.sha256 }
+                .maxByOrNull { it.buildNumber }
         },
     )
 
@@ -529,7 +554,8 @@ internal class AppUpdateController(
             // An older download is outdated from here on. Only its successor may be offered.
             is UpdatePhase.Available, UpdatePhase.Idle, UpdatePhase.UpToDate -> prefs.pendingInstall = null
             // Passing states: whatever was saved before is still right.
-            UpdatePhase.Checking, is UpdatePhase.Downloading, is UpdatePhase.Error -> Unit
+            is UpdatePhase.Error -> if (phase.rejected != null && phase.release == null) prefs.pendingInstall = null
+            UpdatePhase.Checking, is UpdatePhase.Downloading -> Unit
         }
     }
 
@@ -564,10 +590,9 @@ internal class AppUpdateController(
         val isNewer = if (build.isDev) release.commitSha != build.commitSha else release.buildNumber > build.buildNumber
         val staged = if (isNewer) checkStagedApk(release) else StagedApk.Missing
         if (mutable.value.phase != UpdatePhase.Idle) return
-        if (staged !is StagedApk.Ready) prefs.pendingInstall = null
         when {
-            !isNewer -> Unit
-            staged !is StagedApk.Ready -> transition { it.copy(phase = UpdatePhase.Available(release)) }
+            // Nothing is offered from memory. If the file is gone, the check that follows finds the release again.
+            staged !is StagedApk.Ready -> prefs.pendingInstall = null
             !pending.awaitingPermission ->
                 transition { it.copy(phase = UpdatePhase.ReadyToInstall(release, staged.file)) }
             // The app was stopped while the user was granting the permission: carry on.
@@ -675,9 +700,23 @@ internal class AppUpdateController(
                         }
                     }
                     is UpdateCheckOutcome.Available -> {
-                        val staged = withContext(ioDispatcher) {
-                            (checkStagedApk(outcome.release) as? StagedApk.Ready)?.file
+                        val found = checkStagedApk(outcome.release)
+                        if (found is StagedApk.Rejected) {
+                            val usable = knownRelease?.takeIf { it.sha256 != outcome.release.sha256 }
+                            transition {
+                                when {
+                                    it.phase != startPhase -> it
+                                    manual -> it.copy(
+                                        phase = UpdatePhase.Error(found.message, usable, outcome.release),
+                                        dismissedBuildNumber = null,
+                                    )
+                                    knownRelease != null && usable == null -> it.copy(phase = UpdatePhase.Idle)
+                                    else -> it
+                                }
+                            }
+                            return@launch
                         }
+                        val staged = (found as? StagedApk.Ready)?.file
                         // With the server away GitHub may only have an older release. Keep a newer download.
                         val newerDownload = knownRelease?.takeIf { it.buildNumber > outcome.release.buildNumber }
                             ?.let { (checkStagedApk(it) as? StagedApk.Ready)?.file }
@@ -806,7 +845,7 @@ internal class AppUpdateController(
                 actions.trySend(UpdateInstallAction.InstallApk(release, staged.file))
             }
             is StagedApk.Rejected ->
-                transition { it.copy(phase = UpdatePhase.Error(staged.message, release)) }
+                transition { it.copy(phase = UpdatePhase.Error(staged.message, rejected = release)) }
             StagedApk.Missing -> transition { it.copy(phase = UpdatePhase.Available(release)) }
         }
     }
@@ -814,13 +853,17 @@ internal class AppUpdateController(
     /** Every APK passes these checks right before it is offered to the installer. */
     private suspend fun checkStagedApk(release: AppUpdateRelease): StagedApk = withContext(ioDispatcher) {
         val file = stagedApkFile(cacheRoot, release)
+        val rejected = prefs.rejectedApk?.takeIf { it.sha256.equals(release.sha256, ignoreCase = true) }
         if (!isAbiSupported()) {
             StagedApk.Rejected("This release requires an arm64-v8a Android device.")
+        } else if (rejected != null) {
+            StagedApk.Rejected(rejected.message)
         } else if (!isVerifiedStagedApk(file, release)) {
             StagedApk.Missing
         } else {
             validateApk(file)?.let { problem ->
                 file.delete()
+                prefs.rejectedApk = RejectedApk(release.sha256, problem)
                 StagedApk.Rejected(problem)
             } ?: StagedApk.Ready(file)
         }
@@ -894,7 +937,9 @@ internal class AppUpdateController(
     }
 
     fun dismissBanner() {
-        val buildNumber = mutable.value.availableRelease?.buildNumber ?: return
+        val current = mutable.value
+        val shown = (current.phase as? UpdatePhase.Error)?.rejected ?: current.availableRelease
+        val buildNumber = shown?.buildNumber ?: return
         prefs.dismissedBuildNumber = buildNumber
         mutable.update { it.copy(dismissedBuildNumber = buildNumber) }
     }

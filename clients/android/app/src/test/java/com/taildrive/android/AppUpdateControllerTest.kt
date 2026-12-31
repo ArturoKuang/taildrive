@@ -29,6 +29,7 @@ class AppUpdateControllerTest {
     private val fromServer = release(49L, "https://home.example.ts.net/v1/updates/artifacts/app.apk")
     private val fromGithub = release(49L, "https://github.com/example/releases/app.apk")
 
+    private val brokenNewer = release(50L, "https://github.com/example/releases/broken.apk").copy(sha256 = "b".repeat(64))
     private val newer = release(50L, "https://home.example.ts.net/v1/updates/artifacts/new.apk")
 
     // The download address is resolved again.
@@ -123,6 +124,19 @@ class AppUpdateControllerTest {
         assertEquals(UpdatePhase.Idle, phase)
         assertNull(nextAction())
         assertNull(prefs.pendingInstall)
+    }
+
+    @Test fun rejectedNewerReleaseLeavesAnInstallableDownloadAlone() = harness {
+        find(fromGithub)
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        prefs.rejectedApk = RejectedApk(brokenNewer.sha256, "wrong package")
+        checkHandler = { available(brokenNewer) }
+        controller.checkForUpdates(manual = false, connection = null, network = NetworkState.Disconnected)
+        assertEquals(UpdatePhase.ReadyToInstall(fromGithub, staged(fromGithub)), phase)
+        check()
+        assertEquals(UpdatePhase.Error("wrong package", fromGithub, brokenNewer), phase)
+        restartApp()
+        assertEquals(UpdatePhase.ReadyToInstall(fromGithub, staged(fromGithub)), phase)
     }
 
     private suspend fun Harness.downloadAndAskForPermission() {
@@ -266,12 +280,10 @@ class AppUpdateControllerTest {
     @Test fun cachedApkOfAnotherPackageIsRejected() = harness {
         stage(fromGithub)
         apkProblem = "wrong package"
-        find(fromGithub)
-        assertEquals(UpdatePhase.Available(fromGithub), phase)
         controller.markInstallPermissionRequired(fromGithub, stage(fromGithub))
         controller.onInstallPermissionResult(granted = true)
         assertNull(nextAction())
-        assertEquals(UpdatePhase.Error("wrong package", fromGithub), phase)
+        assertEquals(UpdatePhase.Error("wrong package", rejected = fromGithub), phase)
     }
 
     @Test fun cachedApkIsNotInstalledOnAnUnsupportedDevice() = harness {
@@ -332,6 +344,53 @@ class AppUpdateControllerTest {
         assertEquals(UpdatePhase.ReadyToInstall(newer, staged(newer)), phase)
         restartApp()
         assertEquals(UpdatePhase.ReadyToInstall(newer, staged(newer)), phase)
+    }
+
+    // A saved download that can no longer be installed is not offered unchecked.
+
+    @Test fun expiredDownloadIsNotOfferedUntilACheckFindsItAgain() = harness {
+        find(fromGithub)
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        staged(fromGithub).delete()
+        prefs.autoCheckEnabled = false
+        restartApp()
+        assertEquals(UpdatePhase.Idle, phase)
+        assertNull(prefs.pendingInstall)
+        prefs.autoCheckEnabled = true
+        prefs.pendingInstall = PendingInstall(fromGithub, awaitingPermission = false)
+        restartApp()
+        assertEquals("the normal check runs at once", UpdatePhase.Available(fromGithub), phase)
+    }
+
+    @Test fun rejectedDownloadIsNotOfferedAgain() = harness {
+        find(fromGithub)
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        nextAction()
+        apkProblem = "wrong package"
+        restartApp()
+        assertEquals(UpdatePhase.Idle, phase)
+        restartApp()
+        assertEquals(UpdatePhase.Idle, phase)
+        check()
+        assertEquals("wrong package", (phase as UpdatePhase.Error).message)
+        assertNull(controller.state.value.availableRelease)
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        assertEquals(1, downloads.size)
+        apkProblem = null
+        val newer = newer.copy(sha256 = "c".repeat(64))
+        find(newer)
+        assertEquals(UpdatePhase.Available(newer), phase)
+    }
+
+    @Test fun rejectedFreshDownloadShowsWhyAndCannotBeRetried() = harness {
+        find(fromGithub)
+        apkProblem = "wrong package"
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        assertEquals("wrong package", (phase as UpdatePhase.Error).message)
+        assertNull(controller.state.value.availableRelease)
+        assertTrue(controller.state.value.hasUndismissedBanner)
+        controller.dismissBanner()
+        assertFalse(controller.state.value.hasUndismissedBanner)
     }
 
     // A check never disturbs a running install or download.
@@ -495,5 +554,6 @@ class AppUpdateControllerTest {
         override var dismissedBuildNumber: Long? = null
         override var pendingInstall: PendingInstall? = null
         override var newestSeen: AppUpdateRelease? = null
+        override var rejectedApk: RejectedApk? = null
     }
 }

@@ -608,6 +608,7 @@ class AppUpdaterTest {
         override var dismissedBuildNumber: Long? = null
         override var pendingInstall: PendingInstall? = null
         override var newestSeen: AppUpdateRelease? = null
+        override var rejectedApk: RejectedApk? = null
     }
 
     private class FakeUpdateBackend(
