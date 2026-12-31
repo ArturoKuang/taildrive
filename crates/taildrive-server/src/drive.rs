@@ -1,3 +1,6 @@
+mod rollback;
+
+use rollback::BlobRollback;
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
@@ -461,7 +464,7 @@ impl Drive {
         let key = format!("{}/{}", &hash[..2], db::id("b"));
         self.tasks
             .spawn(async move {
-                let mut guard = BlobRollback { drive: drive.clone(), key: Some(key.clone()) };
+                let mut guard = BlobRollback::arm(drive.clone(), &key).await?;
                 let result = async {
                     drive.storage.publish(&key, staged.path()).await?;
                     staged.remove().await;
@@ -474,6 +477,7 @@ impl Drive {
                         .run(move |conn| {
                             let tx = conn.transaction()?;
                             let value = commit(&tx, &key, reserved.quota)?;
+                            BlobRollback::forget(&tx, &key)?;
                             tx.commit()?;
                             Ok(value)
                         })
@@ -481,7 +485,7 @@ impl Drive {
                     if let Some(path) = &invalidate_path {
                         drive.meta_cache.invalidate_path(path);
                     }
-                    guard.key = None;
+                    guard.disarm();
                     drop(reservation);
                     Ok((committed, disk))
                 }
@@ -652,35 +656,4 @@ fn quota_exceeded(limit: u64, used: u64, promised: u64, requested: u64) -> ApiEr
         "requested_bytes": requested, "used_bytes": used, "limit_bytes": limit,
         "remaining_bytes": limit.saturating_sub(used).saturating_sub(promised),
     }))
-}
-
-struct BlobRollback {
-    drive: Arc<Drive>,
-    key: Option<String>,
-}
-
-impl BlobRollback {
-    fn rollback(&mut self) -> Option<tokio::task::JoinHandle<()>> {
-        let key = self.key.take()?;
-        let drive = self.drive.clone();
-        Some(self.drive.tasks.spawn(async move {
-            drive.stream.invalidate(&key);
-            if let Err(error) = drive.storage.delete(&key).await
-                && !matches!(error, StorageError::NotFound)
-            {
-                tracing::warn!(%key, %error, "blob rollback will retry on the next cleanup");
-                let _ = drive
-                    .db
-                    .run(move |conn| db::enqueue_garbage(conn, &key))
-                    .await;
-                drive.has_garbage.store(true, Ordering::Release);
-            }
-        }))
-    }
-}
-
-impl Drop for BlobRollback {
-    fn drop(&mut self) {
-        self.rollback();
-    }
 }

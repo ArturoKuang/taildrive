@@ -72,6 +72,14 @@ CREATE TABLE IF NOT EXISTS shares (
 CREATE INDEX IF NOT EXISTS shares_file ON shares (file_id);
 
 CREATE TABLE IF NOT EXISTS garbage (object_key TEXT PRIMARY KEY);
+
+-- A publish intent is removed atomically with the commit that references its key.
+-- Exclusive startup means all remaining intents belong to interrupted publishes.
+CREATE TABLE IF NOT EXISTS publishing (object_key TEXT PRIMARY KEY);
+BEGIN IMMEDIATE;
+INSERT OR IGNORE INTO garbage SELECT object_key FROM publishing;
+DELETE FROM publishing;
+COMMIT;
 ";
 
 #[derive(Clone)]

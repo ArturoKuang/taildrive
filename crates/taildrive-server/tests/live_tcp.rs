@@ -2022,3 +2022,39 @@ async fn restart_reclaims_abandoned_spool_files_only() {
     );
     server.stop().await;
 }
+
+#[tokio::test]
+async fn restart_reclaims_objects_published_before_metadata_commit() {
+    let dir = TempDir::new().unwrap();
+    let storage = DelayedStorage::new(&dir, 10000, true).await;
+    let server = Server::start(config(&dir, 10000), Some(storage.clone())).await;
+    let client = server.typed();
+    let upload = tokio::spawn(async move { put(&client, "sample", b"xyz").await });
+    timeout(Duration::from_secs(5), storage.publish_entered.notified())
+        .await
+        .unwrap();
+
+    // Snapshot persistent state while publish is blocked. The restarted copy has
+    // no in-memory rollback guard, as after abrupt process termination.
+    let snapshot = TempDir::new().unwrap();
+    let conn = rusqlite::Connection::open(dir.path().join("taildrive.db")).unwrap();
+    conn.execute(
+        "VACUUM INTO ?1",
+        [snapshot.path().join("taildrive.db").to_str().unwrap()],
+    )
+    .unwrap();
+    for blob in files(&dir.path().join("blobs")) {
+        let dest = snapshot.path().join(blob.strip_prefix(dir.path()).unwrap());
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::copy(blob, dest).unwrap();
+    }
+    storage.release_publish.notify_one();
+    upload.await.unwrap();
+    server.stop().await;
+    let committed = Server::start(config(&dir, 10000), None).await;
+    assert_eq!(files(&dir.path().join("blobs")).len(), 1);
+    committed.stop().await;
+    let recovered = Server::start(config(&snapshot, 10000), None).await;
+    assert!(files(&snapshot.path().join("blobs")).is_empty());
+    recovered.stop().await;
+}
