@@ -599,6 +599,7 @@ class AppUpdaterTest {
         override var autoCheckEnabled: Boolean = true
         override var lastCheckedAtMs: Long = 0L
         override var dismissedBuildNumber: Long? = null
+        override var pendingInstall: PendingInstall? = null
     }
 
     private class FakeUpdateBackend(

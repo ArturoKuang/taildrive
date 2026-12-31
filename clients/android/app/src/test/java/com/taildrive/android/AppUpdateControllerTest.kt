@@ -76,6 +76,57 @@ class AppUpdateControllerTest {
         assertEquals(UpdatePhase.Available(newer), phase)
     }
 
+    // A downloaded update survives Android stopping the app.
+
+    @Test fun installContinuesWhenTheAppWasStoppedWhileThePermissionWasGranted() = harness {
+        downloadAndAskForPermission()
+        canInstall = true
+        restartApp()
+        assertEquals(UpdateInstallAction.InstallApk(fromGithub, staged(fromGithub)), nextAction())
+        assertEquals(UpdatePhase.ReadyToInstall(fromGithub, staged(fromGithub)), phase)
+        assertEquals(1, downloads.size)
+    }
+
+    @Test fun permissionStepIsRestoredWhenTheAppWasStoppedBeforeTheGrant() = harness {
+        downloadAndAskForPermission()
+        restartApp()
+        assertEquals(UpdatePhase.NeedsInstallPermission(fromGithub, staged(fromGithub)), phase)
+        assertNull(nextAction())
+    }
+
+    @Test fun refusedPermissionDoesNotOpenTheInstallerOnALaterStart() = harness {
+        downloadAndAskForPermission()
+        controller.onInstallPermissionResult(granted = false)
+        canInstall = true
+        restartApp()
+        assertEquals(UpdatePhase.ReadyToInstall(fromGithub, staged(fromGithub)), phase)
+        assertNull(nextAction())
+    }
+
+    @Test fun restoredApkIsVerifiedAndNeverOlderThanTheInstalledBuild() = harness {
+        downloadAndAskForPermission()
+        canInstall = true
+        staged(fromGithub).writeText("changed on disk")
+        restartApp()
+        assertEquals(UpdatePhase.Available(fromGithub), phase)
+        assertNull(nextAction())
+
+        prefs.pendingInstall = PendingInstall(fromGithub, awaitingPermission = true)
+        stage(fromGithub)
+        buildInfo = { prodBuild.copy(buildNumber = 49L) }
+        restartApp()
+        assertEquals(UpdatePhase.Idle, phase)
+        assertNull(nextAction())
+        assertNull(prefs.pendingInstall)
+    }
+
+    private suspend fun Harness.downloadAndAskForPermission() {
+        find(fromGithub)
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        nextAction()
+        controller.markInstallPermissionRequired(fromGithub, staged(fromGithub))
+    }
+
     // A refused install permission can be dismissed.
 
     @Test fun refusedInstallPermissionBannerCanBeDismissed() = harness {
@@ -283,7 +334,8 @@ class AppUpdateControllerTest {
         var buildInfo: suspend () -> AppBuildInfo = { prodBuild }
         var checkHandler: suspend (server: String?) -> UpdateCheckOutcome = { available(fromGithub) }
         var downloadHandler: suspend (url: String, dest: File) -> Unit = { _, dest -> dest.writeBytes(payload) }
-        val controller by lazy { newController() }
+        var canInstall = false
+        var controller = newController()
         val phase get() = controller.state.value.phase
 
         fun newController() = AppUpdateController(
@@ -295,6 +347,7 @@ class AppUpdateControllerTest {
             clockMs = { now },
             isAbiSupported = { abiSupported },
             validateApk = { apkProblem },
+            canInstallPackages = { canInstall },
             fallbackBuildInfo = { prodBuild },
         )
 
@@ -303,6 +356,10 @@ class AppUpdateControllerTest {
         fun stage(release: AppUpdateRelease) = staged(release).apply {
             parentFile?.mkdirs()
             writeBytes(payload)
+        }
+        fun restartApp() {
+            controller = newController()
+            start()
         }
         fun start() = controller.initialize({ null }, { NetworkState.Disconnected })
         fun check() = controller.checkForUpdates(manual = true, connection = null, network = NetworkState.Disconnected)
@@ -341,5 +398,6 @@ class AppUpdateControllerTest {
         override var autoCheckEnabled = true
         override var lastCheckedAtMs = 0L
         override var dismissedBuildNumber: Long? = null
+        override var pendingInstall: PendingInstall? = null
     }
 }

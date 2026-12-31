@@ -109,6 +109,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
         prefs = SharedPrefsUpdateStore(application),
         cacheRoot = application.cacheDir,
         validateApk = { ApkInstaller.validateApkPackage(application, it) },
+        canInstallPackages = { ApkInstaller.canRequestPackageInstalls(application) },
         fallbackBuildInfo = { ApkInstaller.fallbackBuildInfo(application) },
     )
     private val notices = Channel<DriveNotice>(Channel.BUFFERED)

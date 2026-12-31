@@ -33,6 +33,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 
 internal const val ANDROID_UPDATE_ARTIFACT_KEY = "android-apk-arm64"
 internal const val ANDROID_REQUIRED_ABI = "arm64-v8a"
@@ -51,6 +53,7 @@ internal data class AppBuildInfo(
     val isDev: Boolean get() = channel == "dev" || buildNumber <= 0L
 }
 
+@Serializable
 internal data class AppUpdateRelease(
     val version: String,
     val channel: String,
@@ -131,10 +134,15 @@ internal sealed interface UpdateInstallAction {
     data class OpenInstallPermissionSettings(val release: AppUpdateRelease, val apkFile: File) : UpdateInstallAction
 }
 
+/** A downloaded update, kept so it survives Android stopping the app before it is installed. */
+@Serializable
+internal data class PendingInstall(val release: AppUpdateRelease, val awaitingPermission: Boolean)
+
 internal interface UpdatePreferences {
     var autoCheckEnabled: Boolean
     var lastCheckedAtMs: Long
     var dismissedBuildNumber: Long?
+    var pendingInstall: PendingInstall?
 }
 
 internal class SharedPrefsUpdateStore(context: Context) : UpdatePreferences {
@@ -160,9 +168,18 @@ internal class SharedPrefsUpdateStore(context: Context) : UpdatePreferences {
             editor.apply()
         }
 
+    override var pendingInstall: PendingInstall?
+        get() = prefs.getString(KEY_PENDING_INSTALL, null)?.let { json ->
+            runCatching { driveJson.decodeFromString<PendingInstall>(json) }.getOrNull()
+        }
+        set(value) {
+            prefs.edit().putString(KEY_PENDING_INSTALL, value?.let { driveJson.encodeToString(it) }).apply()
+        }
+
     private companion object {
         const val KEY_AUTO_CHECK = "auto_check_enabled"
         const val KEY_LAST_CHECKED_AT = "last_checked_at_ms"
+        const val KEY_PENDING_INSTALL = "pending_install"
         const val KEY_DISMISSED_BUILD = "dismissed_build_number"
     }
 }
@@ -435,6 +452,7 @@ internal class AppUpdateController(
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val isAbiSupported: () -> Boolean = { ApkInstaller.isDeviceAbiSupported() },
     private val validateApk: (File) -> String? = { null },
+    private val canInstallPackages: () -> Boolean = { false },
     private val fallbackBuildInfo: () -> AppBuildInfo? = { null },
 ) {
     private val mutable = MutableStateFlow(
@@ -483,9 +501,28 @@ internal class AppUpdateController(
             withContext(ioDispatcher) {
                 cleanupStaleUpdateApks(cacheRoot, currentShortSha = build?.shortSha, nowMs = clockMs())
             }
+            if (build != null) restorePendingInstall(build)
             // The build info set until now is a guess that can mistake a local build for a release.
             initialized = true
             maybeAutoCheck(connectionProvider(), networkProvider())
+        }
+    }
+
+    private suspend fun restorePendingInstall(build: AppBuildInfo) {
+        val pending = withContext(ioDispatcher) { prefs.pendingInstall } ?: return
+        val release = pending.release
+        val isNewer = if (build.isDev) release.commitSha != build.commitSha else release.buildNumber > build.buildNumber
+        val staged = if (isNewer) checkStagedApk(release) else StagedApk.Missing
+        if (mutable.value.phase != UpdatePhase.Idle) return
+        if (staged !is StagedApk.Ready) prefs.pendingInstall = null
+        when {
+            !isNewer -> Unit
+            staged !is StagedApk.Ready -> mutable.update { it.copy(phase = UpdatePhase.Available(release)) }
+            !pending.awaitingPermission ->
+                mutable.update { it.copy(phase = UpdatePhase.ReadyToInstall(release, staged.file)) }
+            // The app was stopped while the user was granting the permission: carry on.
+            canInstallPackages() -> installStaged(release, staged)
+            else -> mutable.update { it.copy(phase = UpdatePhase.NeedsInstallPermission(release, staged.file)) }
         }
     }
 
@@ -574,6 +611,7 @@ internal class AppUpdateController(
                 lastObservedServerBuild = maxOf(lastObservedServerBuild, serverBuild)
                 when (outcome) {
                     is UpdateCheckOutcome.UpToDate -> {
+                        if (mutable.value.phase == startPhase) prefs.pendingInstall = null
                         mutable.update {
                             if (it.phase != startPhase) return@update it
                             it.copy(
@@ -632,6 +670,7 @@ internal class AppUpdateController(
                 val cached = checkStagedApk(release)
                 if (cached is StagedApk.Ready && permissionPending) {
                     permissionPromptOpen = true
+                    prefs.pendingInstall = PendingInstall(release, awaitingPermission = true)
                     actions.trySend(UpdateInstallAction.OpenInstallPermissionSettings(release, cached.file))
                     return@launch
                 }
@@ -701,6 +740,7 @@ internal class AppUpdateController(
     private fun installStaged(release: AppUpdateRelease, staged: StagedApk) {
         when (staged) {
             is StagedApk.Ready -> {
+                prefs.pendingInstall = PendingInstall(release, awaitingPermission = false)
                 mutable.update { it.copy(phase = UpdatePhase.ReadyToInstall(release, staged.file)) }
                 actions.trySend(UpdateInstallAction.InstallApk(release, staged.file))
             }
@@ -771,13 +811,17 @@ internal class AppUpdateController(
 
     fun markInstallPermissionRequired(release: AppUpdateRelease, apkFile: File) {
         permissionPromptOpen = true
+        prefs.pendingInstall = PendingInstall(release, awaitingPermission = true)
         mutable.update { it.copy(phase = UpdatePhase.NeedsInstallPermission(release, apkFile)) }
     }
 
     fun onInstallPermissionResult(granted: Boolean) {
         permissionPromptOpen = false
         val pending = mutable.value.phase as? UpdatePhase.NeedsInstallPermission ?: return
-        if (!granted) return
+        if (!granted) {
+            prefs.pendingInstall = PendingInstall(pending.release, awaitingPermission = false)
+            return
+        }
         mutable.update { it.copy(phase = UpdatePhase.ReadyToInstall(pending.release, pending.apkFile)) }
         downloadJob?.cancel()
         downloadJob = scope.launch { installStaged(pending.release, checkStagedApk(pending.release)) }
