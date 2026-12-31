@@ -123,4 +123,25 @@ extension TailDriveSyncKitTests {
             XCTAssertNotNil(FinderDecoration.readDataXattr("com.apple.metadata:kMDItemFinderComment", at: docs))
         }
     }
+
+    func testFailedHydrationClearsItsActiveTransfer() throws {
+        try withRig { rig in
+            try rig.seed("cam/a.txt", "photo a", onlineOnly: "cam")
+            let worker = try rig.worker()
+            try worker.sync { _ in }
+            var active = false
+            XCTAssertThrowsError(try worker.hydrate(path: "cam/a.txt") { update in
+                switch update {
+                case .transfer(let transfer) where transfer.path == "cam/a.txt":
+                    active = true
+                    worker.control.block("cam/a.txt")
+                case .finished("cam/a.txt"):
+                    active = false
+                default:
+                    break
+                }
+            })
+            XCTAssertFalse(active)
+        }
+    }
 }

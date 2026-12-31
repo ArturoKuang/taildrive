@@ -841,8 +841,8 @@ final class SyncWorker: @unchecked Sendable {
             self.emit(update, via: deliver)
         }
         let observer = PreviewProgressReporter(path: path, deliver: safeDeliver)
+        defer { safeDeliver(.finished(path)) }
         try client.downloadWithProgress(remotePath: path, destLocalPath: staged.path, observer: observer)
-        safeDeliver(.finished(path))
         // downloadWithProgress already verified X-Content-SHA256 in Rust; avoid re-hashing the whole file.
         let shaToKey = stub.sha256.isEmpty
             ? ((try? TailDriveFFI.hashFileSha256(localPath: staged.path)) ?? "")
@@ -1030,7 +1030,13 @@ final class SyncWorker: @unchecked Sendable {
             expected = nil
         }
 
-        try downloadAndInstall(item: item, expected: expected, ignorePaused: true, deliver: safeDeliver)
+        do {
+            try downloadAndInstall(item: item, expected: expected, ignorePaused: true, deliver: safeDeliver)
+        } catch {
+            // The caller reports the error. Clear the transfer row and any cancellation block.
+            safeDeliver(.finished(path))
+            throw error
+        }
         let recent = try stateLock.withLock {
             if item.syncMode == .onlineOnly {
                 checkpoint.hydratedPaths.insert(path)
