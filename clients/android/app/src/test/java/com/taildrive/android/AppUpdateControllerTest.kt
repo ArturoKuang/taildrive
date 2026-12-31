@@ -24,6 +24,19 @@ class AppUpdateControllerTest {
     private val fromServer = release(49L, "https://home.example.ts.net/v1/updates/artifacts/app.apk")
     private val fromGithub = release(49L, "https://github.com/example/releases/app.apk")
 
+    // A refused install permission can be dismissed.
+
+    @Test fun refusedInstallPermissionBannerCanBeDismissed() = harness {
+        find(fromGithub)
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        controller.markInstallPermissionRequired(fromGithub, staged(fromGithub))
+        controller.onInstallPermissionResult(granted = false)
+        assertTrue(controller.state.value.hasUndismissedBanner)
+        controller.dismissBanner()
+        assertFalse(controller.state.value.hasUndismissedBanner)
+        assertTrue(controller.state.value.hasBadge)
+    }
+
     // A failed manual check keeps what was already found.
 
     @Test fun failedManualCheckKeepsAKnownRelease() = harness {

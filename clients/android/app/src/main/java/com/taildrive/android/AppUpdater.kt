@@ -112,7 +112,7 @@ internal data class UpdateState(
             is UpdatePhase.Available -> dismissedBuildNumber != current.release.buildNumber
             is UpdatePhase.Downloading -> true
             is UpdatePhase.ReadyToInstall -> dismissedBuildNumber != current.release.buildNumber
-            is UpdatePhase.NeedsInstallPermission -> true
+            is UpdatePhase.NeedsInstallPermission -> dismissedBuildNumber != current.release.buildNumber
             is UpdatePhase.Error -> current.release != null && dismissedBuildNumber != current.release.buildNumber
             UpdatePhase.Idle, UpdatePhase.Checking, UpdatePhase.UpToDate -> false
         }

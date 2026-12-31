@@ -161,7 +161,7 @@ internal fun UpdateBanner(
                 }
                 is UpdatePhase.NeedsInstallPermission -> {
                     Row(
-                        Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                        Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
@@ -172,6 +172,9 @@ internal fun UpdateBanner(
                             color = contentColor,
                         )
                         TextButton(onClick = onInstall) { Text("Open settings") }
+                        IconButton(onClick = onDismiss) {
+                            Icon(Icons.Default.Close, "Dismiss update", Modifier.size(18.dp), tint = contentColor)
+                        }
                     }
                 }
                 is UpdatePhase.Error -> {
