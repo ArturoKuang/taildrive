@@ -2331,6 +2331,31 @@ async fn a_restart_waits_for_the_previous_server_to_exit() {
     assert!(next.unwrap().is_ok());
 }
 
+/// Leftovers only cost disk space. They must not take the whole drive offline.
+#[cfg(unix)]
+#[tokio::test]
+async fn leftovers_that_cannot_be_removed_do_not_stop_startup() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    Server::start(config(&dir, 1000), None).await.stop().await;
+    let reader = dir.path().join("reader/uploads");
+    let hash = sha256_hex(b"book");
+    std::fs::write(reader.join(format!("{hash}.part")), b"bo").unwrap();
+    rusqlite::Connection::open(dir.path().join("reader.db"))
+        .unwrap()
+        .execute("INSERT INTO uploads VALUES (?1, 4, 0)", [&hash])
+        .unwrap();
+    let spool = dir.path().join("tmp");
+    std::fs::write(spool.join(".tmpAbC123"), b"cut off").unwrap();
+    for locked in [&spool, &reader] {
+        let mode = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(locked, mode(0o500)).unwrap();
+        let started = App::new(config(&dir, 1000)).await;
+        std::fs::set_permissions(locked, mode(0o700)).unwrap();
+        assert!(started.is_ok(), "{locked:?}: {:?}", started.err());
+    }
+}
+
 #[tokio::test]
 async fn restart_reclaims_objects_published_before_metadata_commit() {
     let dir = TempDir::new().unwrap();

@@ -58,7 +58,10 @@ impl Reader {
         let hook = crash_hook();
         let store = Store::open(config.data_dir.join("reader.db"), hook.as_deref() == Some("push_before_commit")).await?;
         let blobs = Blobs::new(storage, config.data_dir.clone(), config.free_floor_bytes, config.reader_book_quota_bytes, reservations);
-        blobs.recover(&store).await.map_err(|e| format!("reader upload recovery failed: {}", e.message))?;
+        // Uploads that were not recovered stay on disk for the next start. The drive must come up.
+        if let Err(error) = blobs.recover(&store).await {
+            tracing::warn!(error = error.message, "could not recover every Reader upload");
+        }
         Ok(Arc::new(Self {
             store,
             blobs,

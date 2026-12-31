@@ -142,12 +142,15 @@ impl Spool {
                 // NamedTempFile's default names. Committed parts live in blob
                 // storage and Reader has a separate resumable upload directory.
                 let name = entry.file_name();
-                if let Some(suffix) = name.to_str().and_then(|s| s.strip_prefix(".tmp"))
+                let name = name.to_str().unwrap_or_default();
+                if let Some(suffix) = name.strip_prefix(".tmp")
                     && suffix.len() == 6
                     && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
                     && entry.file_type()?.is_file()
+                    && let Err(error) = std::fs::remove_file(entry.path())
                 {
-                    std::fs::remove_file(entry.path())?;
+                    // It only costs disk space. Refusing to start would cost the whole drive.
+                    tracing::warn!(name, %error, "could not remove an abandoned upload");
                 }
             }
             Ok(Self { dir, tasks, _lock: lock })
