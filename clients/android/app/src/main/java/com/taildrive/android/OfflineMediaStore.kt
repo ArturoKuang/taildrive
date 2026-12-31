@@ -546,11 +546,17 @@ internal class OfflineStore(
             (old to new).takeIf { same.getOrDefault(false) }
         }.toMap()
         if (renamed.isEmpty()) return
+        // A folder takes everything in it along, also what the server does not have any more.
+        fun follow(path: String): String {
+            val old = (ancestorsOf(path) + path).filter { it in renamed }.maxByOrNull { it.length } ?: return path
+            return renamed.getValue(old) + path.removePrefix(old)
+        }
         updateIndex(accountKey, root) { current ->
             current.copy(
-                entries = current.entries - renamed.keys,
-                syncedFiles = current.syncedFiles.mapKeys { (path, _) -> renamed[path] ?: path },
-                syncedFolders = current.syncedFolders.mapTo(LinkedHashSet()) { renamed[it] ?: it },
+                entries = current.entries.filterKeys { follow(it) == it },
+                syncedFiles = current.syncedFiles.mapKeys { (path, _) -> follow(path) },
+                syncedFolders = current.syncedFolders.mapTo(LinkedHashSet(), ::follow),
+                localNames = current.localNames.mapTo(LinkedHashSet(), ::follow),
             )
         }
     }

@@ -407,4 +407,74 @@ class SharedPlaceTest : OfflineSyncTestCase() {
         assertEquals("now a file", mirrored("Vault/Q: why?").readText())
         assertEquals(OfflineSyncSummary(), sync())
     }
+
+    /**
+     * Another device puts the file [standIn] in place of [folder], whose files were edited here, and brings
+     * the folder back as it was before this phone lists the files for the [restoredBefore]th time.
+     */
+    private suspend fun assertAFolderSetAsideIsForgotten(folder: String, standIn: String, restoredBefore: Int) {
+        val root = folder.substringBefore('/')
+        val case = "$folder, $standIn, $restoredBefore"
+        val files = listOf("child.md", "10am?.md", "sub: x/deep?.md", "sub: x/plain.md")
+        fun fill() {
+            listOf(root, folder, "$folder/sub: x").forEach(repo::putFolder)
+            files.forEach { repo.putFile("$folder/$it", "v1 of $it") }
+        }
+        repo.putFolder(root)
+        repo.putFile("$root/plain.md", "plain")
+        fill()
+        pin(root)
+        assertEquals(case, OfflineSyncSummary(), sync())
+        files.forEach { mirrored("$folder/$it").writeText("v2 of $it") }
+        mirrored("$folder/new idea.md").writeText("new")
+        files.forEach { repo.remove("$folder/$it") }
+        listOf("$folder/sub: x", folder).forEach(repo::remove)
+        repo.putFile(standIn, "a file now")
+        var passes = 0
+        repo.onBeforeList = { path ->
+            if (path == folder.substringBeforeLast('/', "") && ++passes == restoredBefore) {
+                repo.remove(standIn)
+                fill()
+            }
+        }
+        assertEquals(case, 0, List(4) { sync().deletedRemote }.sum())
+        assertTrue("$case: $passes passes", passes >= restoredBefore)
+        // The next sync already finds the stand-in on the phone, and keeps that too.
+        val copies = serverFiles(root).filterKeys { "(conflict" in it }
+        assertEquals("$case: $copies", listOf("a file now").drop(3 - restoredBefore), copies.values.filterNotNull())
+        val copy = copies.keys.single { copies[it] == null }
+        assertTrue("$case: $copy", copy.startsWith("$standIn (conflict android-"))
+        for (file in files) {
+            assertEquals("$case, $file", "v1 of $file", repo.readText("$folder/$file"))
+            assertEquals("$case, $file", "v1 of $file", mirrored("$folder/$file").readText())
+            assertTrue("$case, $file: ${serverFiles(copy)}", repo.exists("$copy/$file"))
+            assertEquals("$case, $file", "v2 of $file", repo.readText("$copy/$file"))
+        }
+        assertEquals(case, "new", repo.readText("$copy/new idea.md"))
+        val names = serverFiles(copy).keys.mapTo(HashSet()) { it.substringAfterLast('/') }
+        assertEquals(case, setOf("child.md", "10am?.md", "sub: x", "new idea.md"), names)
+        assertEquals(case, OfflineSyncSummary(), sync())
+    }
+
+    @Test
+    fun aFolderSetAsideIsForgottenWithEverythingInItWhateverItsNames() = runBlocking {
+        for (folder in listOf("Vault/docs", "Vault/Q: why?")) {
+            for (restoredBefore in 2..3) {
+                tearDown()
+                setUp()
+                assertAFolderSetAsideIsForgotten(folder, folder, restoredBefore)
+            }
+        }
+    }
+
+    @Test
+    fun aFolderSetAsideForAFileInOtherCaseIsForgottenAsWell() = runBlocking {
+        assumeCaseIsIgnored()
+        // Names the phone refuses need no such case: their safe names differ by more than case.
+        for (restoredBefore in 2..3) {
+            tearDown()
+            setUp()
+            assertAFolderSetAsideIsForgotten("Vault/Docs", "Vault/docs", restoredBefore)
+        }
+    }
 }

@@ -1437,8 +1437,12 @@ internal class OfflineSyncEngine(
                     pinnedFiles = if (pinCopy) current.pinnedFiles + siblingPath else current.pinnedFiles,
                     syncedFiles = current.syncedFiles.filterKeys { !isMoved(it) },
                     syncedFolders = current.syncedFolders.filterNot(::isMoved).toSet(),
-                    // The next scan has to recognise the copy, even if this phone needs a safe name for it.
-                    localNames = current.localNames + siblingPath,
+                    // The next scan has to recognise the copy and what is in it by their real names, even if
+                    // this phone stores them under safe ones.
+                    localNames = current.localNames.filterNot(::isMoved).toSet() +
+                        (current.localNames + current.syncedFiles.keys + current.syncedFolders)
+                            .filter(::isMoved).map { siblingPath + it.removePrefix(local.path) } + siblingPath,
+                    unconfirmedUploads = current.unconfirmedUploads.filterKeys { !isMoved(it) },
                 )
             }
             Files.move(local.file.toPath(), siblingFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
