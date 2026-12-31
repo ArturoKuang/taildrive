@@ -48,6 +48,10 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, "ERR_CONFLICT", message)
     }
 
+    pub(crate) fn is_conflict(&self) -> bool {
+        self.code == "ERR_CONFLICT"
+    }
+
     pub(crate) fn internal(error: impl std::fmt::Display) -> Self {
         tracing::error!(%error, "TailDrive operation failed");
         Self::new(

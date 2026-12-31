@@ -218,6 +218,7 @@
         "crates/taildrive-server/src/drive/rollback.rs",
         "crates/taildrive-server/src/capacity.rs",
         "crates/taildrive-server/src/db.rs",
+        "crates/taildrive-server/src/db/upload_quota.rs",
         "crates/taildrive-server/src/precondition.rs",
         "crates/taildrive-server/src/storage/mod.rs"
       ],
@@ -246,6 +247,8 @@
         "db::delete_tree",
         "db::used_bytes",
         "db::pending_bytes",
+        "db::release_quota_on_conflict",
+        "db::upload_reserved",
         "db::record_part",
         "db::remove_upload",
         "db::enqueue_garbage",
@@ -358,6 +361,7 @@
         "crates/taildrive-server/src/drive/rollback.rs",
         "crates/taildrive-server/src/capacity.rs",
         "crates/taildrive-server/src/db.rs",
+        "crates/taildrive-server/src/db/upload_quota.rs",
         "crates/taildrive-server/src/precondition.rs",
         "crates/taildrive-server/src/storage/mod.rs"
       ]

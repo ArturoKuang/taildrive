@@ -291,6 +291,7 @@ struct DbAudit {
     active_upload_ids: Vec<String>,
     garbage_keys: BTreeSet<String>,
     publishing: usize,
+    conflicted_uploads: usize,
 }
 
 fn read_db_audit(db_path: &Path) -> DbAudit {
@@ -347,6 +348,9 @@ fn read_db_audit(db_path: &Path) -> DbAudit {
         garbage_keys,
         publishing: conn
             .query_row("SELECT COUNT(*) FROM publishing", [], |r| r.get(0))
+            .unwrap(),
+        conflicted_uploads: conn
+            .query_row("SELECT COUNT(*) FROM conflicted_uploads", [], |r| r.get(0))
             .unwrap(),
     }
 }
@@ -493,6 +497,9 @@ fn verify_drive_invariants(
         }
         if snap.db.publishing != 0 {
             return Err("uncommitted publication intents after drain".to_owned());
+        }
+        if snap.db.conflicted_uploads != 0 {
+            return Err("orphaned session conflict markers after drain".to_owned());
         }
         if !snap.db.garbage_keys.is_empty() {
             return Err(format!(
@@ -1556,6 +1563,7 @@ fn canary_drive_invariant_oracle_catches_violations() {
             active_upload_ids: vec![],
             garbage_keys: BTreeSet::new(),
             publishing: 0,
+            conflicted_uploads: 0,
         },
     };
 
@@ -1597,4 +1605,8 @@ fn canary_drive_invariant_oracle_catches_violations() {
     let mut bad7 = good.clone();
     bad7.db.publishing = 1;
     assert!(verify_drive_invariants(&bad7, true).is_err());
+
+    let mut bad8 = good.clone();
+    bad8.db.conflicted_uploads = 1;
+    assert!(verify_drive_invariants(&bad8, true).is_err());
 }

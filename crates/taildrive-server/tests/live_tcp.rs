@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -619,11 +619,11 @@ struct DelayedStorage {
     measured_free: AtomicU64,
     publishes: AtomicUsize,
     disk_calls: AtomicUsize,
-    pause_disk: std::sync::atomic::AtomicBool,
+    pause_disk: AtomicBool,
     disk_entered: Notify,
     release_disk: Notify,
     publish_entered: Notify,
-    block_publish: bool,
+    block_publish: AtomicBool,
     release_publish: Notify,
     deleted: AtomicUsize,
 }
@@ -635,11 +635,11 @@ impl DelayedStorage {
             measured_free: AtomicU64::new(free),
             publishes: AtomicUsize::new(0),
             disk_calls: AtomicUsize::new(0),
-            pause_disk: std::sync::atomic::AtomicBool::new(false),
+            pause_disk: AtomicBool::new(false),
             disk_entered: Notify::new(),
             release_disk: Notify::new(),
             publish_entered: Notify::new(),
-            block_publish,
+            block_publish: AtomicBool::new(block_publish),
             release_publish: Notify::new(),
             deleted: AtomicUsize::new(0),
         })
@@ -655,8 +655,8 @@ impl StorageBackend for DelayedStorage {
     async fn publish(&self, key: &str, staged: &Path) -> Result<(), StorageError> {
         self.publishes.fetch_add(1, Ordering::SeqCst);
         self.local.publish(key, staged).await?;
-        self.publish_entered.notify_one();
-        if self.block_publish {
+        if self.block_publish.load(Ordering::SeqCst) {
+            self.publish_entered.notify_one();
             self.release_publish.notified().await;
         }
         Ok(())
@@ -2425,7 +2425,12 @@ async fn active_media_stream_survives_overwrite_and_releases_blob() {
         })
         .await
         .unwrap();
-    let shared = server.http.get(server.url(&share.url)).send().await.unwrap();
+    let shared = server
+        .http
+        .get(server.url(&share.url))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(shared.status(), StatusCode::OK);
     put(&client, "video.mp4", b"replacement").await;
     let current = server
@@ -2510,6 +2515,108 @@ fn create_only(server: &Server, path: &str, body: Bytes) -> reqwest::RequestBuil
         .header("if-none-match", "*")
         .header("x-content-sha256", sha256_hex(&body))
         .body(body)
+}
+
+/// Force the condition to fail *after* publication, past the admission check.
+/// Only the losing object may be rolled back, even if the winner retired a file.
+#[tokio::test]
+async fn conditional_commit_conflict_reclaims_loser_and_preserves_winner() {
+    for (replace, multipart) in [(false, false), (true, false), (false, true), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = DelayedStorage::new(&dir, 1000, false).await;
+        let server = Server::start(config(&dir, 16), Some(storage.clone())).await;
+        let client = server.typed();
+        let path = "race";
+        let (header, tag) = if replace {
+            (
+                "if-match",
+                put(&client, path, b"old").await.item.etag.unwrap(),
+            )
+        } else {
+            ("if-none-match", "*".to_owned())
+        };
+        let body = Bytes::from_static(b"0123456789");
+        let (request, upload) = if multipart {
+            let session = client
+                .init_upload(&InitUploadRequest {
+                    path: path.to_owned(),
+                    size_bytes: body.len() as u64,
+                    mime: None,
+                    part_size: None,
+                })
+                .await
+                .unwrap();
+            let id = session.upload_id;
+            client
+                .put_part(&id, 1, UploadBody::from_bytes(body.clone()))
+                .await
+                .unwrap();
+            let url = server.url(&format!("/v1/uploads/{id}/complete"));
+            (server.http.post(url), Some(id))
+        } else {
+            let url = server.url("/v1/files?path=race");
+            (server.http.put(url).body(body.clone()), None)
+        };
+        storage.block_publish.store(true, Ordering::SeqCst);
+        let loser = tokio::spawn(
+            request
+                .bearer_auth(TOKEN)
+                .header(header, tag)
+                .header("x-content-sha256", sha256_hex(&body))
+                .send(),
+        );
+        timeout(Duration::from_secs(5), storage.publish_entered.notified())
+            .await
+            .unwrap();
+        storage.block_publish.store(false, Ordering::SeqCst);
+        let winner = put(&client, path, b"winner").await;
+        let seq = client.health().await.unwrap().change_seq;
+        storage.release_publish.notify_one();
+        let conflict = assert_error(
+            loser.await.unwrap().unwrap(),
+            StatusCode::CONFLICT,
+            "ERR_CONFLICT",
+        )
+        .await;
+        assert_eq!(
+            conflict.error.details["current_etag"].as_str(),
+            winner.item.etag.as_deref()
+        );
+        assert_eq!(client.health().await.unwrap().change_seq, seq);
+        assert!(files(&dir.path().join("tmp")).is_empty());
+        let db = rusqlite::Connection::open(dir.path().join("taildrive.db")).unwrap();
+        let pending: i64 = db
+            .query_row("SELECT COUNT(*) FROM publishing", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pending, 0);
+        let blobs = files(&dir.path().join("blobs"));
+        assert_eq!(blobs.len(), if multipart { 2 } else { 1 });
+        assert!(blobs.iter().any(|p| std::fs::read(p).unwrap() == b"winner"));
+        assert_eq!(read(&client, path).await, "winner");
+        // Consume every remaining byte before aborting the resumable session.
+        let filled = put(&client, "other", b"0123456789").await;
+        assert_eq!(filled.quota.used_bytes, 16);
+        if let Some(id) = upload {
+            // A retry must acquire quota again, but can reuse the original part.
+            let etag = winner.item.etag.as_deref();
+            client_error(
+                client
+                    .complete_upload(&id, &sha256_hex(&body), etag)
+                    .await
+                    .unwrap_err(),
+                StatusCode::INSUFFICIENT_STORAGE,
+                "ERR_QUOTA_EXCEEDED",
+            );
+            client.delete_file("other", false).await.unwrap();
+            client
+                .complete_upload(&id, &sha256_hex(&body), etag)
+                .await
+                .unwrap();
+            assert_eq!(read(&client, path).await, body);
+            assert_eq!(files(&dir.path().join("blobs")).len(), 1);
+        }
+        server.stop().await;
+    }
 }
 
 /// One device deletes the version it last saw while another uploads a new one.
@@ -2635,7 +2742,31 @@ async fn create_only_uploads_have_one_winner_and_never_overwrite() {
         .await
         .unwrap();
     assert_error(complete, StatusCode::CONFLICT, "ERR_CONFLICT").await;
+    // A condition that fails before assembly also frees the quota claim,
+    // even if the client disappears and the server restarts before abort.
+    server.stop().await;
+    // On a multi-thread runtime Axum can signal shutdown just before the
+    // final connection drops its router. Wait for exclusive ownership.
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(dir.path().join("spool.lock"))
+        .unwrap();
+    until(|| lock.try_lock().is_ok()).await;
+    drop(lock);
+    let server = Server::start(config(&dir, 100_000), None).await;
+    let client = server.typed();
     assert_eq!(read(&client, "new.md").await, winners[0]);
+    let free = client
+        .init_upload(&InitUploadRequest {
+            path: "other".to_owned(),
+            size_bytes: 100_000 - winners[0].len() as u64,
+            mime: None,
+            part_size: None,
+        })
+        .await
+        .unwrap();
+    client.abort_upload(&free.upload_id).await.unwrap();
     client.abort_upload(&session.upload_id).await.unwrap();
     until(|| files(&dir.path().join("blobs")).len() == 1).await;
     assert!(files(&dir.path().join("tmp")).is_empty());
