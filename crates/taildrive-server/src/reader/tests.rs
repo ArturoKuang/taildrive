@@ -862,3 +862,19 @@ async fn word_id_fixture_ids_push_over_http_including_internal_tab() {
     }
     srv.stop().await;
 }
+
+#[tokio::test]
+async fn distinct_large_numbers_advance_reader_version() {
+    let srv = fresh().await;
+    let cred = srv.pair("reader", "macos").await;
+    let book = fp(b"sample");
+    srv.register(&cred, b"sample", None, "pdf").await;
+    let initial = json!({"extras": {"index": 9_007_199_254_740_993_u64}});
+    let updated = json!({"extras": {"index": 9_007_199_254_740_992.0}});
+    let first = srv.one(&cred, "batch1", change("c1", &book, "note", "n", 0, initial)).await;
+    assert_eq!(first["version"], 1);
+    let second = srv.one(&cred, "batch2", change("c2", &book, "note", "n", 1, updated)).await;
+    assert_eq!(second["status"], "applied");
+    assert_eq!(second["version"], 2);
+    srv.stop().await;
+}
