@@ -913,6 +913,68 @@ async fn resumable_upload_persists_parts_enforces_quota_and_allows_retry() {
     server.stop().await;
 }
 
+fn upload_of(path: &str, size_bytes: u64) -> InitUploadRequest {
+    InitUploadRequest {
+        path: path.to_owned(),
+        size_bytes,
+        mime: None,
+        part_size: None,
+    }
+}
+
+/// Sends the headers and the first bytes of a request, then leaves the socket open.
+async fn stalled_put(server: &Server, target: &str, body: &[u8], sent: usize) -> TcpStream {
+    let mut socket = TcpStream::connect(server.addr).await.unwrap();
+    let header = format!(
+        "PUT {target} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: {}\r\nX-Content-SHA256: {}\r\n\r\n",
+        server.addr,
+        body.len(),
+        sha256_hex(body),
+    );
+    socket.write_all(header.as_bytes()).await.unwrap();
+    socket.write_all(&body[..sent]).await.unwrap();
+    socket
+}
+
+#[tokio::test]
+async fn silent_client_does_not_block_its_upload_from_completing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = config(&dir, 1 << 20);
+    settings.body_idle_timeout = Duration::from_millis(300);
+    let server = Server::start(settings, None).await;
+    let client = server.typed();
+    let body = vec![b'x'; 200_000];
+    let upload = client
+        .init_upload(&upload_of("roaming.bin", body.len() as u64))
+        .await
+        .unwrap();
+    let part = format!("/v1/uploads/{}/parts/1", upload.upload_id);
+    // The client loses its network mid-part. No FIN or RST ever reaches the server.
+    let lost = stalled_put(&server, &part, &body, 1000).await;
+    until(|| !files(&dir.path().join("tmp")).is_empty()).await;
+
+    // It reconnects and finishes the same session.
+    client
+        .put_part(
+            &upload.upload_id,
+            1,
+            UploadBody::from_bytes(Bytes::from(body.clone())),
+        )
+        .await
+        .unwrap();
+    let done = timeout(
+        Duration::from_secs(5),
+        client.complete_upload(&upload.upload_id, &sha256_hex(&body), None),
+    )
+    .await
+    .expect("completion waited for the lost connection")
+    .unwrap();
+    assert_eq!(done.item.size_bytes, body.len() as u64);
+    until(|| files(&dir.path().join("tmp")).is_empty()).await;
+    drop(lost);
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn public_shares_are_read_only_expire_and_can_be_revoked() {
     let dir = tempfile::tempdir().unwrap();

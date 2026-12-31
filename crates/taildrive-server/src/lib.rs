@@ -14,7 +14,7 @@ mod sync_mode;
 mod thumbnails;
 mod tree;
 
-use std::{future::Future, net::SocketAddr, sync::Arc};
+use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
     extract::Request,
@@ -29,7 +29,7 @@ use drive::Drive;
 use storage::StorageBackend;
 use taildrive_core::hash::sha256_hex;
 use tokio::net::TcpListener;
-use tower_http::services::ServeDir;
+use tower_http::{services::ServeDir, timeout::RequestBodyTimeoutLayer};
 
 #[derive(Clone)]
 pub struct App {
@@ -45,6 +45,7 @@ struct AppState {
     reader: Arc<reader::Reader>,
     thumbnails: Arc<thumbnails::ThumbnailService>,
     stream_signer: auth::StreamSigner,
+    body_idle_timeout: Duration,
 }
 
 impl App {
@@ -75,12 +76,16 @@ impl App {
                 reader,
                 thumbnails,
                 stream_signer: auth::StreamSigner::new_ephemeral(),
+                body_idle_timeout: config.body_idle_timeout,
             }),
         })
     }
 
     pub fn router(&self) -> axum::Router {
-        let router = api::router(self.clone());
+        // An upload holds locks and reservations while its body arrives. A client that vanished
+        // without closing its connection must not keep them.
+        let router = api::router(self.clone())
+            .layer(RequestBodyTimeoutLayer::new(self.state.body_idle_timeout));
         match &self.state.web_dir {
             Some(dir) => {
                 let static_router = axum::Router::new()
