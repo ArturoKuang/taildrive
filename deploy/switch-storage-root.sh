@@ -39,6 +39,32 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
 fi
 
 mkdir -p "$TARGET/garage/meta" "$TARGET/garage/data"
+BACKUP=$(mktemp -d)
+cp "$GARAGE_CFG" "$BACKUP/config.toml"
+cp "$ENV_FILE" "$BACKUP/taildrive.env"
+SWITCHED=0
+start_services() {
+  launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.local.garage.plist"
+  sleep 2
+  launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.local.taildrive-server.plist"
+}
+# The old storage is only copied, so it stays usable until a service runs on the new one. After
+# that, going back could hide files that were written in between.
+finish() {
+  status=$?
+  trap - EXIT
+  if [[ "$status" -ne 0 && "$SWITCHED" -eq 0 ]]; then
+    echo "Migration failed. Restarting the services on the old storage." >&2
+    cat "$BACKUP/config.toml" > "$GARAGE_CFG"
+    cat "$BACKUP/taildrive.env" > "$ENV_FILE"
+    start_services || echo "Could not restart the services. Start them by hand." >&2
+  elif [[ "$status" -ne 0 ]]; then
+    echo "The new storage is configured, but the services are not healthy. Check them by hand." >&2
+  fi
+  rm -rf "$BACKUP"
+  exit "$status"
+}
+trap finish EXIT
 
 launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.local.taildrive-server.plist" 2>/dev/null || true
 launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.local.garage.plist" 2>/dev/null || true
@@ -61,9 +87,8 @@ etxt = re.sub(r'^TAILDRIVE_QUOTA_BYTES=.*$', f'TAILDRIVE_QUOTA_BYTES={qbytes}', 
 ep.write_text(etxt)
 PY
 
-launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.local.garage.plist"
-sleep 2
-launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.local.taildrive-server.plist"
+SWITCHED=1
+start_services
 sleep 2
 
 curl -sf -H "Tailscale-User-Login: verify@ts.net" http://127.0.0.1:8787/v1/health && echo ""
