@@ -36,6 +36,12 @@ copy_stub() { echo copying; }
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.migration("none").returncode, 0)
 
+    def test_health_failure_prevents_success(self):
+        result = self.migration("health")
+        self.assertNotIn("migration complete", result.stdout)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.migration("none").returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -66,5 +66,6 @@ sleep 2
 launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.local.taildrive-server.plist"
 sleep 2
 
-curl -sf -H "Tailscale-User-Login: verify@ts.net" http://127.0.0.1:8787/v1/health && echo ""
+curl -sf -H "Tailscale-User-Login: verify@ts.net" http://127.0.0.1:8787/v1/health
+echo ""
 echo "Storage root migration complete. Update Garage node capacity via: garage -c $GARAGE_CFG layout assign -z dc1 -c ${QUOTA_GB}G <NODE_ID> && garage -c $GARAGE_CFG layout apply --version <NEXT>"
