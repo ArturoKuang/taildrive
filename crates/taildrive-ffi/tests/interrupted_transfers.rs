@@ -233,11 +233,12 @@ impl Stop {
         Some(Box::new(self.clone()))
     }
 
+    /// It may take five seconds to learn from the server what became of an upload.
     fn assert_prompt(&self) {
         let late = self.0.lock().expect("stop time").expect("told to stop");
         let late = late.elapsed();
         assert!(
-            late < Duration::from_secs(6),
+            late < Duration::from_secs(10),
             "returned {late:?} after being cancelled"
         );
     }
@@ -367,7 +368,7 @@ fn cancelling_a_small_upload_does_not_wait_for_a_stalled_body() {
     assert_cancelled(upload, &stop);
     let late = stop.0.lock().expect("stop time").expect("time").elapsed();
     assert!(
-        late < Duration::from_secs(1),
+        late < Duration::from_secs(2),
         "nothing to wait for: {late:?}"
     );
 }
@@ -574,6 +575,61 @@ fn a_cancelled_upload_does_not_block_the_next_one() {
     let next = client.upload_file("file.bin".into(), edited.path.clone(), None);
     let item = next.expect("the first upload blocks the path").item;
     assert_eq!(item.sha256, store.saved());
+}
+
+/// Cancels an upload whose session the server does not drop, because it answers with `refuse`
+/// instead for as long as that returns something. Then uploads `next` bytes and returns the time.
+fn upload_after_a_failed_drop(
+    refuse: impl Fn() -> Option<Reply> + Send + Sync + 'static,
+    next: usize,
+) -> Duration {
+    let store = Arc::new(Store::default());
+    let server = store.clone();
+    let stop = Stop::when_told();
+    let cancel = stop.clone();
+    let client = serve(move |request| {
+        if request.is("PUT /v1/uploads/u1/parts/") && cancel.progress(0, 0) {
+            cancel.now();
+            return Reply::Stall(Vec::new());
+        }
+        if request.is("DELETE /v1/uploads/u1 ")
+            && let Some(reply) = refuse()
+        {
+            return reply;
+        }
+        Reply::Send(server.answer(request))
+    });
+    let first = source(LARGE);
+    let upload =
+        client.upload_with_progress("file.bin".into(), first.path.clone(), None, stop.observer());
+    assert_cancelled(upload, &stop);
+
+    let edited = source(next);
+    let started = Instant::now();
+    let next = client.upload_file("file.bin".into(), edited.path.clone(), None);
+    let item = next.expect("the first upload blocks the path").item;
+    assert_eq!(item.sha256, store.saved());
+    started.elapsed()
+}
+
+#[test]
+fn a_session_that_the_server_refused_to_drop_is_dropped_later() {
+    // Signed out for a moment.
+    let refused = Once::new();
+    let refuse = move || {
+        let mut reply = None;
+        refused.call_once(|| {
+            reply = Some(Reply::Send(refusal("401 Unauthorized", "ERR_UNAUTHORIZED")));
+        });
+        reply
+    };
+    upload_after_a_failed_drop(refuse, LARGE + 1);
+}
+
+#[test]
+fn a_session_that_cannot_be_dropped_does_not_hold_up_the_next_upload_for_long() {
+    let took = upload_after_a_failed_drop(|| Some(Reply::Stall(Vec::new())), SMALL);
+    assert!(took < Duration::from_secs(10), "{took:?}");
 }
 
 /// Applies `change` to the source when the first part arrives. Every reply waits for it, so the

@@ -185,7 +185,10 @@ pub(crate) async fn upload(
 
     let sent = || (tracker.sent.load(Ordering::Relaxed).min(size), size);
     let sending = async {
-        let clearing = async { Ok(leftovers.clear(client, remote).await?) };
+        let clearing = async {
+            leftovers.clear(client, remote).await;
+            Ok(())
+        };
         tracker.stop.guard(clearing).await?;
         if size <= SINGLE_UPLOAD_LIMIT {
             send_whole(client, remote, source, condition, mime, &tracker, permits).await

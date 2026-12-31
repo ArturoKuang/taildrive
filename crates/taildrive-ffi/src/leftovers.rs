@@ -1,19 +1,25 @@
-//! Upload sessions that ended without a file, until the server confirms that they are gone.
+//! Upload sessions that ended without a file, until the server says that they are gone.
 //!
-//! The server allows one session per path. One that stays behind makes it refuse the next upload
-//! to that path, and a late request to drop it could hit a session that the next upload shares.
+//! One that stays behind can make the server refuse the next upload to that path.
 
 use std::{
-    collections::HashMap,
+    collections::VecDeque,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
+use futures_util::future::join_all;
 use taildrive_core::client::{ClientError, TailDriveClient, retry};
-use tokio::{sync::OnceCell, time::timeout};
+use tokio::{sync::watch, time::timeout};
 
 /// How long an upload that failed or was cancelled waits for the server to drop its session.
 const DISCARD_WAIT: Duration = Duration::from_secs(3);
+/// How long an upload waits for earlier sessions to be dropped. Then it takes its chance: only
+/// the server knows whether they are really in the way.
+const CLEAR_WAIT: Duration = Duration::from_secs(5);
+/// How many sessions to remember, as when the server cannot be reached for a long time. It ends
+/// those that are forgotten by itself, just later.
+const MAX_LEFTOVERS: usize = 100;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Session {
@@ -25,14 +31,18 @@ pub(crate) enum Session {
     Unknown,
 }
 
+/// The outcome of asking the server to drop a session. `None` until there is one.
+type Attempt = watch::Receiver<Option<Session>>;
+
 struct Leftover {
+    remote: String,
     upload_id: String,
-    outcome: OnceCell<Session>,
+    attempt: Attempt,
 }
 
-/// Sessions still to be dropped, by remote path.
+/// Sessions still to be dropped, oldest first.
 #[derive(Default)]
-pub(crate) struct Leftovers(Mutex<HashMap<String, Arc<Leftover>>>);
+pub(crate) struct Leftovers(Mutex<VecDeque<Leftover>>);
 
 impl Leftovers {
     /// Has the server drop a session and waits a moment for the outcome. If that takes longer it
@@ -44,60 +54,89 @@ impl Leftovers {
         remote: &str,
         upload_id: &str,
     ) -> Session {
-        let leftover = Arc::new(Leftover {
-            upload_id: upload_id.to_owned(),
-            outcome: OnceCell::new(),
-        });
-        self.entries().insert(remote.to_owned(), leftover.clone());
-        let (leftovers, client, remote) = (self.clone(), client.clone(), remote.to_owned());
-        let dropping =
-            tokio::spawn(async move { leftovers.drop_session(&client, &remote, &leftover).await });
-        match timeout(DISCARD_WAIT, dropping).await {
-            Ok(Ok(Ok(session))) => session,
-            _ => Session::Unknown,
-        }
+        let attempt = self.add(client, remote, upload_id);
+        let session = timeout(DISCARD_WAIT, outcome(attempt)).await;
+        session.unwrap_or(Session::Unknown)
     }
 
-    /// Waits until no earlier session is in the way of an upload to `remote`.
-    pub(crate) async fn clear(
-        &self,
-        client: &TailDriveClient,
-        remote: &str,
-    ) -> Result<(), ClientError> {
-        let leftover = self.entries().get(remote).cloned();
-        if let Some(leftover) = leftover {
-            self.drop_session(client, remote, &leftover).await?;
-        }
-        Ok(())
-    }
-
-    /// Joins an attempt that is already under way. Fails if a later attempt may work.
-    async fn drop_session(
-        &self,
-        client: &TailDriveClient,
-        remote: &str,
-        leftover: &Arc<Leftover>,
-    ) -> Result<Session, ClientError> {
-        let attempt = || async {
-            match retry(|| client.abort_upload(&leftover.upload_id)).await {
-                Ok(()) => Ok(Session::Dropped),
-                Err(ClientError::Api { status, .. }) if status.as_u16() == 404 => Ok(Session::Gone),
-                Err(error) if error.is_retryable() => Err(error),
-                Err(_) => Ok(Session::Unknown),
+    /// Gives earlier sessions at `remote` a moment to go away. Asks again for those that the
+    /// server did not drop, because it may have been out of reach, or the user signed out.
+    pub(crate) async fn clear(self: &Arc<Self>, client: &TailDriveClient, remote: &str) {
+        let mut attempts = Vec::new();
+        for leftover in self.entries().iter_mut() {
+            if leftover.remote == remote {
+                let ended = leftover.attempt.borrow().is_some();
+                if ended {
+                    leftover.attempt = self.drop_session(client, &leftover.upload_id);
+                }
+                attempts.push(outcome(leftover.attempt.clone()));
             }
-        };
-        let session = *leftover.outcome.get_or_try_init(attempt).await?;
-        let mut entries = self.entries();
-        if entries
-            .get(remote)
-            .is_some_and(|entry| Arc::ptr_eq(entry, leftover))
-        {
-            entries.remove(remote);
         }
-        Ok(session)
+        // After that they still go on in the background.
+        let _ = timeout(CLEAR_WAIT, join_all(attempts)).await;
     }
 
-    fn entries(&self) -> MutexGuard<'_, HashMap<String, Arc<Leftover>>> {
+    fn add(self: &Arc<Self>, client: &TailDriveClient, remote: &str, upload_id: &str) -> Attempt {
+        // Locked until the entry is there, because the attempt removes it.
+        let mut entries = self.entries();
+        let attempt = self.drop_session(client, upload_id);
+        if entries.len() == MAX_LEFTOVERS {
+            entries.pop_front();
+        }
+        entries.push_back(Leftover {
+            remote: remote.to_owned(),
+            upload_id: upload_id.to_owned(),
+            attempt: attempt.clone(),
+        });
+        attempt
+    }
+
+    /// Starts an attempt in the background. Only an answer that the session is gone removes it
+    /// from the list.
+    fn drop_session(self: &Arc<Self>, client: &TailDriveClient, upload_id: &str) -> Attempt {
+        let (ended, attempt) = watch::channel(None);
+        let (leftovers, client, upload_id) = (self.clone(), client.clone(), upload_id.to_owned());
+        tokio::spawn(async move {
+            let session = match retry(|| client.abort_upload(&upload_id)).await {
+                Ok(()) => Session::Dropped,
+                Err(ClientError::Api { status, .. }) if status.as_u16() == 404 => Session::Gone,
+                Err(_) => Session::Unknown,
+            };
+            if session != Session::Unknown {
+                let mut entries = leftovers.entries();
+                entries.retain(|leftover| leftover.upload_id != upload_id);
+            }
+            ended.send_replace(Some(session));
+        });
+        attempt
+    }
+
+    fn entries(&self) -> MutexGuard<'_, VecDeque<Leftover>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+async fn outcome(mut attempt: Attempt) -> Session {
+    let session = attempt.wait_for(Option::is_some).await;
+    session.map_or(Session::Unknown, |session| {
+        session.unwrap_or(Session::Unknown)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_oldest_leftover_is_forgotten_first() {
+        // No attempt gets to run, because this test never waits.
+        let client = TailDriveClient::new("http://127.0.0.1", None).unwrap();
+        let leftovers = Arc::new(Leftovers::default());
+        for number in 0..=MAX_LEFTOVERS {
+            leftovers.add(&client, "file", &number.to_string());
+        }
+        let entries = leftovers.entries();
+        assert_eq!(entries.len(), MAX_LEFTOVERS);
+        assert_eq!(entries[0].upload_id, "1");
     }
 }

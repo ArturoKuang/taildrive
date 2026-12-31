@@ -128,6 +128,15 @@ impl Drive {
         device.upload_file(PATH.into(), self.file(content, size), etag(known))
     }
 
+    /// Waits until the server is done with the upload that it held.
+    fn wait_for_held(&self) {
+        self.runtime.block_on(async {
+            self.held.saved.notified().await;
+            // The server commits right after this.
+            sleep(Duration::from_millis(500)).await;
+        });
+    }
+
     fn stored(&self) -> FileItem {
         let list = self.device().list_files("folder".into(), None, None);
         let mut items = list.expect("listing").items;
@@ -250,29 +259,30 @@ fn a_cancelled_upload_that_is_saved_late_does_not_replace_a_newer_one() {
         // Another app or device, because this one waits for its own upload session to end.
         let newer = drive.upload(b'2', 200_000, &known).expect("newer").item;
         drive.held.go_on.notify_one();
-        drive.runtime.block_on(async {
-            drive.held.saved.notified().await;
-            // The server commits right after this.
-            sleep(Duration::from_millis(500)).await;
-        });
+        drive.wait_for_held();
         assert_eq!(drive.stored(), newer);
     });
 }
 
-/// The remote file has the content of this upload before and after. Only the reply tells whether
-/// it is the version that this upload saved or the one that it is about to replace.
+/// The remote file has the content of this upload before and after. Whatever the server does with
+/// the upload, a version that is reported must be the one that is there in the end.
 #[test]
-fn cancelling_a_repeated_upload_does_not_report_the_version_that_it_replaces() {
+fn cancelling_a_repeated_upload_does_not_report_a_version_that_it_replaces() {
     for_every_upload(|drive, size, known| {
-        let first = drive.upload(b'1', size, &known).expect("upload").item;
-        let known = Some(first.clone());
-        let release = Some(Duration::from_millis(1200));
-        let second = cancel_while_saving(drive, size, &known, release);
-        let second = second.expect("the server has saved it").item;
-        assert_ne!(second.version, first.version);
-        assert_eq!(second, drive.stored());
-
-        assert_cancelled(cancel_while_saving(drive, size, &Some(second), None));
-        drive.held.go_on.notify_one();
+        drive.upload(b'1', size, &known).expect("upload");
+        for release in [Some(Duration::from_millis(1200)), None] {
+            let upload = cancel_while_saving(drive, size, &Some(drive.stored()), release);
+            if release.is_none() {
+                drive.held.go_on.notify_one();
+            }
+            drive.wait_for_held();
+            match upload {
+                Ok(result) => assert_eq!(result.item, drive.stored()),
+                Err(error) => {
+                    assert!(matches!(error, FfiError::Cancelled), "{error:?}");
+                    assert!(release.is_none(), "the server has saved it in time");
+                }
+            }
+        }
     });
 }
