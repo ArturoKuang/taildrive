@@ -22,10 +22,13 @@
  * planned as a local file at its new path. The worker copies the cloud content there before
  * bottom-up deletes, and holds back the delete of the old path if the copy fails. Items the
  * scan cannot identify, and everything below them, get no actions. While such an item may be a
- * missing one under a new name, the macOS worker also holds back every DeleteRemote, and
- * every upload over an online-only file that such an item may have left. Those steps
- * only remove actions from the plan modeled here. PlaceholderSafetyTests.swift and
- * UnexplainedLossTests.swift cover them.
+ * missing one under a new name, the macOS worker also holds back the DeleteRemote of that one,
+ * and the upload over an online-only file that such an item may have left. Those steps
+ * only remove actions from the plan modeled here. PlaceholderSafetyTests.swift,
+ * UnexplainedLossTests.swift and HeldDeletionTests.swift cover them.
+ *
+ * A moved placeholder whose new path holds other content is set aside like any conflict copy,
+ * with the baseline dropped first (relocate). RefusedWriteTests.swift covers this.
  *
  * The macOS worker drops its baseline when the sync folder is empty or was replaced, so it
  * restores the content instead of deleting the remote copies (restoreFromCloudIfFolderChanged).

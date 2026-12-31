@@ -1723,9 +1723,24 @@ final class SyncWorker: @unchecked Sendable {
             throw SyncError.message("The cloud copy of \(moved.source) no longer exists.")
         }
         let baseline = stateLock.withLock { checkpoint.files[path]?.sha256 }
+        if let existing, existing.kind == .file, existing.sha256 == hash {
+            // Another device already stored the same content under the new name.
+            try mirror.adopt(moved, as: existing, server: serverURL)
+            stateLock.withLock {
+                state.local[path] = LocalEntry(
+                    kind: .file, size: existing.sizeBytes, sha256: hash, materialization: .placeholder
+                )
+                if checkpoint.record(existing) { checkpointDirty = true }
+            }
+            return
+        }
         if let existing, existing.kind != .file || existing.sha256 != baseline {
             // Someone else's content is at the new name. Use a conflict name and retry.
-            try mirror.setAside(moved, at: path, occupiedRemotePaths: stateLock.withLock { Set(state.remote.keys) })
+            let occupied = try stateLock.withLock { () -> Set<String> in
+                try forgetBeforeMoveLocked(path)
+                return Set(state.remote.keys)
+            }
+            try mirror.setAside(moved, at: path, occupiedRemotePaths: occupied)
             deliver(.rescan)
             throw SyncError.changed(path)
         }
@@ -1759,10 +1774,7 @@ final class SyncWorker: @unchecked Sendable {
             )
         } catch let error as FfiError {
             guard case .Http(409, "ERR_CONFLICT", let message, _) = error else { throw error }
-            guard try remoteItem(path)?.etag != existing?.etag else {
-                // Another device is still uploading to this path. Try again later.
-                throw FfiError.Http(status: 409, code: "ERR_CONFLICT", message: message, retryable: true)
-            }
+            guard try remoteItem(path)?.etag != existing?.etag else { throw retryLater(message) }
             // Another device wrote to the new path first. The next cycle moves the placeholder to a
             // conflict name, or adopts the file if it has the same content.
             deliver(.rescan)
@@ -1999,10 +2011,9 @@ final class SyncWorker: @unchecked Sendable {
                 deliver(.finished(path))
                 deliver(.recent(recent))
             } catch let error as FfiError {
-                guard case .Http(409, "ERR_CONFLICT", _, _) = error else { throw error }
+                guard case .Http(409, "ERR_CONFLICT", let message, _) = error else { throw error }
                 let winner = try remoteItem(path)
-                // Another device is still uploading here, so there is nothing to compare yet.
-                if etag == nil ? winner == nil : winner?.etag == etag { throw error }
+                if etag == nil ? winner == nil : winner?.etag == etag { throw retryLater(message) }
                 // Deleted, or the same content. The next cycle uploads or records it.
                 if winner == nil || winner?.sha256 == localEntry.sha256 {
                     deliver(.rescan)
@@ -2302,14 +2313,24 @@ final class SyncWorker: @unchecked Sendable {
         try mirror.install(staged, expected: expected, path: item.path)
     }
 
+    /// The server refused a write although the version there is the one from the snapshot. Usually
+    /// another device is still uploading to this path, so there is nothing to compare yet.
+    private func retryLater(_ message: String) -> FfiError {
+        .Http(status: 409, code: "ERR_CONFLICT", message: message, retryable: true)
+    }
+
+    /// Call before moving the item at `path` to a conflict name. After a crash, a path that is in
+    /// the checkpoint but not on disk looks like one the user deleted.
+    private func forgetBeforeMoveLocked(_ path: String) throws {
+        if checkpoint.remove(path) { checkpointDirty = true }
+        try saveIfDirtyLocked(force: true)
+    }
+
     private func saveConflictLocked(
         path: String, local: LocalEntry, remote: [String: FileItem]
     ) throws {
         guard control.permits(path) else { throw FfiError.Cancelled }
-        // Forget the path before the move. After a crash, a path that is in the checkpoint but not
-        // on disk looks like one the user deleted.
-        if checkpoint.remove(path) { checkpointDirty = true }
-        try saveIfDirtyLocked(force: true)
+        try forgetBeforeMoveLocked(path)
         let sibling = try mirror.preserveConflict(
             path: path, expected: local, occupiedRemotePaths: Set(remote.keys)
         )
