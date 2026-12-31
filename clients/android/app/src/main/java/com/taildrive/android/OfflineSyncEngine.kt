@@ -927,6 +927,11 @@ internal class OfflineSyncEngine(
             }
         }
 
+        // The place of a deleted item is free now for the one that could not be told apart from it.
+        if (paths.homeless.values.any { !localItems.containsKey(it) && !remoteItems.containsKey(it) }) {
+            needsFollowUp.set(true)
+        }
+
         val summary = OfflineSyncSummary(
             uploaded = uploaded.get(),
             downloaded = downloaded.get(),

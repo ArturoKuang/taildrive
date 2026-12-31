@@ -63,11 +63,11 @@ class SharedPlaceTest : OfflineSyncTestCase() {
             sync()
             assertSettled("Vault/ReadMe.md", "upper $round", "Vault/readme.md")
 
+            // Deleting one makes room for the other. Nobody has to rename anything any more.
             assertTrue(local("Vault/ReadMe.md").delete())
-            sync()
+            assertEquals(OfflineSyncSummary(downloaded = 1, deletedRemote = 1), sync())
             assertFalse(repo.exists("Vault/ReadMe.md"))
             assertEquals("lower $round", repo.readText("Vault/readme.md"))
-            sync()
             assertEquals("lower $round", local("Vault/readme.md").readText())
             assertEquals(OfflineSyncSummary(), sync())
         }
