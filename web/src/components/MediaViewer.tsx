@@ -132,16 +132,17 @@ export function MediaViewer({
         let previewUrl: string;
         let posterUrl: string | null = null;
 
+        const thumbVersion = item.sha256 || String(item.version);
         if (usesToken) {
           const ticket = await createMediaTicket(item.path, 900, controller.signal);
           if (controller.signal.aborted) return;
           contentUrl = ticket.content_url;
           previewUrl = ticket.preview_url;
-          posterUrl = getThumbnailUrl(item.path, 512, ticket.ticket);
+          posterUrl = getThumbnailUrl(item.path, 512, ticket.ticket, thumbVersion);
         } else {
           contentUrl = getContentUrl(item.path, { version: item.sha256, disposition: 'inline' });
-          previewUrl = getThumbnailUrl(item.path, 1600);
-          posterUrl = getThumbnailUrl(item.path, 512);
+          previewUrl = getThumbnailUrl(item.path, 1600, null, thumbVersion);
+          posterUrl = getThumbnailUrl(item.path, 512, null, thumbVersion);
         }
 
         if (kind === 'image') {
@@ -184,7 +185,7 @@ export function MediaViewer({
         needsServerImagePreview(neighbor.name, neighbor.mime)
         || neighbor.size_bytes > DIRECT_ORIGINAL_IMAGE_LIMIT;
       img.src = preferPreview
-        ? getThumbnailUrl(neighbor.path, 1600)
+        ? getThumbnailUrl(neighbor.path, 1600, null, neighbor.sha256 || String(neighbor.version))
         : getContentUrl(neighbor.path, { version: neighbor.sha256, disposition: 'inline' });
       preloads.push(img);
     }

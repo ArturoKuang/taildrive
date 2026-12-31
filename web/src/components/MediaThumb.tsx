@@ -21,6 +21,7 @@ export function MediaThumb({ item, size, online }: MediaThumbProps) {
   const thumbnailable = !folder && online && item.size_bytes > 0 && isThumbnailable(item.name, item.mime);
   const video = !folder && isVideoFile(item.name, item.mime);
   const pixelSize = size === 'sm' ? 128 : 256;
+  const thumbVersion = item.sha256 || String(item.version);
   const usesToken = hasStoredToken();
 
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
@@ -36,7 +37,7 @@ export function MediaThumb({ item, size, online }: MediaThumbProps) {
     let created: string | undefined;
     void (async () => {
       try {
-        const blob = await fetchThumbnailBlob(item.path, pixelSize, controller.signal);
+        const blob = await fetchThumbnailBlob(item.path, pixelSize, controller.signal, thumbVersion);
         if (controller.signal.aborted) return;
         created = URL.createObjectURL(blob);
         setBlobUrl(created);
@@ -48,9 +49,9 @@ export function MediaThumb({ item, size, online }: MediaThumbProps) {
       controller.abort();
       if (created) URL.revokeObjectURL(created);
     };
-  }, [item.path, item.version, pixelSize, thumbnailable, usesToken]);
+  }, [item.path, thumbVersion, pixelSize, thumbnailable, usesToken]);
 
-  const imgSrc = !thumbnailable || failed ? null : (usesToken ? blobUrl : getThumbnailUrl(item.path, pixelSize));
+  const imgSrc = !thumbnailable || failed ? null : (usesToken ? blobUrl : getThumbnailUrl(item.path, pixelSize, null, thumbVersion));
 
   if (imgSrc) {
     return (

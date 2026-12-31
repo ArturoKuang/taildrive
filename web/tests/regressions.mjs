@@ -252,6 +252,94 @@ try {
     passed++;
   }
 
+  // Regression #45: Overwriting an image busts immutable thumbnail browser cache via content version param.
+  {
+    const sha1 = '1'.repeat(64);
+    const sha2 = '2'.repeat(64);
+    let currentSha = sha1;
+    let currentVersion = 1;
+    const thumbVersionsSeen = [];
+
+    const { context, page, pageErrors } = await newMockPage(browser, origin, async (route, req, url) => {
+      if (url.pathname === '/v1/health') {
+        await route.fulfill({ json: BASE_HEALTH });
+        return true;
+      }
+      if (url.pathname === '/v1/shares') {
+        await route.fulfill({ json: { items: [] } });
+        return true;
+      }
+      if (url.pathname === '/v1/files' && req.method() === 'GET') {
+        await route.fulfill({
+          json: {
+            path: '',
+            items: [makeItem({
+              id: 'f_img',
+              name: 'pic.png',
+              path: 'pic.png',
+              size_bytes: 100,
+              mime: 'image/png',
+              sha256: currentSha,
+              version: currentVersion,
+              etag: `"${currentSha}"`,
+            })],
+            next_cursor: null,
+          },
+        });
+        return true;
+      }
+      if (url.pathname === '/v1/files' && req.method() === 'PUT') {
+        currentSha = sha2;
+        currentVersion = 2;
+        await route.fulfill({
+          status: 200,
+          json: {
+            item: makeItem({
+              id: 'f_img',
+              name: 'pic.png',
+              path: 'pic.png',
+              size_bytes: 100,
+              mime: 'image/png',
+              sha256: currentSha,
+              version: currentVersion,
+              etag: `"${currentSha}"`,
+            }),
+            quota: BASE_HEALTH.quota,
+          },
+        });
+        return true;
+      }
+      if (url.pathname === '/v1/files/thumbnail') {
+        thumbVersionsSeen.push(url.searchParams.get('v'));
+        const fill = currentSha === sha1 ? '#ff0000' : '#0000ff';
+        await route.fulfill({
+          status: 200,
+          headers: {
+            'Content-Type': 'image/svg+xml',
+            'Cache-Control': 'public, max-age=31536000, immutable',
+          },
+          body: `<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4" fill="${fill}"/></svg>`,
+        });
+        return true;
+      }
+      return false;
+    });
+
+    await page.goto(origin + '/');
+    await page.locator('.file-row .media-thumb img').waitFor();
+    const src1 = await page.locator('.file-row .media-thumb img').getAttribute('src');
+    await page.locator('input[type="file"]').setInputFiles([{ name: 'pic.png', mimeType: 'image/png', buffer: Buffer.from('v2-bytes') }]);
+    await page.locator('.upload-item:has-text("pic.png") .upload-badge:has-text("Uploaded")').waitFor();
+    await page.waitForTimeout(200);
+    const src2 = await page.locator('.file-row .media-thumb img').getAttribute('src');
+    assert.notEqual(src1, src2, 'thumbnail URL must change after overwrite');
+    assert.ok(src2?.includes(`v=${sha2}`), `expected thumbnail URL to include v=${sha2}, got ${src2}`);
+    assert.deepEqual(thumbVersionsSeen.slice(0, 2), [sha1, sha2]);
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+    passed++;
+  }
+
   console.log('UI cases passed: ' + passed);
 } finally {
   await browser?.close();
