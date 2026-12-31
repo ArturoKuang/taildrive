@@ -3,7 +3,6 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        mpsc as std_mpsc,
     },
 };
 
@@ -20,7 +19,7 @@ use tokio::{
 };
 
 #[cfg(unix)]
-use crate::stripes::{Stripe, hash_stripes, write_stripes};
+use crate::stripes::StripeSink;
 use crate::{
     FfiError,
     control::StopSignal,
@@ -330,19 +329,12 @@ async fn fetch_stripes(
     // HTTP workers never wait on disk `pwrite` before fetching the next stripe; a single
     // blocking writer writes stripes via `write_at` and hands the L3-hot `Bytes` directly to
     // the ordered SHA-256 hasher (spilling to disk read-back only if out-of-order RAM > 32 MiB).
-    let (write_tx, write_rx) = tokio::sync::mpsc::channel::<Stripe>(worker_count.clamp(2, 4));
-    let (hash_tx, hash_rx) = std_mpsc::channel::<Stripe>();
-
-    let writer_file = shared_file.clone();
-    let writer_state = state.clone();
     // A failed write ends the download. The workers stop without an error of their own, so the
     // writer's is the one reported.
-    let writer_handle = tokio::task::spawn_blocking(move || {
-        write_stripes(&writer_file, write_rx, hash_tx).inspect_err(|_| writer_state.stop.abort())
+    let writer_state = state.clone();
+    let (write_tx, sink) = StripeSink::start(shared_file, worker_count.clamp(2, 4), move || {
+        writer_state.stop.abort();
     });
-
-    let hash_file = shared_file.clone();
-    let hasher_handle = tokio::task::spawn_blocking(move || hash_stripes(&hash_file, hash_rx));
 
     let mut handles = Vec::with_capacity(worker_count);
     let mut initial = Some(first_stripe);
@@ -410,29 +402,14 @@ async fn fetch_stripes(
         }
     }
 
-    let write_res = writer_handle.await.map_err(|e| {
-        ParallelOutcome::Error(FfiError::Io {
-            message: e.to_string(),
-        })
-    })?;
+    let hashed = sink.finish().await;
     if let Some(err) = first_err {
-        let _ = hasher_handle.await;
         return Err(ParallelOutcome::Error(err));
     }
-    write_res.map_err(|e| ParallelOutcome::Error(e.into()))?;
+    let (hashed_stripes, actual_hash) = hashed.map_err(|e| ParallelOutcome::Error(e.into()))?;
     if state.mutated.load(Ordering::Acquire) {
-        let _ = hasher_handle.await;
         return Err(ParallelOutcome::Mutated);
     }
-
-    let (hashed_stripes, actual_hash) = hasher_handle
-        .await
-        .map_err(|e| {
-            ParallelOutcome::Error(FfiError::Io {
-                message: e.to_string(),
-            })
-        })?
-        .map_err(|e| ParallelOutcome::Error(e.into()))?;
 
     if hashed_stripes != total_stripes || actual_hash != meta.sha256 {
         return Err(ParallelOutcome::Error(FfiError::Integrity {

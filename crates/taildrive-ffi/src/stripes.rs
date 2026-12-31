@@ -1,10 +1,19 @@
 //! Writes downloaded stripes to disk and hashes them in file order.
 
-use std::{collections::BTreeMap, fs::File, io, os::unix::fs::FileExt, sync::mpsc as std_mpsc};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io,
+    os::unix::fs::FileExt,
+    sync::{Arc, mpsc as std_mpsc},
+};
 
 use bytes::Bytes;
 use taildrive_core::hash::Sha256Hasher;
-use tokio::sync::mpsc;
+use tokio::{
+    sync::mpsc,
+    task::{JoinHandle, spawn_blocking},
+};
 
 /// A stripe's index, its offset in the file, and its content.
 pub(crate) type Stripe = (usize, u64, Bytes);
@@ -18,8 +27,41 @@ enum HashSlice {
     OnDisk { offset: u64, len: usize },
 }
 
+/// The two tasks that every stripe passes through: the writer, then the hasher.
+pub(crate) struct StripeSink {
+    writer: JoinHandle<io::Result<()>>,
+    hasher: JoinHandle<io::Result<(usize, String)>>,
+}
+
+impl StripeSink {
+    /// Starts both tasks and returns the queue that feeds them. `on_failed_write` runs as soon as
+    /// a write fails, when no more stripes are accepted.
+    pub(crate) fn start(
+        file: Arc<File>,
+        queue: usize,
+        on_failed_write: impl FnOnce() + Send + 'static,
+    ) -> (mpsc::Sender<Stripe>, Self) {
+        let (write_tx, write_rx) = mpsc::channel(queue);
+        let (hash_tx, hash_rx) = std_mpsc::channel();
+        let written = file.clone();
+        let writer = spawn_blocking(move || {
+            write_stripes(&written, write_rx, hash_tx).inspect_err(|_| on_failed_write())
+        });
+        let hasher = spawn_blocking(move || hash_stripes(&file, hash_rx));
+        (write_tx, Self { writer, hasher })
+    }
+
+    /// Call after dropping every sender. Returns once both tasks have ended and released the
+    /// file, with the number of stripes hashed and the digest.
+    pub(crate) async fn finish(self) -> io::Result<(usize, String)> {
+        let (written, hashed) = tokio::join!(self.writer, self.hasher);
+        written??;
+        hashed?
+    }
+}
+
 /// Writes stripes at their offsets and passes each one on to the hasher.
-pub(crate) fn write_stripes(
+fn write_stripes(
     file: &File,
     mut stripes: mpsc::Receiver<Stripe>,
     written_tx: std_mpsc::Sender<Stripe>,
@@ -43,10 +85,7 @@ pub(crate) fn write_stripes(
 }
 
 /// Hashes stripes in file order. Returns how many it hashed and the digest.
-pub(crate) fn hash_stripes(
-    file: &File,
-    stripes: std_mpsc::Receiver<Stripe>,
-) -> io::Result<(usize, String)> {
+fn hash_stripes(file: &File, stripes: std_mpsc::Receiver<Stripe>) -> io::Result<(usize, String)> {
     let mut hasher = Sha256Hasher::new();
     let mut expected_idx = 0usize;
     let mut pending: BTreeMap<usize, HashSlice> = BTreeMap::new();
@@ -103,4 +142,24 @@ fn read_exact_at(file: &File, buf: &mut [u8], mut offset: u64) -> io::Result<()>
         offset += n as u64;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_failed_write_still_waits_for_the_hasher() {
+        let file = Arc::new(tempfile::tempfile().unwrap());
+        let (stripes, sink) = StripeSink::start(file.clone(), 4, || {});
+        // Enough work to keep the hasher busy long after the write that fails.
+        let content = Bytes::from(vec![7; 8 * 1024 * 1024]);
+        for index in 0..8 {
+            stripes.send((index, 0, content.clone())).await.unwrap();
+        }
+        stripes.send((8, u64::MAX, content)).await.unwrap();
+        drop(stripes);
+        sink.finish().await.unwrap_err();
+        assert_eq!(Arc::strong_count(&file), 1, "a task still holds the file");
+    }
 }
