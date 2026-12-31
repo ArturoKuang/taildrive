@@ -256,15 +256,11 @@ impl Drive {
             .spool
             .stage(body, size, &hash, &reservation.disk_remaining, false)
             .await?;
-        let (retired, _) = self
-            .publish(staged, reservation, &hash, None, None, move |conn, key, _| {
-                let _session = session;
-                db::record_part(conn, &upload.id, number, key, size)
-            })
-            .await?;
-        if retired {
-            self.mark_and_collect_garbage().await;
-        }
+        self.publish(staged, reservation, &hash, None, None, move |conn, key, _| {
+            let _session = session;
+            Ok(((), db::record_part(conn, &upload.id, number, key, size)?))
+        })
+        .await?;
         Ok(())
     }
 
@@ -310,7 +306,6 @@ impl Drive {
         let hash = file.sha256.clone();
         let invalidate = Some(file.path.to_string());
         let upload_id = upload.as_ref().map(|(id, _)| id.clone());
-        let had_upload = upload_id.is_some();
         let limit = self.quota_limit;
         let ((item, created, used), disk) = self
             .publish(staged, reservation, &hash, invalidate, upload_id, move |conn, key, reserved| {
@@ -338,13 +333,9 @@ impl Drive {
                 {
                     return Err(quota_exceeded(limit, projected, promised, 0));
                 }
-                Ok((item, created, projected))
+                Ok(((item, created, projected), !created || upload.is_some()))
             })
             .await?;
-        if !created || had_upload {
-            self.has_garbage.store(true, Ordering::Release);
-        }
-        self.collect_garbage().await;
         Ok((
             UploadResponse {
                 item,
@@ -354,6 +345,8 @@ impl Drive {
         ))
     }
 
+    /// Runs to the end even if the client disconnects. `commit` also returns whether it retired
+    /// blobs, which are then removed here.
     async fn publish<T, F>(
         self: &Arc<Self>,
         mut staged: StagedFile,
@@ -365,7 +358,7 @@ impl Drive {
     ) -> ApiResult<(T, Disk)>
     where
         T: Send + 'static,
-        F: FnOnce(&Connection, &str, u64) -> ApiResult<T> + Send + 'static,
+        F: FnOnce(&Connection, &str, u64) -> ApiResult<(T, bool)> + Send + 'static,
     {
         let drive = self.clone();
         let key = format!("{}/{}", &hash[..2], db::id("b"));
@@ -379,7 +372,7 @@ impl Drive {
                     let reserved = Reserved::collect(&mut slots, Some(&reservation));
                     let disk = drive.disk().await?;
                     drive.check_disk(disk.spool_free, reserved.disk, 0)?;
-                    let committed = drive
+                    let (committed, retired) = drive
                         .db
                         .run(move |conn| {
                             let tx = conn.transaction()?;
@@ -402,6 +395,9 @@ impl Drive {
                     }
                     guard.disarm();
                     drop(reservation);
+                    if retired {
+                        drive.has_garbage.store(true, Ordering::Release);
+                    }
                     Ok((committed, disk))
                 }
                 .await;
@@ -409,6 +405,7 @@ impl Drive {
                 if let Some(cleanup) = guard.rollback() {
                     let _ = cleanup.await;
                 }
+                drive.collect_garbage().await;
                 result
             })
             .await

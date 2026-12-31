@@ -1608,6 +1608,33 @@ async fn an_abort_never_removes_a_finished_file() {
     server.stop().await;
 }
 
+/// A write that commits also removes what it replaced, whether or not its client is still there.
+#[tokio::test]
+async fn replaced_content_is_removed_after_the_client_has_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = DelayedStorage::new(&dir, 100 * CLIP, false).await;
+    let server = Server::start(config(&dir, 10 * CLIP), Some(storage.clone())).await;
+    let client = server.typed();
+    put(&client, "note.md", b"old").await;
+    let id = client.init_upload(&clip()).await.unwrap().upload_id;
+    clip_part(&client, &id, 1, b'a').await.unwrap();
+
+    storage.block_publish.store(true, Ordering::SeqCst);
+    hang_up(put(&client, "note.md", b"new")).await;
+    storage.release_publish.notify_one();
+    until(|| files(&dir.path().join("blobs")).len() == 2).await;
+    hang_up(clip_part(&client, &id, 1, b'b')).await;
+    storage.release_publish.notify_one();
+    until(|| {
+        let blobs = files(&dir.path().join("blobs"));
+        blobs.len() == 2 && blobs.iter().all(|p| std::fs::read(p).unwrap()[0] != b'a')
+    })
+    .await;
+    storage.block_publish.store(false, Ordering::SeqCst);
+    assert_eq!(read(&client, "note.md").await, "new");
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn public_shares_are_read_only_expire_and_can_be_revoked() {
     let dir = tempfile::tempdir().unwrap();
