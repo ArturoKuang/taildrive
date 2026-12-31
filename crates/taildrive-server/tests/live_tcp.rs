@@ -2058,3 +2058,55 @@ async fn restart_reclaims_objects_published_before_metadata_commit() {
     assert!(files(&snapshot.path().join("blobs")).is_empty());
     recovered.stop().await;
 }
+
+#[tokio::test]
+async fn active_media_stream_survives_overwrite_and_releases_blob() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = config(&dir, 40 * 1024 * 1024);
+    cfg.stream_cache_bytes = 4 * 1024 * 1024;
+    let server = Server::start(cfg, None).await;
+    let client = server.typed();
+    let video = Bytes::from(vec![7; 32 * 1024 * 1024]);
+    client
+        .put_file(
+            "video.mp4",
+            UploadBody::from_bytes(video.clone()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let url = server.url("/v1/files/content?path=video.mp4");
+    let mut response = server
+        .http
+        .get(&url)
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    let first = response.chunk().await.unwrap().unwrap();
+    let share = client
+        .create_share(&CreateShareRequest {
+            path: "video.mp4".to_owned(),
+            expires_in_seconds: 60,
+        })
+        .await
+        .unwrap();
+    let shared = server.http.get(server.url(&share.url)).send().await.unwrap();
+    assert_eq!(shared.status(), StatusCode::OK);
+    put(&client, "video.mp4", b"replacement").await;
+    let current = server
+        .http
+        .get(&url)
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(current.bytes().await.unwrap(), &b"replacement"[..]);
+    assert_eq!(first, video.slice(..first.len()));
+    assert_eq!(response.bytes().await.unwrap(), video.slice(first.len()..));
+    assert_eq!(files(&dir.path().join("blobs")).len(), 2);
+    drop(shared); // A cancelled public GET must release the remaining lease too.
+    until(|| files(&dir.path().join("blobs")).len() == 1).await;
+    server.stop().await;
+}

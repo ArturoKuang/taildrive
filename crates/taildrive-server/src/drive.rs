@@ -1,3 +1,4 @@
+mod reads;
 mod rollback;
 
 use rollback::BlobRollback;
@@ -49,6 +50,7 @@ pub(crate) struct Drive {
     floor: u64,
     reservations: RwLock<Vec<Weak<Reservation>>>,
     upload_locks: [Arc<RwLock<()>>; UPLOAD_LOCKS],
+    reads: reads::Reads,
     garbage_lock: Mutex<()>,
     has_garbage: AtomicBool,
     tasks: TaskTracker,
@@ -114,6 +116,7 @@ impl Drive {
             floor: config.free_floor_bytes,
             reservations: RwLock::new(Vec::new()),
             upload_locks: std::array::from_fn(|_| Arc::new(RwLock::new(()))),
+            reads: reads::Reads::default(),
             garbage_lock: Mutex::new(()),
             has_garbage: AtomicBool::new(true),
             tasks,
@@ -577,16 +580,16 @@ impl Drive {
         self.db.run(move |conn| db::shared_file(conn, &token)).await
     }
 
-    pub(crate) async fn open_file(&self, path: DrivePath, headers: &HeaderMap) -> ApiResult<OpenOutcome> {
+    pub(crate) async fn open_file(self: &Arc<Self>, path: DrivePath, headers: &HeaderMap) -> ApiResult<OpenOutcome> {
         let _guard = self.reservations.read().await;
         let entry = self.lookup_file(path).await?;
-        self.stream.open_entry(entry, headers).await
+        self.open_pinned(entry, headers).await
     }
 
-    pub(crate) async fn open_share(&self, token: String, headers: &HeaderMap) -> ApiResult<OpenOutcome> {
+    pub(crate) async fn open_share(self: &Arc<Self>, token: String, headers: &HeaderMap) -> ApiResult<OpenOutcome> {
         let _guard = self.reservations.read().await;
         let entry = self.db.run(move |conn| db::shared_file(conn, &token)).await?;
-        self.stream.open_entry(entry, headers).await
+        self.open_pinned(entry, headers).await
     }
 
     async fn lookup_file(&self, path: DrivePath) -> ApiResult<Entry> {
@@ -616,7 +619,8 @@ impl Drive {
         if keys.is_empty() {
             return;
         }
-        let results: Vec<Option<String>> = stream::iter(keys)
+        let ready = keys.into_iter().filter(|key| !self.reads.defer_if_reading(key));
+        let results: Vec<Option<String>> = stream::iter(ready)
             .map(|key| async move {
                 self.stream.invalidate(&key);
                 match self.storage.delete(&key).await {
