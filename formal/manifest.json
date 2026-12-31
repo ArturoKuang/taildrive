@@ -178,6 +178,7 @@
       },
       "non_goals": [
         "POSIX symlink traversal rejection, .DS_Store filtering, and APFS mtime/inode hash-cache invalidation.",
+        "Relocation of moved placeholders, repair of damaged placeholders, held-back unreadable items, case-only renames and the baseline reset for a missing sync folder (covered by PlaceholderSafetyTests.swift against a loopback server).",
         "Network transport retries, per-path SyncControl pause/block UI state, and streaming download progress callbacks.",
         "Multi-client mid-sync races on unconditional DELETE /v1/files or new-file PUT without If-None-Match (documented as real-code findings; modeled separately under BUG_MODE = \"unconditional_delete_race\")."
       ]

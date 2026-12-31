@@ -18,6 +18,13 @@
  * Kotlin and Swift APIs. Independent transfers may run concurrently in the
  * clients. This model checks the serial plan, not all worker interleavings.
  *
+ * A placeholder counts as a file with the content hash it stands for. One the user moved is
+ * planned as a local file at its new path. The worker copies the cloud content there before
+ * bottom-up deletes, and holds back the delete of the old path if the copy fails. Items the
+ * scan cannot read, and everything below them, get no actions. A sync folder that went missing
+ * restarts from an empty baseline. PlaceholderSafetyTests.swift covers these steps, which
+ * happen outside the planner modeled here.
+ *
  * Atomic boundaries modeled:
  *   - StartSync: remoteSnapshot + mirror.scan + plan_folder_sync + checkpoint
  *     equal/deleted pruning (SyncWorker.swift:162-193).
