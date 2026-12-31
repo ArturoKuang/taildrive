@@ -93,7 +93,7 @@
 ```
    - Optional `If-Match: <etag>` deletes only that version. A folder has no ETag, so its tag is its quoted `id`. Any other item at the path is `409 ERR_CONFLICT`, and a missing one stays `404`.
    - Sync clients always send a precondition on `PUT`, `complete` and `DELETE`. Requests without one stay unconditional, for older clients.
-   - The Web UI sends one on every upload: the ETag of the row on screen when the user picked the file, or `If-None-Match: *` if no row showed it. On `409` the upload stops and offers Replace, which sends the reported `current_etag`. If that ETag is the upload's own hash, an earlier attempt committed and the upload is done.
+   - The Web UI sends one on every upload: the ETag of the row on screen when the user picked the file, or `If-None-Match: *` if no row showed it. On `409` the upload stops and offers Replace, which sends the reported `current_etag`. If that ETag is the upload's own hash, an earlier attempt committed and the upload is done. Leaving the page ends its open upload sessions, except one that is completing.
 
 ### Storage Adapter Interface (Local FS in Slice 1 -> S3/SeaweedFS/Garage Drop-In)
 ```ts

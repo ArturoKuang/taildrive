@@ -134,7 +134,17 @@ export function useUploadQueue(options: UseUploadQueueOptions) {
 
   useEffect(() => {
     const active = controllers.current;
+    // Nothing can resume these uploads once the page is gone, and an open session holds the path and
+    // its quota. One that is completing may be about to commit.
+    const endSessions = () => {
+      for (const { checkpoint, phase } of tasksRef.current) {
+        if (checkpoint && phase !== 'completing') void discardCheckpoint(checkpoint).catch(() => {});
+      }
+    };
+    window.addEventListener('pagehide', endSessions);
     return () => {
+      window.removeEventListener('pagehide', endSessions);
+      endSessions();
       for (const controller of active.values()) controller.abort();
     };
   }, []);
@@ -504,7 +514,10 @@ export function useUploadQueue(options: UseUploadQueueOptions) {
         await discardCheckpoint(task.checkpoint);
       } catch (error) {
         optionsRef.current.onApiError(error);
-        updateTask(id, { errorMessage: error instanceof Error ? error.message : 'Unable to discard upload' });
+        updateTask(id, {
+          phase: 'failed',
+          errorMessage: error instanceof Error ? error.message : 'Unable to discard upload',
+        });
         return;
       } finally {
         controllers.current.delete(id);
@@ -527,11 +540,17 @@ export function useUploadQueue(options: UseUploadQueueOptions) {
     },
     cancelTask: (id: string) => {
       pendingQueue.current = pendingQueue.current.filter((queuedId) => queuedId !== id);
+      pendingRehash.current.delete(id);
       const ctrl = controllers.current.get(id);
       if (ctrl) {
         ctrl.abort();
       } else {
-        replaceTasks(tasksRef.current.filter((entry) => entry.id !== id));
+        const task = tasksRef.current.find((entry) => entry.id === id);
+        if (task?.checkpoint) {
+          void dismissTask(id);
+        } else {
+          replaceTasks(tasksRef.current.filter((entry) => entry.id !== id));
+        }
       }
     },
     dismissTask: (id: string) => { void dismissTask(id); },

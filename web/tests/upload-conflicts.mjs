@@ -6,21 +6,22 @@ import { createServer } from 'node:http';
 import { chromium } from 'playwright';
 
 // An upload must not destroy a file the user was not shown, or a version newer than the one they saw.
-// Only built assets and an in-memory drive. No credentials or access to the live host.
-const server = createServer(async (req, res) => {
-  const path = req.url === '/' ? '/index.html' : req.url;
+// Each case has its own loopback server with the built assets and an in-memory drive. Requests are
+// not mocked in the browser, because that drops the ones a page sends while it closes.
+async function sendAsset(url, res) {
+  const path = url.pathname === '/' ? '/index.html' : url.pathname;
   const mime = { html: 'text/html', css: 'text/css', js: 'text/javascript' }[path.split('.').pop()];
-  if (!mime || !(path === '/index.html' || /^\/assets\/[\w.-]+$/.test(path))) {
-    res.writeHead(404).end();
-    return;
-  }
-  try {
-    const bytes = await readFile('dist' + path);
-    res.writeHead(200, { 'Content-Type': mime }).end(bytes);
-  } catch {
-    res.writeHead(404).end();
-  }
-});
+  if (!mime || !(path === '/index.html' || /^\/assets\/[\w.-]+$/.test(path))) return res.writeHead(404).end();
+  return res.writeHead(200, { 'Content-Type': mime }).end(await readFile('dist' + path));
+}
+
+function send(res, status, json) {
+  res.writeHead(status, json ? { 'Content-Type': 'application/json' } : {}).end(json && JSON.stringify(json));
+}
+
+function fail(res, status, code, message, details = {}) {
+  send(res, status, { error: { code, message, retryable: false, details } });
+}
 
 const GiB = 1024 ** 3;
 const quota = {
@@ -46,6 +47,9 @@ class Drive {
   partUploads = 0;
   discarded = 0;
   failParts = false;
+  full = false;
+  /** While set, single uploads wait for it. */
+  stall = null;
   loseResponse = false;
   /** Runs once, just before the next upload commits. */
   beforeCommit = null;
@@ -65,23 +69,19 @@ class Drive {
     };
   }
 
-  fail(route, status, code, message, details = {}) {
-    return route.fulfill({ status, json: { error: { code, message, retryable: false, details } } });
-  }
-
-  async commit(route, path, session) {
-    const headers = route.request().headers();
+  async commit({ headers }, res, path, session) {
     const step = this.beforeCommit;
     this.beforeCommit = null;
-    step?.();
+    await step?.();
     const current = this.files.get(path);
     const currentEtag = current?.sha256 ? `"${current.sha256}"` : null;
+    if (this.full) return fail(res, 507, 'ERR_QUOTA_EXCEEDED', 'storage limit reached');
     const ifMatch = headers['if-match'];
     const ifNoneMatch = headers['if-none-match'];
     this.conditions.push(ifMatch ?? (ifNoneMatch === '*' ? 'create' : 'none'));
-    if (current?.type === 'folder') return this.fail(route, 409, 'ERR_CONFLICT', 'path is a folder', { path });
+    if (current?.type === 'folder') return fail(res, 409, 'ERR_CONFLICT', 'path is a folder', { path });
     if ((ifMatch && ifMatch !== currentEtag) || (ifNoneMatch === '*' && current)) {
-      return this.fail(route, 409, 'ERR_CONFLICT', 'precondition failed', { path, current_etag: currentEtag });
+      return fail(res, 409, 'ERR_CONFLICT', 'precondition failed', { path, current_etag: currentEtag });
     }
     if (current) this.replaced.push(current.sha256);
     const sha256 = headers['x-content-sha256'];
@@ -90,44 +90,44 @@ class Drive {
     if (this.loseResponse) {
       this.loseResponse = false;
       this.afterLoss?.();
-      return route.abort('connectionreset');
+      return res.destroy();
     }
-    return route.fulfill({ status: 201, json: { item: this.item(path), quota } });
+    return send(res, 201, { item: this.item(path), quota });
   }
 
-  async handle(route) {
-    const req = route.request();
-    const url = new URL(req.url());
-    const method = req.method();
+  async handle(req, res, url) {
+    const { method } = req;
+    const body = Buffer.concat(await req.toArray());
     if (url.pathname === '/v1/health') {
-      return route.fulfill({ json: { status: 'ok', node: 'test', tailnet_user: 'tester', storage_driver: 'local-fs', quota } });
+      return send(res, 200, { status: 'ok', node: 'test', tailnet_user: 'tester', storage_driver: 'local-fs', quota });
     }
-    if (url.pathname === '/v1/shares') return route.fulfill({ json: { items: [] } });
+    if (url.pathname === '/v1/shares') return send(res, 200, { items: [] });
     if (url.pathname === '/v1/files' && method === 'GET') {
       if (this.holdListing) await this.holdListing;
-      return route.fulfill({ json: { path: '', items: [...this.files.keys()].map((path) => this.item(path)), next_cursor: null } });
+      return send(res, 200, { path: '', items: [...this.files.keys()].map((path) => this.item(path)), next_cursor: null });
     }
     if (url.pathname === '/v1/files' && method === 'PUT') {
-      return this.commit(route, url.searchParams.get('path'));
+      await this.stall;
+      return this.commit(req, res, url.searchParams.get('path'));
     }
     if (url.pathname === '/v1/uploads' && method === 'POST') {
       const id = 'u' + ++this.created;
-      this.sessions.set(id, req.postDataJSON().path);
-      return route.fulfill({ status: 201, json: { upload_id: id, part_size: PART_SIZE } });
+      this.sessions.set(id, JSON.parse(body).path);
+      return send(res, 201, { upload_id: id, part_size: PART_SIZE });
     }
     const [, id, action] = url.pathname.match(/^\/v1\/uploads\/(\w+)(?:\/(\w+))?/) ?? [];
-    if (!this.sessions.has(id)) return this.fail(route, 404, 'ERR_NOT_FOUND', 'not found');
+    if (!this.sessions.has(id)) return fail(res, 404, 'ERR_NOT_FOUND', 'not found');
     if (method === 'DELETE') {
       this.discarded++;
       this.sessions.delete(id);
-      return route.fulfill({ status: 204 });
+      return send(res, 204);
     }
     if (action === 'parts') {
-      if (this.failParts && !url.pathname.endsWith('/1')) return this.fail(route, 400, 'ERR_BAD_REQUEST', 'part refused');
+      if (this.failParts && !url.pathname.endsWith('/1')) return fail(res, 400, 'ERR_BAD_REQUEST', 'part refused');
       this.partUploads++;
-      return route.fulfill({ status: 204 });
+      return send(res, 204);
     }
-    return this.commit(route, this.sessions.get(id), id);
+    return this.commit(req, res, this.sessions.get(id), id);
   }
 }
 
@@ -160,6 +160,11 @@ async function refused(page, message) {
 async function replace(page) {
   await button(page, 'Replace').click();
   await uploaded(page);
+}
+
+async function ended(drive) {
+  for (let i = 0; drive.sessions.size && i < 100; i++) await new Promise((resolve) => { setTimeout(resolve, 50); });
+  assert.equal(drive.sessions.size, 0, 'the server session is still open');
 }
 
 /** [name, files on the drive when the page opens, steps] */
@@ -297,6 +302,64 @@ const cases = [
     holds(drive, other);
     assert.deepEqual(drive.replaced, []);
   }],
+  ['multipart: Replace uploads again when the server ended the session', {}, async (page, drive) => {
+    drive.beforeCommit = () => drive.put(NAME, other);
+    await pick(page, mineLarge);
+    await refused(page, EXISTS);
+    drive.sessions.clear();
+    await replace(page);
+    holds(drive, mineLarge);
+    assert.deepEqual(drive.replaced, [sha(other)]);
+    assert.equal(drive.partUploads, 6);
+  }],
+  ['multipart: reloading after a conflict ends the session', {}, async (page, drive) => {
+    drive.beforeCommit = () => drive.put(NAME, other);
+    await pick(page, mineLarge);
+    await refused(page, EXISTS);
+    await page.reload();
+    await ended(drive);
+    holds(drive, other);
+  }],
+  ['multipart: closing the tab after a quota failure ends the session', {}, async (page, drive) => {
+    drive.full = true;
+    await pick(page, mineLarge);
+    await row(page).getByText('storage limit reached').waitFor();
+    assert.equal(drive.sessions.size, 1);
+    await page.goto('about:blank');
+    await ended(drive);
+  }],
+  ['multipart: leaving while the upload completes does not end it', {}, async (page, drive) => {
+    let release;
+    const left = new Promise((resolve) => { release = resolve; });
+    let completing;
+    const started = new Promise((resolve) => { completing = resolve; });
+    drive.beforeCommit = async () => { completing(); await left; };
+    await pick(page, mineLarge);
+    await started;
+    await page.goto('about:blank');
+    release();
+    await page.waitForTimeout(300);
+    assert.equal(drive.discarded, 0);
+  }],
+  ['multipart: cancelling a queued Replace ends the session', {}, async (page, drive) => {
+    drive.beforeCommit = () => drive.put(NAME, other);
+    await pick(page, mineLarge);
+    await refused(page, EXISTS);
+    let release;
+    drive.stall = new Promise((resolve) => { release = resolve; });
+    await page.locator('input[type="file"]').setInputFiles([1, 2, 3, 4].map((n) => (
+      { name: `slot${n}.txt`, mimeType: 'text/plain', buffer: Buffer.from(`slot ${n}`) })));
+    await page.locator('.upload-badge', { hasText: 'Uploading' }).nth(3).waitFor();
+    const queued = page.locator('.upload-item', { hasText: NAME });
+    await queued.getByRole('button', { name: 'Replace', exact: true }).click();
+    await queued.getByText('Queued').waitFor();
+    await queued.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await queued.waitFor({ state: 'detached' });
+    await ended(drive);
+    holds(drive, other);
+    release();
+    await page.locator('.upload-badge', { hasText: 'Uploaded' }).nth(3).waitFor();
+  }],
   ['multipart: the same bytes from another device finish the upload', {}, async (page, drive) => {
     drive.beforeCommit = () => drive.put(NAME, mineLarge);
     await pick(page, mineLarge);
@@ -306,9 +369,6 @@ const cases = [
   }],
 ];
 
-server.listen(0, '127.0.0.1');
-await once(server, 'listening');
-const origin = 'http://127.0.0.1:' + server.address().port;
 let browser;
 
 async function open(files, holdListing) {
@@ -320,17 +380,24 @@ async function open(files, holdListing) {
   page.setDefaultTimeout(15000);
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
-  await page.route('**/*', (route) => {
-    const { origin: from, pathname } = new URL(route.request().url());
-    if (from !== origin) return route.abort();
-    return pathname === '/' || pathname.startsWith('/assets/') ? route.continue() : drive.handle(route);
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const done = url.pathname.startsWith('/v1/') ? drive.handle(req, res, url) : sendAsset(url, res);
+    done.catch((error) => { if (!req.destroyed) errors.push(error.message); res.destroy(); });
   });
-  await page.goto(origin + '/');
-  return { context, page, drive, errors };
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  await page.goto(`http://127.0.0.1:${server.address().port}/`);
+  const close = async () => {
+    await context.close();
+    server.close();
+    server.closeAllConnections();
+  };
+  return { page, drive, errors, close };
 }
 
 async function run([name, files, steps]) {
-  const { context, page, drive, errors } = await open(files);
+  const { page, drive, errors, close } = await open(files);
   try {
     const count = Object.keys(files).length;
     await (count ? page.locator('.file-name-text') : page.getByText('This folder is empty')).first().waitFor();
@@ -339,13 +406,13 @@ async function run([name, files, steps]) {
   } catch (error) {
     throw new Error(`${name}\n${error.message}`);
   } finally {
-    await context.close();
+    await close();
   }
 }
 
 async function runBeforeListing() {
   let release;
-  const { context, page, drive } = await open({ [NAME]: v1 }, new Promise((resolve) => { release = resolve; }));
+  const { page, drive, close } = await open({ [NAME]: v1 }, new Promise((resolve) => { release = resolve; }));
   try {
     await page.getByRole('button', { name: 'Upload' }).first().waitFor();
     await pick(page, mine);
@@ -355,7 +422,7 @@ async function runBeforeListing() {
     throw new Error(`single: a listing that has not loaded shows nothing\n${error.message}`);
   } finally {
     release();
-    await context.close();
+    await close();
   }
 }
 
@@ -368,5 +435,4 @@ try {
   if (failures.length) process.exitCode = 1;
 } finally {
   await browser?.close();
-  server.close();
 }

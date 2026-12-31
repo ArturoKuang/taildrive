@@ -447,6 +447,7 @@ export async function completeResumableUpload(
 export async function abortResumableUpload(uploadId: string): Promise<void> {
   await requestJson<void>(`/v1/uploads/${encodeURIComponent(uploadId)}`, {
     method: 'DELETE',
+    keepalive: true, // Also reaches the server while the page closes.
   });
 }
 
