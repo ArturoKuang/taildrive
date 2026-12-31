@@ -293,7 +293,8 @@ impl Blobs {
             };
             let room = (length - written) as usize;
             if chunk.len() > room {
-                file.write_all(&chunk[..room]).await?;
+                // Nothing in this request can be trusted. Go back to the offset it started from.
+                file.set_len(start).await?;
                 file.sync_data().await?;
                 return Err(SyncError::bad("body is longer than the declared range"));
             }

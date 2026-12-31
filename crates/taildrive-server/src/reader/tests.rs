@@ -717,6 +717,32 @@ async fn a_client_still_sending_a_book_can_read_the_507() {
 }
 
 #[tokio::test]
+async fn a_body_longer_than_its_range_leaves_the_upload_resumable() {
+    let srv = fresh().await;
+    let a = srv.pair("dev_a", "macos").await;
+    let book = b"0123456789".to_vec();
+    let hex = sha(&book);
+    let first = put(&srv, &a, &hex, book[..4].to_vec(), Some("bytes 0-3/10".to_owned())).await;
+    assert_eq!(first.status(), StatusCode::ACCEPTED);
+    // Chunked framing has no Content-Length for the server to compare with the range.
+    let chunks = futures_util::stream::iter([Ok::<_, std::io::Error>(b"456789 and more".to_vec())]);
+    let long = srv
+        .http
+        .put(srv.url(&format!("/v1/blobs/{hex}")))
+        .bearer_auth(&a)
+        .header("content-range", "bytes 4-9/10")
+        .body(reqwest::Body::wrap_stream(chunks))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(long.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(head(&srv, &a, &hex).await.2, Some(4), "a rejected range must not move the offset");
+    let rest = put(&srv, &a, &hex, book[4..].to_vec(), Some("bytes 4-9/10".to_owned())).await;
+    assert_eq!(rest.status(), StatusCode::CREATED);
+    srv.stop().await;
+}
+
+#[tokio::test]
 async fn disk_floor_blocks_book_uploads_with_507_but_records_still_push() {
     let srv = start(tempfile::tempdir().unwrap(), |c| c.free_floor_bytes = u64::MAX / 4).await;
     let a = srv.pair("dev_a", "macos").await;
