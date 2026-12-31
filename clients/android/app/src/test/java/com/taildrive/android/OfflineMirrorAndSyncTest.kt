@@ -575,6 +575,29 @@ class OfflineMirrorAndSyncTest {
     }
 
     @Test
+    fun standalonePinKeepsConcurrentEditDuringDownload() = runBlocking {
+        val repo = InMemoryTailDriveRepository()
+        repo.putFolder("Docs")
+        repo.putFile("Docs/note.md", "original")
+        val store = OfflineStore(metadataDir) { sharedMirrorDir }
+        val engine = OfflineSyncEngine(store, cacheDir)
+        val staged = File(cacheDir, "note.tmp").apply { writeText("original") }
+        val local = store.installPinnedFile("acct", repo.listAll("Docs").single(), staged, explicitPin = true)
+        repo.putFile("Docs/note.md", "remote")
+        val racing = object : TailDriveRepository by repo {
+            override suspend fun download(path: String, destination: File, progress: (TransferProgress) -> Unit) {
+                repo.download(path, destination, progress)
+                local.writeText("edit")
+            }
+        }
+        val result = engine.syncAccount("acct", racing)
+        assertEquals("edit", local.readText())
+        assertEquals(1, result.skippedErrors)
+        assertEquals(1, engine.syncAccount("acct", repo).conflicts)
+        assertEquals("remote", local.readText())
+    }
+
+    @Test
     fun unreadableFolderDoesNotDeleteRemoteChildren() = runBlocking {
         val repo = InMemoryTailDriveRepository()
         repo.putFolder("Docs")

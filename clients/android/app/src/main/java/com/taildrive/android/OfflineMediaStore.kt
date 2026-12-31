@@ -818,7 +818,12 @@ internal class OfflineStore(
         raw.lowercase().filter { it in 'a'..'z' || it in '0'..'9' }.ifEmpty { "default" }
 }
 
-internal fun installFileAtomically(source: File, target: File, replace: Boolean = true) {
+internal fun installFileAtomically(
+    source: File,
+    target: File,
+    replace: Boolean = true,
+    beforeInstall: () -> Unit = {},
+) {
     val parent = target.absoluteFile.parentFile
         ?: throw IllegalArgumentException("Target has no parent: ${target.path}")
     parent.mkdirs()
@@ -830,6 +835,7 @@ internal fun installFileAtomically(source: File, target: File, replace: Boolean 
             copyFileContents(source, staged)
             source.delete()
         }
+        beforeInstall()
         if (replace) {
             Files.move(staged.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
         } else {

@@ -814,7 +814,8 @@ internal class OfflineSyncEngine(
                                 }
                             }
                         } else if (baseline != null && liveSha.equals(baseline.sha256, ignoreCase = true)) {
-                            downloadStandalone(accountKey, repository, mirrorRoot, remote)
+                            val expected = LocalScanned(path, SyncNodeKind.File, localFile, localFile.length(), liveSha)
+                            downloadStandalone(accountKey, repository, mirrorRoot, remote, expected)
                             downloaded++
                         } else {
                             val scanned = LocalScanned(path, SyncNodeKind.File, localFile, localFile.length(), liveSha)
@@ -854,6 +855,7 @@ internal class OfflineSyncEngine(
         repository: TailDriveRepository,
         mirrorRoot: File,
         remote: DriveItem,
+        expected: LocalScanned? = null,
     ) {
         cacheDir.mkdirs()
         val tmp = File.createTempFile("sync-pin-", ".part", cacheDir)
@@ -861,7 +863,12 @@ internal class OfflineSyncEngine(
             repository.download(remote.path, tmp)
             val downloadedSha = tmp.digest().hex
             val target = offline.resolveMirrorPath(mirrorRoot, remote.path)
-            installFileAtomically(tmp, target)
+            installFileAtomically(tmp, target, replace = expected != null) {
+                if (!validateTargetBeforeOverwrite(target, expected)) {
+                    hashCache.remove(target.absolutePath)
+                    throw java.io.IOException("Offline file changed during download. Retry sync.")
+                }
+            }
             cacheStamp(target, target.length(), downloadedSha)
             recordSyncedFile(accountKey, mirrorRoot, remote, target, downloadedSha)
         } finally {
