@@ -252,6 +252,73 @@ try {
     passed++;
   }
 
+  // A failed discard keeps the upload as failed, never completes it, and frees its slot for waiting uploads.
+  {
+    let inits = 0;
+    let completes = 0;
+    let discardsFail = true;
+    let smallPuts = 0;
+    const heldDiscards = [];
+    const discarded = [];
+    const { context, page, pageErrors } = await newMockPage(browser, origin, async (route, req, url) => {
+      const method = req.method();
+      if (url.pathname === '/v1/health') {
+        await route.fulfill({ json: BASE_HEALTH });
+      } else if (url.pathname === '/v1/shares') {
+        await route.fulfill({ json: { items: [] } });
+      } else if (url.pathname === '/v1/files' && method === 'GET') {
+        await route.fulfill({ json: { path: '', items: [], next_cursor: null } });
+      } else if (url.pathname === '/v1/files' && method === 'PUT') {
+        smallPuts++;
+        await route.fulfill({ status: 201, json: { item: makeItem({ name: 'small.txt' }), quota: BASE_HEALTH.quota } });
+      } else if (url.pathname === '/v1/uploads') {
+        await route.fulfill({ status: 201, json: { upload_id: `u_${++inits}`, part_size: 4 * 1024 * 1024 } });
+      } else if (url.pathname.endsWith('/complete')) {
+        completes++;
+        return false;
+      } else if (/\/parts\/\d+$/.test(url.pathname)) {
+        await route.fulfill({ status: 400, json: { error: { code: 'ERR_BAD', message: 'boom', retryable: false, details: {} } } });
+      } else if (url.pathname.startsWith('/v1/uploads/') && method === 'DELETE') {
+        if (discardsFail) {
+          await new Promise((resolve) => heldDiscards.push(resolve));
+          await route.fulfill({ status: 503, json: { error: { code: 'ERR_BUSY', message: 'busy', retryable: true, details: {} } } });
+        } else {
+          discarded.push(url.pathname.split('/').pop());
+          await route.fulfill({ status: 204 });
+        }
+      } else {
+        return false;
+      }
+      return true;
+    });
+
+    await page.goto(origin + '/');
+    await page.locator('text=This folder is empty').waitFor();
+    const buffer = Buffer.alloc(9 * 1024 * 1024, 0x41);
+    const row = (name) => page.locator(`.upload-item:has-text("${name}")`);
+    const names = ['big1.bin', 'big2.bin', 'big3.bin', 'big4.bin'];
+    for (const name of names) {
+      await page.locator('input[type="file"]').setInputFiles([{ name, mimeType: 'application/octet-stream', buffer }]);
+      await row(name).locator('.upload-badge:has-text("Failed")').waitFor();
+    }
+    for (const name of names) await row(name).getByRole('button', { name: 'Dismiss' }).click();
+    while (heldDiscards.length < names.length) await page.waitForTimeout(20);
+    await page.locator('input[type="file"]').setInputFiles([{ name: 'small.txt', mimeType: 'text/plain', buffer: Buffer.from('x') }]);
+    await row('small.txt').locator('.upload-badge:has-text("Queued")').waitFor();
+    for (const release of heldDiscards) release();
+    await row('small.txt').locator('.upload-badge:has-text("Uploaded")').waitFor();
+    assert.equal(smallPuts, 1);
+    for (const name of names) await row(name).locator('.upload-badge:has-text("Failed")').waitFor();
+    discardsFail = false;
+    await row('big1.bin').getByRole('button', { name: 'Dismiss' }).click();
+    await row('big1.bin').waitFor({ state: 'detached' });
+    assert.deepEqual(discarded, ['u_1'], 'dismissing one upload must discard only its own session');
+    assert.equal(completes, 0, 'a dismissed upload must not complete');
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+    passed++;
+  }
+
   // Regression #45: Overwriting an image busts immutable thumbnail browser cache via content version param.
   {
     const sha1 = '1'.repeat(64);
@@ -532,6 +599,47 @@ try {
     passed++;
   }
 
+  // A large download that fails temporarily retries its ticket and starts the browser download only once.
+  {
+    let ticketCalls = 0;
+    const { context, page, pageErrors } = await newMockPage(browser, origin, async (route, _req, url) => {
+      if (url.pathname === '/v1/health') {
+        await route.fulfill({ json: { ...BASE_HEALTH, tailnet_user: null } });
+      } else if (url.pathname === '/v1/shares') {
+        await route.fulfill({ json: { items: [] } });
+      } else if (url.pathname === '/v1/files') {
+        await route.fulfill({
+          json: { path: '', items: [makeItem({ name: 'huge.iso', size_bytes: 300 * 1024 * 1024 })], next_cursor: null },
+        });
+      } else if (url.pathname === '/v1/files/stream-ticket') {
+        if (++ticketCalls === 1) {
+          await route.fulfill({ status: 503, json: { error: { code: 'ERR_BUSY', message: 'busy', retryable: true, details: {} } } });
+        } else {
+          await route.fulfill({ status: 201, json: { ticket: 'tk', expires_at_unix: 4070908800 } });
+        }
+      } else {
+        return false;
+      }
+      return true;
+    });
+
+    await page.addInitScript(() => {
+      localStorage.setItem('taildrive_bearer_token', 'test-tok');
+      window.savedLinks = [];
+      HTMLAnchorElement.prototype.click = function click() { window.savedLinks.push(this.href); };
+    });
+    await page.goto(origin + '/');
+    await page.getByRole('button', { name: 'More actions for huge.iso' }).click();
+    await page.getByRole('menuitem', { name: 'Download' }).click();
+    await page.waitForFunction(() => window.savedLinks.length > 0);
+    await page.waitForTimeout(1500);
+    assert.equal(ticketCalls, 2, 'a temporary ticket failure must be retried once');
+    assert.equal(await page.evaluate(() => window.savedLinks.length), 1, 'the browser download must start exactly once');
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+    passed++;
+  }
+
   // Regression #54: MIME types with parameters (charset) are normalized before preview and thumbnail classification.
   {
     const thumbPaths = [];
@@ -686,6 +794,36 @@ try {
     await page.waitForTimeout(200);
     assert.ok(healthStatuses.length >= 2, 'expected initial probe + refresh probe');
     assert.equal(healthStatuses.includes(401), false, `expected zero 401 probes, got ${JSON.stringify(healthStatuses)}`);
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+    passed++;
+  }
+
+  // A stale stored token must not block Tailscale sign-in, which the server checks first, and is then forgotten.
+  {
+    const authorization = [];
+    const { context, page, pageErrors } = await newMockPage(browser, origin, async (route, req, url) => {
+      if (url.pathname === '/v1/health') {
+        authorization.push(req.headers()['authorization'] ?? null);
+        await route.fulfill({ json: BASE_HEALTH });
+      } else if (url.pathname === '/v1/shares') {
+        await route.fulfill({ json: { items: [] } });
+      } else if (url.pathname === '/v1/files') {
+        authorization.push(req.headers()['authorization'] ?? null);
+        await route.fulfill({ json: { path: '', items: [], next_cursor: null } });
+      } else {
+        return false;
+      }
+      return true;
+    });
+
+    await page.addInitScript(() => localStorage.setItem('taildrive_bearer_token', 'stale-tok'));
+    await page.goto(origin + '/');
+    await page.locator('text=This folder is empty').waitFor();
+    assert.equal(await page.locator('#taildrive-token').count(), 0, 'Tailscale sign-in must not ask for a token');
+    assert.equal(authorization[0], 'Bearer stale-tok');
+    assert.ok(authorization.length > 1 && authorization.slice(1).every((value) => value === null), 'the stale token must not be sent again');
+    assert.equal(await page.evaluate(() => localStorage.getItem('taildrive_bearer_token')), null);
     assert.deepEqual(pageErrors, []);
     await context.close();
     passed++;

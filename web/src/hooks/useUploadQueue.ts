@@ -481,7 +481,9 @@ export function useUploadQueue(options: UseUploadQueueOptions) {
         });
         return;
       } finally {
+        // Also after a failed discard, or uploads waiting for this slot would stay queued.
         controllers.current.delete(id);
+        drainPendingQueue();
       }
     }
     replaceTasks(tasksRef.current.filter((entry) => entry.id !== id));
