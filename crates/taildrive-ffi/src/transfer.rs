@@ -189,10 +189,12 @@ async fn send_file(
     let size = tracker.total;
     if size <= SINGLE_UPLOAD_LIMIT {
         let _permit = tracker.stop.acquire(permits).await?;
+        let stop = tracker.stop.clone();
         let (bytes, digest) =
             tokio::task::spawn_blocking(move || -> Result<(Bytes, String), FfiError> {
                 let bytes = source.read(size as usize)?;
                 let digest = sha256_hex(&bytes);
+                source.confirm(&digest, &stop)?;
                 Ok((bytes, digest))
             })
             .await
@@ -285,23 +287,23 @@ async fn upload_parts_parallel(
 
     // Sequential disk reader producer (single sequential SSD pass).
     let reader_stop = tracker.stop.clone();
-    let reader_handle = tokio::task::spawn_blocking(move || -> Result<(), FfiError> {
+    let reader_handle = tokio::task::spawn_blocking(move || -> Result<UploadSource, FfiError> {
         let mut offset = 0_u64;
         while let Some((part_num, permit)) = permit_rx.blocking_recv() {
             if reader_stop.should_stop()? {
-                return Ok(());
+                return Ok(source);
             }
             let len = (total - offset).min(part_size) as usize;
             let bytes = source.read(len).inspect_err(|_| reader_stop.abort())?;
             offset += len as u64;
             if tx.blocking_send((part_num, bytes.clone(), permit)).is_err() {
-                return Ok(());
+                return Ok(source);
             }
             if hash_tx.send(bytes).is_err() {
-                return Ok(());
+                return Ok(source);
             }
         }
-        Ok(())
+        Ok(source)
     });
 
     let mut worker_handles = Vec::with_capacity(worker_count);
@@ -391,15 +393,15 @@ async fn upload_parts_parallel(
             }
         }
     }
-    match reader_handle.await {
-        Ok(Ok(())) => {}
+    let mut source = match reader_handle.await {
+        Ok(Ok(source)) => source,
         Ok(Err(err)) => return Err(first_err.unwrap_or(err)),
         Err(join_err) => {
             return Err(first_err.unwrap_or(FfiError::Io {
                 message: join_err.to_string(),
             }));
         }
-    }
+    };
     let full_sha256 = match full_hash_handle.await {
         Ok(hash) => hash,
         Err(join_err) => {
@@ -411,6 +413,15 @@ async fn upload_parts_parallel(
     if let Some(err) = first_err {
         return Err(err);
     }
+    let stop = tracker.stop.clone();
+    let full_sha256 = tokio::task::spawn_blocking(move || {
+        source.confirm(&full_sha256, &stop)?;
+        Ok::<_, FfiError>(full_sha256)
+    })
+    .await
+    .map_err(|e| FfiError::Io {
+        message: e.to_string(),
+    })??;
 
     tracker.report_exact(total)?;
     let complete = client.complete_upload(&session.upload_id, &full_sha256, if_match);
