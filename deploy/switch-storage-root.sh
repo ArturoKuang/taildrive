@@ -83,7 +83,10 @@ p.write_text(txt)
 
 ep = pathlib.Path(envf)
 etxt = ep.read_text()
-etxt = re.sub(r'^TAILDRIVE_QUOTA_BYTES=.*$', f'TAILDRIVE_QUOTA_BYTES={qbytes}', etxt, flags=re.M)
+quota = f'TAILDRIVE_QUOTA_BYTES={qbytes}'
+etxt, found = re.subn(r'^TAILDRIVE_QUOTA_BYTES=.*$', quota, etxt, flags=re.M)
+if not found:
+    etxt = '\n'.join([*etxt.splitlines(), quota, ''])
 ep.write_text(etxt)
 PY
 

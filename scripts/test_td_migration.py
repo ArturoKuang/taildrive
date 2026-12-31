@@ -50,6 +50,16 @@ class StorageMigration(unittest.TestCase):
         self.assertIn("/new/garage/data", config)
         self.assertNotEqual(result.returncode, 0)
 
+    def test_sets_the_quota_when_the_env_file_has_none(self):
+        for before in ("TAILDRIVE_API_TOKENS=a\n", "TAILDRIVE_API_TOKENS=a", "TAILDRIVE_QUOTA_BYTES=1\n"):
+            result, config, settings, started, mode = self.migrate(before)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("/new/garage/data", config)
+            self.assertEqual(settings.splitlines()[-1], f"TAILDRIVE_QUOTA_BYTES={2 * 1024**3}")
+            self.assertEqual("API_TOKENS=a" in settings.splitlines()[0], "API" in before)
+            self.assertEqual(started, SERVICES)
+            self.assertEqual(mode, 0o600)
+
 
 if __name__ == "__main__":
     unittest.main()
