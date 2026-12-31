@@ -516,7 +516,10 @@ internal class AppUpdateController(
         if (!initialized || network == NetworkState.Offline || isBackingOff()) return
         val current = mutable.value
         if (current.isBusy) return
-        val scheduled = current.availableRelease == null &&
+        // A downloaded APK stays installable, but a release that still has to be downloaded can move.
+        val downloaded = current.phase is UpdatePhase.ReadyToInstall ||
+            current.phase is UpdatePhase.NeedsInstallPermission
+        val scheduled = !downloaded &&
             shouldRunScheduledAutoCheck(current.autoCheckEnabled, current.currentBuild, prefs.lastCheckedAtMs, clockMs())
         if (!scheduled && !isServerBuildDue(current)) return
         checkForUpdates(manual = false, connection = connection, network = network)
@@ -637,7 +640,11 @@ internal class AppUpdateController(
                     return@launch
                 }
                 val serverConnection = connection?.takeIf { network == NetworkState.Connected }
-                installStaged(release, if (cached == StagedApk.Missing) download(release, serverConnection, job) else cached)
+                if (cached == StagedApk.Missing) {
+                    downloadLatest(release, serverConnection, job)
+                } else {
+                    installStaged(release, cached)
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -645,10 +652,50 @@ internal class AppUpdateController(
                 // much later, when a retry may own the phase.
                 ensureActive()
                 mutable.update {
-                    it.copy(phase = UpdatePhase.Error(formatUpdateError(failure), release))
+                    it.copy(phase = UpdatePhase.Error(formatUpdateError(failure), it.availableRelease ?: release))
                 }
             }
         }
+    }
+
+    /**
+     * The server that offered [known] may be gone or replaced, so ask again where to download from.
+     * If that server then fails to deliver, use GitHub, which never receives the server's token.
+     */
+    private suspend fun downloadLatest(known: AppUpdateRelease, server: Connection?, job: Job) {
+        mutable.update { it.copy(phase = UpdatePhase.Downloading(known, 0L, known.sizeBytes)) }
+        val release = resolveRelease(server)
+        val staged = try {
+            download(release, server, job)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            job.ensureActive()
+            if (server == null || failure is FfiException.Io) throw failure
+            val fromGithub = try {
+                resolveRelease(null)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                throw failure
+            }
+            if (fromGithub.downloadUrl == release.downloadUrl) throw failure
+            return installStaged(fromGithub, download(fromGithub, null, job))
+        }
+        installStaged(release, staged)
+    }
+
+    private suspend fun resolveRelease(server: Connection?): AppUpdateRelease {
+        val outcome = withContext(ioDispatcher) {
+            backend.checkForUpdate(
+                artifactKey = ANDROID_UPDATE_ARTIFACT_KEY,
+                serverBaseUrl = server?.url,
+                bearerToken = server?.token,
+                allowDevUpgrade = true,
+            )
+        }
+        return (outcome as? UpdateCheckOutcome.Available)?.release
+            ?: throw IOException("This update is not available right now. Try again later.")
     }
 
     private fun installStaged(release: AppUpdateRelease, staged: StagedApk) {
@@ -679,6 +726,8 @@ internal class AppUpdateController(
     }
 
     private suspend fun download(release: AppUpdateRelease, server: Connection?, job: Job): StagedApk {
+        // The release found just now may differ from the one checked before, and be downloaded already.
+        checkStagedApk(release).let { if (it != StagedApk.Missing) return it }
         val targetFile = stagedApkFile(cacheRoot, release)
         mutable.update { it.copy(phase = UpdatePhase.Downloading(release, 0L, release.sizeBytes)) }
         var lastReportMs = 0L

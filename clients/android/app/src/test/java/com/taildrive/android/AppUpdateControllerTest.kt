@@ -26,6 +26,56 @@ class AppUpdateControllerTest {
     private val fromServer = release(49L, "https://home.example.ts.net/v1/updates/artifacts/app.apk")
     private val fromGithub = release(49L, "https://github.com/example/releases/app.apk")
 
+    // The download address is resolved again.
+
+    @Test fun updateFallsBackToGithubWhenTheServerIsGoneByTheTimeItIsTapped() = harness {
+        find(fromServer)
+        checkHandler = { server -> if (server != null) throw IOException("unreachable") else available(fromGithub) }
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        assertEquals(listOf(fromGithub.downloadUrl), downloads.map { it.url })
+        assertEquals(UpdatePhase.ReadyToInstall(fromGithub, staged(fromGithub)), phase)
+    }
+
+    @Test fun updateUsesTheServerTheUserIsConnectedToNow() = harness {
+        find(fromServer)
+        val other = Connection.parse("https://other.example.ts.net", "other-token")
+        val fromOther = release(50L, "https://other.example.ts.net/v1/updates/artifacts/app.apk")
+        checkHandler = { server -> available(if (server == other.url) fromOther else fromGithub) }
+        controller.downloadAndInstall(other, NetworkState.Connected)
+        assertEquals(listOf(Download(fromOther.downloadUrl, other.url, "other-token")), downloads)
+        assertEquals(UpdatePhase.ReadyToInstall(fromOther, staged(fromOther)), phase)
+    }
+
+    @Test fun failedServerDownloadFallsBackToGithubWithoutTheToken() = harness {
+        find(fromServer)
+        checkHandler = { server -> available(if (server != null) fromServer else fromGithub) }
+        downloadHandler = { url, dest ->
+            if (url == fromServer.downloadUrl) throw IOException("HTTP 404")
+            dest.writeBytes(payload)
+        }
+        controller.downloadAndInstall(home, NetworkState.Connected)
+        assertEquals(
+            listOf(
+                Download(fromServer.downloadUrl, home.url, "home-token"),
+                Download(fromGithub.downloadUrl, null, null),
+            ),
+            downloads,
+        )
+        assertEquals(UpdatePhase.ReadyToInstall(fromGithub, staged(fromGithub)), phase)
+    }
+
+    @Test fun aFailedDownloadIsCheckedAgainOnceTheIntervalPasses() = harness {
+        find(fromGithub)
+        downloadHandler = { _, _ -> throw IOException("reset") }
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        assertTrue(phase is UpdatePhase.Error)
+        val newer = release(50L, fromGithub.downloadUrl)
+        checkHandler = { available(newer) }
+        now += UPDATE_CHECK_INTERVAL_MS
+        start()
+        assertEquals(UpdatePhase.Available(newer), phase)
+    }
+
     // A refused install permission can be dismissed.
 
     @Test fun refusedInstallPermissionBannerCanBeDismissed() = harness {
