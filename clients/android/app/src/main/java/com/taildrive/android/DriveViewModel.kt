@@ -105,7 +105,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
     val offlineSyncStates = drive.offlineSync.states
     val updater = AppUpdateController(
         scope = viewModelScope,
-        backend = FfiUpdateBackend(drive.ffiClients),
+        backend = FfiUpdateBackend(ensureLoaded = drive.ffiClients::ensureLoaded),
         prefs = SharedPrefsUpdateStore(application),
         cacheRoot = application.cacheDir,
         validateApk = { ApkInstaller.validateApkPackage(application, it) },

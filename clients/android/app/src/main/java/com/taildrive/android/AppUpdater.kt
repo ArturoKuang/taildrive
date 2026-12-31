@@ -179,9 +179,36 @@ internal interface UpdateBackend {
     )
 }
 
-internal class FfiUpdateBackend(private val ffiClients: FfiClientCache) : UpdateBackend {
+internal fun interface NativeUpdateCheck {
+    fun check(
+        artifactKey: String,
+        serverBaseUrl: String?,
+        bearerToken: String?,
+        fallbackManifestUrl: String?,
+        allowDevUpgrade: Boolean,
+    ): com.taildrive.ffi.UpdateCheck
+}
+
+// The native check refuses this URL at once, which turns its GitHub fallback off so the
+// server and GitHub can each have their own time limit.
+internal const val NO_FALLBACK_MANIFEST = "about:blank"
+
+internal class FfiUpdateBackend(
+    private val runner: UpdateCheckRunner = UpdateCheckRunner(),
+    private val nativeCheck: NativeUpdateCheck = NativeUpdateCheck { artifactKey, server, token, fallback, allowDev ->
+        com.taildrive.ffi.checkForUpdateServerFirst(
+            artifactKey = artifactKey,
+            serverBaseUrl = server,
+            bearerToken = token,
+            fallbackManifestUrl = fallback,
+            publicKeyB64 = null,
+            allowDevUpgrade = allowDev,
+        )
+    },
+    private val ensureLoaded: () -> Unit,
+) : UpdateBackend {
     override suspend fun currentBuildInfo(): AppBuildInfo {
-        ffiClients.ensureLoaded()
+        ensureLoaded()
         return com.taildrive.ffi.currentBuildInfo().toModel()
     }
 
@@ -191,16 +218,17 @@ internal class FfiUpdateBackend(private val ffiClients: FfiClientCache) : Update
         bearerToken: String?,
         allowDevUpgrade: Boolean,
     ): UpdateCheckOutcome {
-        val check = UpdateCheckRunner.check {
-            ffiClients.ensureLoaded()
-            com.taildrive.ffi.checkForUpdateServerFirst(
-                artifactKey = artifactKey,
-                serverBaseUrl = serverBaseUrl,
-                bearerToken = bearerToken?.ifBlank { null },
-                fallbackManifestUrl = null,
-                publicKeyB64 = null,
-                allowDevUpgrade = allowDevUpgrade,
-            )
+        val server = serverBaseUrl?.let { url ->
+            {
+                ensureLoaded()
+                nativeCheck.check(
+                    artifactKey, url, bearerToken?.ifBlank { null }, NO_FALLBACK_MANIFEST, allowDevUpgrade,
+                )
+            }
+        }
+        val check = runner.check(server) {
+            ensureLoaded()
+            nativeCheck.check(artifactKey, null, null, null, allowDevUpgrade)
         }
         return when (check) {
             is com.taildrive.ffi.UpdateCheck.UpToDate -> UpdateCheckOutcome.UpToDate(check.current.toModel())
@@ -218,7 +246,7 @@ internal class FfiUpdateBackend(private val ffiClients: FfiClientCache) : Update
         bearerToken: String?,
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Boolean,
     ) {
-        ffiClients.ensureLoaded()
+        ensureLoaded()
         val ctx = coroutineContext
         val observer = object : TransferObserver {
             override fun progress(bytes: ULong, total: ULong): Boolean {

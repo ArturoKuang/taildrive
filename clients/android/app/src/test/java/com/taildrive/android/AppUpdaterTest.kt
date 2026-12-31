@@ -4,6 +4,9 @@ import com.taildrive.ffi.FfiException
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -511,6 +514,67 @@ class AppUpdaterTest {
         assertFalse(tempFile.exists())
         assertTrue(freshApk.exists())
     }
+
+    @Test fun controllerFindsTheGithubReleaseWhileTheServerStalls() = withTempDir { cacheDir ->
+        runBlocking {
+            val stalled = CountDownLatch(1)
+            val calls = CopyOnWriteArrayList<Triple<String?, String?, String?>>()
+            val release = sampleRelease()
+            val backend = FfiUpdateBackend(
+                nativeCheck = NativeUpdateCheck { _, server, token, fallback, _ ->
+                    calls += Triple(server, token, fallback)
+                    if (server != null) stalled.await(20, TimeUnit.SECONDS)
+                    com.taildrive.ffi.UpdateCheck.Available(ffiBuild(prodBuild), ffiRelease(release))
+                },
+                runner = UpdateCheckRunner(),
+                ensureLoaded = {},
+            )
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val controller = AppUpdateController(
+                    scope = scope,
+                    backend = backend,
+                    prefs = InMemoryUpdatePreferences(),
+                    cacheRoot = cacheDir,
+                    isAbiSupported = { true },
+                )
+                val conn = Connection.parse("https://drive.example.ts.net", "tok")
+                controller.checkForUpdates(manual = true, connection = conn, network = NetworkState.Connected)
+                withTimeout(15_000L) { controller.state.first { it.phase == UpdatePhase.Available(release) } }
+                assertEquals(
+                    listOf(Triple(conn.url, "tok", NO_FALLBACK_MANIFEST), Triple(null, null, null)),
+                    calls.toList(),
+                )
+            } finally {
+                stalled.countDown()
+                scope.cancel()
+            }
+        }
+    }
+
+    private fun ffiBuild(build: AppBuildInfo) = com.taildrive.ffi.BuildInfo(
+        version = build.version,
+        channel = build.channel,
+        buildNumber = build.buildNumber.toULong(),
+        commitSha = build.commitSha,
+        shortSha = build.shortSha,
+        builtAt = build.builtAt,
+    )
+
+    private fun ffiRelease(release: AppUpdateRelease) = com.taildrive.ffi.UpdateRelease(
+        version = release.version,
+        channel = release.channel,
+        buildNumber = release.buildNumber.toULong(),
+        commitSha = release.commitSha,
+        shortSha = release.shortSha,
+        publishedAt = release.publishedAt,
+        releaseUrl = release.releaseUrl,
+        notes = release.notes,
+        artifactKey = release.artifactKey,
+        downloadUrl = release.downloadUrl,
+        sha256 = release.sha256,
+        sizeBytes = release.sizeBytes.toULong(),
+    )
 
     @Test fun nativeFailuresUseReadableMessages() {
         val checksum = formatUpdateError(FfiException.Integrity("artifact checksum mismatch (expected aa, got bb)"))

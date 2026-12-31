@@ -116,7 +116,7 @@ class OfflineMirrorAndSyncTest {
         try {
             assertTrue(entered.await(5, TimeUnit.SECONDS))
             assertEquals(0, coordinator.downloadPermits.availablePermits)
-            assertEquals("current", UpdateCheckRunner.check(2_000) { "current" })
+            assertEquals("current", UpdateCheckRunner().check(null, totalTimeoutMs = 2_000) { "current" })
             assertFalse(download.isCompleted)
         } finally {
             release.countDown()
