@@ -636,6 +636,10 @@ public final class SyncModel: ObservableObject {
         worker = next
         next.control.setRunning(!paused)
         self.configuration = configuration
+        // Debug builds must not redirect the installed app's Finder extension.
+        if Bundle.main.bundleIdentifier == "com.taildrive.macos" {
+            FinderBridge.publish(folder: configuration.folder)
+        }
         syncError = nil
         statusNotice = nil
         quota = nil

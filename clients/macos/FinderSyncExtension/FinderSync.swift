@@ -133,15 +133,10 @@ final class TailDriveFinderSync: FIFinderSync {
 
     private func dispatchAction(_ action: String, extra: [URLQueryItem], urls: [URL]) {
         guard !urls.isEmpty else { return }
-        var components = URLComponents()
-        components.scheme = "taildrive"
-        components.host = action
-        var queryItems = extra
-        for url in urls {
-            queryItems.append(URLQueryItem(name: "local", value: url.path))
-        }
-        components.queryItems = queryItems
-        guard let actionURL = components.url else { return }
+        // Signed so the app can tell this menu from any other app or page opening a link.
+        guard let actionURL = FinderLink.make(
+            action, extra: extra, files: urls, secret: FinderBridge.secret()
+        ) else { return }
         NSWorkspace.shared.open(actionURL)
     }
 
