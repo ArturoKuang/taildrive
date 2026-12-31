@@ -208,7 +208,8 @@ internal sealed interface OfflinePinEvent {
     ) : OfflinePinEvent
     data object WaitForNetwork : OfflinePinEvent
     data object Retry : OfflinePinEvent
-    data class Finish(val total: Int) : OfflinePinEvent
+    /** [note] names files that could not be saved although the rest of the folder is available. */
+    data class Finish(val total: Int, val note: String? = null) : OfflinePinEvent
     data class Fail(val message: String) : OfflinePinEvent
 }
 
@@ -235,7 +236,7 @@ internal fun OfflinePinJob.advance(event: OfflinePinEvent): OfflinePinJob = when
     } else this
     is OfflinePinEvent.Finish -> if (active) {
         val count = event.total.coerceAtLeast(completedFiles)
-        copy(phase = OfflinePinPhase.Done, completedFiles = count, totalFiles = count, errorMessage = null)
+        copy(phase = OfflinePinPhase.Done, completedFiles = count, totalFiles = count, errorMessage = event.note)
     } else this
     is OfflinePinEvent.Fail -> if (active) {
         copy(phase = OfflinePinPhase.Failed, errorMessage = event.message)
@@ -398,12 +399,14 @@ internal class OfflinePinWorker(context: Context, params: WorkerParameters) : Co
                         progress = report,
                     )
                 } ?: return@withContext Result.success()
-                if (result.reconcile) {
+                val note = if (result.reconcile) {
                     postNotification("Syncing local changes in ${job.name}…")
-                    drive.offlineSync.syncAccount(job.account, repository, onlyFolder = job.path)
+                    drive.offlineSync.syncAccount(job.account, repository, onlyFolder = job.path).problemMessage()
+                } else {
+                    null
                 }
                 drive.scheduleOfflineSync(connection, runNow = false)
-                drive.offlinePins.update(id, OfflinePinEvent.Finish(result.total))
+                drive.offlinePins.update(id, OfflinePinEvent.Finish(result.total, note))
             } else {
                 drive.offlinePins.update(id, OfflinePinEvent.Progress(0, 1))
                 postNotification("Downloading ${job.name}…", progress = 0, max = 1)

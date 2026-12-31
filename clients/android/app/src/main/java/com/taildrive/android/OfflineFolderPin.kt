@@ -31,6 +31,7 @@ internal class OfflineFolderPin(
         connected: () -> Boolean,
         progress: (OfflinePinEvent.Progress) -> Unit,
     ): FolderPinResult? = withContext(Dispatchers.IO) {
+        offline.forgetMissingFiles(account, path)
         val root = offline.activeMirrorRoot(account)
         val dir = offline.resolveMirrorPath(root, path)
         var reconcile = dir.isDirectory && dir.listFiles().orEmpty().any { !isIgnoredMirrorName(it.name) }
@@ -97,11 +98,22 @@ internal class OfflineFolderPin(
                 }
                 return
             }
-            val download = coordinator.downloadPermits.withPermit {
-                currentCoroutineContext().ensureActive()
-                if (!active()) return
-                if (!connected()) throw DriveFailure("ERR_NO_VPN", "Waiting for Tailscale.", retryable = true)
-                stage(repository, item, tracker)
+            val download = try {
+                coordinator.downloadPermits.withPermit {
+                    currentCoroutineContext().ensureActive()
+                    if (!active()) return
+                    if (!connected()) throw DriveFailure("ERR_NO_VPN", "Waiting for Tailscale.", retryable = true)
+                    stage(repository, item, tracker)
+                }
+            } catch (failure: DriveFailure) {
+                // The item was edited, removed or damaged on the server after the listing. Leave it
+                // to the sync pass that follows instead of failing the whole folder.
+                if (failure.status != 404 && failure.code !in ITEM_FAILURES) throw failure
+                lock.withLock {
+                    reconcile = true
+                    tracker.completed(item)
+                }
+                return
             }
             var staged = false
             try {
@@ -157,5 +169,9 @@ internal class OfflineFolderPin(
             tmp.delete()
             throw failure
         }
+    }
+
+    private companion object {
+        val ITEM_FAILURES = setOf("ERR_CHANGED", "ERR_NOT_FOUND", "ERR_DOWNLOAD_INTEGRITY")
     }
 }

@@ -635,9 +635,10 @@ class OfflineMirrorAndSyncTest {
             assertTrue(dir.setReadable(false, false))
             assertTrue(dir.setExecutable(false, false))
             org.junit.Assume.assumeTrue(dir.listFiles() == null)
-            val result = runCatching { engine.syncAccount("acct", repo) }
+            val result = engine.syncAccount("acct", repo)
             assertTrue(repo.exists("Docs/note.md"))
-            assertTrue(result.isFailure)
+            assertEquals(0, result.deletedRemote)
+            assertTrue(result.problemMessage().orEmpty(), result.problemMessage().orEmpty().contains("Docs"))
         } finally {
             dir.setExecutable(true, true)
             dir.setReadable(true, true)
@@ -656,7 +657,7 @@ class OfflineMirrorAndSyncTest {
         etag = "\"$sha\"",
     )
 
-    private class InMemoryTailDriveRepository : TailDriveRepository {
+    internal class InMemoryTailDriveRepository : TailDriveRepository {
         private data class Node(
             val isFolder: Boolean,
             val bytes: ByteArray = ByteArray(0),

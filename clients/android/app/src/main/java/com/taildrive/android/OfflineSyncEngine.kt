@@ -12,6 +12,7 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.time.Instant
@@ -19,6 +20,7 @@ import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.TreeMap
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -45,6 +47,8 @@ internal data class OfflineSyncSummary(
     val deletedLocal: Int = 0,
     val conflicts: Int = 0,
     val skippedErrors: Int = 0,
+    /** Why items were skipped, as "path: reason". Holds a few examples, not every item. */
+    val problems: List<String> = emptyList(),
 ) {
     val totalChanges: Int get() = uploaded + downloaded + deletedRemote + deletedLocal + conflicts
 
@@ -55,7 +59,15 @@ internal data class OfflineSyncSummary(
         deletedLocal = deletedLocal + other.deletedLocal,
         conflicts = conflicts + other.conflicts,
         skippedErrors = skippedErrors + other.skippedErrors,
+        problems = (problems + other.problems).distinct().take(MAX_PROBLEMS),
     )
+
+    /** Shown wherever the user looks for sync status. Null when everything is in sync. */
+    fun problemMessage(): String? {
+        if (skippedErrors == 0) return null
+        val count = "$skippedErrors ${if (skippedErrors == 1) "item" else "items"} could not be synced"
+        return problems.firstOrNull()?.let { "$count. $it" } ?: "$count."
+    }
 
     fun formatMessage(): String {
         val parts = buildList {
@@ -67,6 +79,10 @@ internal data class OfflineSyncSummary(
             if (skippedErrors > 0) add("$skippedErrors skipped")
         }
         return if (parts.isEmpty()) "Everything up to date" else "Synced · ${parts.joinToString(", ")}"
+    }
+
+    companion object {
+        const val MAX_PROBLEMS = 3
     }
 }
 
@@ -91,6 +107,14 @@ internal class OfflineSyncEngine(
         val size: Long,
         val sha256: String?,
     )
+    /** [unreadable] paths exist on the phone but cannot be read, so nothing may be concluded from them. */
+    private class LocalScan(
+        val entries: MutableMap<String, LocalScanned> = LinkedHashMap(),
+        val unreadable: MutableMap<String, String> = ConcurrentHashMap(),
+    ) {
+        fun isUnreadable(path: String): Boolean =
+            unreadable.isNotEmpty() && (path in unreadable || ancestorsOf(path).any { it in unreadable })
+    }
 
     private val syncLock = Mutex()
     private val hashCache = ConcurrentHashMap<String, CachedStamp>()
@@ -154,7 +178,7 @@ internal class OfflineSyncEngine(
                     syncing = false,
                     lastSyncedAt = now,
                     lastMessage = total.formatMessage(),
-                    lastError = null,
+                    lastError = total.problemMessage(),
                 )
             }
             total
@@ -178,7 +202,8 @@ internal class OfflineSyncEngine(
         var combined = OfflineSyncSummary()
         repeat(2) { passIndex ->
             val (summary, needsFollowUp) = runFolderSyncPass(accountKey, repository, folderPath, quotaBox)
-            combined += summary
+            // The follow-up pass meets the same broken items again. Report only what is left.
+            combined = combined.copy(skippedErrors = 0, problems = emptyList()) + summary
             if (!needsFollowUp || passIndex == 1) return combined
         }
         return combined
@@ -195,38 +220,43 @@ internal class OfflineSyncEngine(
         val remoteItems = ConcurrentHashMap(fetchRemoteSubtree(repository, normalizedFolder))
         val mirrorRoot = offline.activeMirrorRoot(accountKey)
         val localRootDir = offline.resolveMirrorPath(mirrorRoot, normalizedFolder)
-        val rootMissingLocally = !localRootDir.exists()
-
-        val localItems = if (localRootDir.exists()) {
-            ConcurrentHashMap(scanLocalSubtree(localRootDir, normalizedFolder))
-        } else {
-            ConcurrentHashMap()
-        }
-
         val index = offline.load(accountKey)
-        // Safety guard: if the pinned root folder itself vanished locally (e.g. fresh storage or
-        // cleared folder) while still present remotely, re-hydrate from remote instead of wiping
-        // the server copy.
-        val skipBaselineForRehydrate = rootMissingLocally && remoteItems[normalizedFolder]?.isFolder == true
-
-        val baselineNodes = if (skipBaselineForRehydrate) {
-            emptyList()
+        val scan = if (localRootDir.exists()) {
+            val knownPaths = remoteItems.keys + index.syncedFiles.keys + index.syncedFolders
+            scanLocalSubtree(localRootDir, normalizedFolder, MirrorNames.aliases(knownPaths))
         } else {
-            buildList {
-                val filePaths = HashSet<String>()
-                for ((path, base) in index.syncedFiles) {
-                    if (path == normalizedFolder || path.startsWith(prefix)) {
-                        add(SyncNode(path, SyncNodeKind.File, base.sha256))
-                        filePaths += path
-                    }
-                }
-                for (dir in index.syncedFolders) {
-                    if ((dir == normalizedFolder || dir.startsWith(prefix)) && dir !in filePaths) {
-                        add(SyncNode(dir, SyncNodeKind.Folder, null))
-                    }
+            LocalScan()
+        }
+        val localItems = ConcurrentHashMap(scan.entries)
+        remoteItems.keys.removeAll(scan::isUnreadable)
+
+        // Safety guard: if the pinned folder vanished locally or lost every file at once (fresh or
+        // cleared storage, a cleaner app) while still present remotely, re-hydrate what is missing
+        // from remote instead of wiping the server copy. Hidden files do not count as "something
+        // is left": file managers skip them, so an emptied Obsidian vault still has .obsidian.
+        // Deleting some of the files still syncs as a delete.
+        fun lostEvery(counts: (String) -> Boolean) =
+            localItems.values.none { it.kind == SyncNodeKind.File && counts(it.path) } &&
+                index.syncedFiles.keys.count { it.startsWith(prefix) && !scan.isUnreadable(it) && counts(it) } > 1
+        val rehydrateMissing = remoteItems[normalizedFolder]?.isFolder == true &&
+            (localItems.isEmpty() || lostEvery { true } || lostEvery { "/." !in it.removePrefix(normalizedFolder) })
+        fun isForgotten(path: String) =
+            rehydrateMissing && !localItems.containsKey(path) && !scan.isUnreadable(path)
+
+        val baselineNodes = buildList {
+            val filePaths = HashSet<String>()
+            for ((path, base) in index.syncedFiles) {
+                if (path == normalizedFolder || path.startsWith(prefix)) {
+                    add(SyncNode(path, SyncNodeKind.File, base.sha256))
+                    filePaths += path
                 }
             }
-        }
+            for (dir in index.syncedFolders) {
+                if ((dir == normalizedFolder || dir.startsWith(prefix)) && dir !in filePaths) {
+                    add(SyncNode(dir, SyncNodeKind.Folder, null))
+                }
+            }
+        }.filterNot { scan.isUnreadable(it.path) || isForgotten(it.path) }
 
         val localNodes = localItems.values.map { SyncNode(it.path, it.kind, it.sha256) }
         val remoteNodes = remoteItems.values.mapNotNull { item ->
@@ -238,20 +268,22 @@ internal class OfflineSyncEngine(
 
         // Immediately record items already matching on both sides and prune absent baseline entries.
         val presentPaths = localItems.keys + remoteItems.keys
+        fun isGone(path: String) =
+            (path == normalizedFolder || path.startsWith(prefix)) && path !in presentPaths && !scan.isUnreadable(path)
         offline.updateIndex(accountKey) { current ->
             val nextEntries = LinkedHashMap(current.entries)
             val nextSyncedFiles = LinkedHashMap(current.syncedFiles)
             val nextSyncedFolders = LinkedHashSet(current.syncedFolders)
 
             // Prune stale baseline entries under this folder that exist nowhere.
-            nextSyncedFiles.keys.removeAll { (it == normalizedFolder || it.startsWith(prefix)) && it !in presentPaths }
-            nextSyncedFolders.removeAll { (it == normalizedFolder || it.startsWith(prefix)) && it !in presentPaths }
-            nextEntries.keys.removeAll { (it == normalizedFolder || it.startsWith(prefix)) && !localItems.containsKey(it) }
-
-            if (skipBaselineForRehydrate) {
-                nextSyncedFiles.keys.removeAll { it == normalizedFolder || it.startsWith(prefix) }
-                nextSyncedFolders.removeAll { it == normalizedFolder || it.startsWith(prefix) }
+            nextSyncedFiles.keys.removeAll(::isGone)
+            nextSyncedFolders.removeAll(::isGone)
+            nextEntries.keys.removeAll {
+                (it == normalizedFolder || it.startsWith(prefix)) && !localItems.containsKey(it) && !scan.isUnreadable(it)
             }
+
+            nextSyncedFiles.keys.removeAll { (it == normalizedFolder || it.startsWith(prefix)) && isForgotten(it) }
+            nextSyncedFolders.removeAll { (it == normalizedFolder || it.startsWith(prefix)) && isForgotten(it) }
 
             val now = clockMs()
             for ((path, remote) in remoteItems) {
@@ -285,16 +317,23 @@ internal class OfflineSyncEngine(
             )
         }
 
-        if (actions.isEmpty()) return@withContext OfflineSyncSummary() to false
+        val problems = ConcurrentLinkedQueue(scan.unreadable.map { (path, reason) -> "$path: $reason" })
+        if (actions.isEmpty()) {
+            return@withContext OfflineSyncSummary(skippedErrors = problems.size, problems = problems.toList()) to false
+        }
 
-        val unavailable = ConcurrentHashMap.newKeySet<String>()
+        val unavailable = ConcurrentHashMap.newKeySet<String>().apply { addAll(scan.unreadable.keys) }
         val needsFollowUp = AtomicBoolean(false)
         val uploaded = AtomicInteger(0)
         val downloaded = AtomicInteger(0)
         val deletedRemote = AtomicInteger(0)
         val deletedLocal = AtomicInteger(0)
         val conflicts = AtomicInteger(0)
-        val skippedErrors = AtomicInteger(0)
+        fun skip(path: String, reason: String) {
+            unavailable += path
+            problems += "$path: $reason"
+        }
+        fun skip(path: String, failure: Throwable) = skip(path, failure.syncReason())
 
         val localStructural = mutableListOf<SyncPlanAction>()
         val remoteFoldersByDepth = TreeMap<Int, MutableList<SyncPlanAction>>()
@@ -331,8 +370,7 @@ internal class OfflineSyncEngine(
                         continue
                     }
                     if (!target.exists() && !target.mkdirs()) {
-                        unavailable += path
-                        skippedErrors.incrementAndGet()
+                        skip(path, "This phone could not create the folder.")
                         continue
                     }
                     localItems[path] = LocalScanned(path, SyncNodeKind.Folder, target, 0L, null)
@@ -357,9 +395,8 @@ internal class OfflineSyncEngine(
                         }
                         conflicts.incrementAndGet()
                         needsFollowUp.set(true)
-                    } catch (_: Exception) {
-                        unavailable += path
-                        skippedErrors.incrementAndGet()
+                    } catch (failure: Exception) {
+                        skip(path, failure)
                     }
                 }
                 else -> {}
@@ -406,11 +443,9 @@ internal class OfflineSyncEngine(
                                 throw cancelled
                             } catch (failure: DriveFailure) {
                                 if (failure.retryable || failure.status == 401) throw failure
-                                unavailable += path
-                                skippedErrors.incrementAndGet()
-                            } catch (_: Exception) {
-                                unavailable += path
-                                skippedErrors.incrementAndGet()
+                                skip(path, failure)
+                            } catch (failure: Exception) {
+                                skip(path, failure)
                             }
                         }
                     }
@@ -419,7 +454,8 @@ internal class OfflineSyncEngine(
         }
 
         // Wave B: full-duplex parallel uploads AND downloads.
-        coroutineScope {
+        val checkpoint = DownloadCheckpoint(accountKey, mirrorRoot)
+        try { coroutineScope {
             val uploadJobs = uploadActions.map { action ->
                 async(Dispatchers.IO) {
                     coordinator.uploadPermits.withPermit {
@@ -439,8 +475,7 @@ internal class OfflineSyncEngine(
                         val oldSize = existingRemote?.sizeBytes ?: 0L
                         val growth = (local.size - oldSize).coerceAtLeast(0L)
                         if (!quotaBox.tryReserve(growth)) {
-                            unavailable += path
-                            skippedErrors.incrementAndGet()
+                            skip(path, "Not enough space left in TailDrive.")
                             return@withPermit
                         }
                         try {
@@ -499,17 +534,15 @@ internal class OfflineSyncEngine(
                                         conflicts.incrementAndGet()
                                         needsFollowUp.set(true)
                                     }
-                                }.onFailure { skippedErrors.incrementAndGet() }
+                                }.onFailure { skip(path, it) }
                             } else if (failure.retryable || failure.status == 401) {
                                 throw failure
                             } else {
-                                unavailable += path
-                                skippedErrors.incrementAndGet()
+                                skip(path, failure)
                             }
-                        } catch (_: Exception) {
+                        } catch (failure: Exception) {
                             quotaBox.release(growth)
-                            unavailable += path
-                            skippedErrors.incrementAndGet()
+                            skip(path, failure)
                         }
                     }
                 }
@@ -544,6 +577,11 @@ internal class OfflineSyncEngine(
                             val target = offline.resolveMirrorPath(mirrorRoot, path)
                             // TOCTOU check: never overwrite if user edited local file while downloading.
                             if (!validateTargetBeforeOverwrite(target, expectedLocal)) {
+                                val twin = localItems.keys.firstOrNull { it != path && it.equals(path, ignoreCase = true) }
+                                if (expectedLocal == null && twin != null) {
+                                    skip(path, "Android cannot tell its name from ${twin.substringAfterLast('/')}.")
+                                    return@withPermit
+                                }
                                 unavailable += path
                                 needsFollowUp.set(true)
                                 return@withPermit
@@ -552,39 +590,15 @@ internal class OfflineSyncEngine(
                             val installedSize = target.length()
                             localItems[path] = LocalScanned(path, SyncNodeKind.File, target, installedSize, downloadedSha)
                             cacheStamp(target, installedSize, downloadedSha)
-                            val now = clockMs()
-                            offline.updateIndex(accountKey) { current ->
-                                current.copy(
-                                    entries = current.entries + (
-                                        path to OfflineEntry(
-                                            item = remote,
-                                            localPath = target.absolutePath,
-                                            pinnedAt = current.entries[path]?.pinnedAt ?: now,
-                                            localSha256 = downloadedSha,
-                                        )
-                                    ),
-                                    syncedFiles = current.syncedFiles + (
-                                        path to SyncBaselineFile(
-                                            sha256 = expectedRemoteSha,
-                                            etag = remote.etag,
-                                            sizeBytes = remote.sizeBytes,
-                                            updatedAt = remote.updatedAt,
-                                            localSha256 = downloadedSha,
-                                        )
-                                    ),
-                                    mirrorRoot = mirrorRoot.absolutePath,
-                                )
-                            }
+                            checkpoint.add(remote, target, downloadedSha, expectedRemoteSha)
                             downloaded.incrementAndGet()
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (failure: DriveFailure) {
                             if (failure.retryable || failure.status == 401) throw failure
-                            unavailable += path
-                            skippedErrors.incrementAndGet()
-                        } catch (_: Exception) {
-                            unavailable += path
-                            skippedErrors.incrementAndGet()
+                            skip(path, failure)
+                        } catch (failure: Exception) {
+                            skip(path, failure)
                         } finally {
                             tmp.delete()
                         }
@@ -593,6 +607,8 @@ internal class OfflineSyncEngine(
             }
 
             (uploadJobs + downloadJobs).awaitAll()
+        } } finally {
+            checkpoint.flush()
         }
 
         // Wave C: bottom-up deletes by depth (deepest children first).
@@ -643,8 +659,7 @@ internal class OfflineSyncEngine(
                             }
                             deletedLocal.incrementAndGet()
                         } else {
-                            unavailable += path
-                            skippedErrors.incrementAndGet()
+                            skip(path, "This phone could not delete the local copy.")
                         }
                     }
                     is SyncPlanAction.DeleteRemote -> remoteDeletes += action
@@ -697,11 +712,9 @@ internal class OfflineSyncEngine(
                                     throw cancelled
                                 } catch (failure: DriveFailure) {
                                     if (failure.retryable || failure.status == 401) throw failure
-                                    unavailable += path
-                                    skippedErrors.incrementAndGet()
-                                } catch (_: Exception) {
-                                    unavailable += path
-                                    skippedErrors.incrementAndGet()
+                                    skip(path, failure)
+                                } catch (failure: Exception) {
+                                    skip(path, failure)
                                 }
                             }
                         }
@@ -716,7 +729,8 @@ internal class OfflineSyncEngine(
             deletedRemote = deletedRemote.get(),
             deletedLocal = deletedLocal.get(),
             conflicts = conflicts.get(),
-            skippedErrors = skippedErrors.get(),
+            skippedErrors = problems.size,
+            problems = problems.take(OfflineSyncSummary.MAX_PROBLEMS),
         ) to needsFollowUp.get()
     }
 
@@ -743,7 +757,7 @@ internal class OfflineSyncEngine(
         var downloaded = 0
         var deletedLocal = 0
         var conflicts = 0
-        var skipped = 0
+        val problems = mutableListOf<String>()
 
         for (rawPath in paths) {
             ensureActive()
@@ -835,9 +849,9 @@ internal class OfflineSyncEngine(
                 throw cancelled
             } catch (failure: DriveFailure) {
                 if (failure.retryable || failure.status == 401) throw failure
-                skipped++
-            } catch (_: Exception) {
-                skipped++
+                problems += "$path: ${failure.syncReason()}"
+            } catch (failure: Exception) {
+                problems += "$path: ${failure.syncReason()}"
             }
         }
 
@@ -846,7 +860,8 @@ internal class OfflineSyncEngine(
             downloaded = downloaded,
             deletedLocal = deletedLocal,
             conflicts = conflicts,
-            skippedErrors = skipped,
+            skippedErrors = problems.size,
+            problems = problems.take(OfflineSyncSummary.MAX_PROBLEMS),
         )
     }
 
@@ -995,18 +1010,20 @@ internal class OfflineSyncEngine(
     private suspend fun scanLocalSubtree(
         rootDir: File,
         rootDrivePath: String,
-    ): MutableMap<String, LocalScanned> = withContext(Dispatchers.IO) {
-        val entries = LinkedHashMap<String, LocalScanned>()
+        aliases: Map<String, String>,
+    ): LocalScan = withContext(Dispatchers.IO) {
+        val scan = LocalScan()
+        val entries = scan.entries
         val filesToHash = mutableListOf<Pair<String, File>>()
 
-        if (Files.isSymbolicLink(rootDir.toPath())) return@withContext entries
+        if (Files.isSymbolicLink(rootDir.toPath())) return@withContext scan
         if (rootDir.isFile) {
             val len = rootDir.length()
             val sha = hashFileCached(rootDir)
             entries[rootDrivePath] = LocalScanned(rootDrivePath, SyncNodeKind.File, rootDir, len, sha)
-            return@withContext entries
+            return@withContext scan
         }
-        if (!rootDir.isDirectory) return@withContext entries
+        if (!rootDir.isDirectory) return@withContext scan
 
         entries[rootDrivePath] = LocalScanned(rootDrivePath, SyncNodeKind.Folder, rootDir, 0L, null)
         val queue = ArrayDeque<Pair<String, File>>()
@@ -1015,13 +1032,26 @@ internal class OfflineSyncEngine(
         while (queue.isNotEmpty()) {
             ensureActive()
             val (parentPath, dir) = queue.removeFirst()
-            // A failed listing is not evidence that every child was deleted.
             val children = dir.listFiles()
-                ?: throw java.io.IOException("Cannot read offline folder. Check storage access and retry.")
+            if (children == null) {
+                // Not the same as empty: treating it as empty would delete the server copy.
+                entries.remove(parentPath)
+                scan.unreadable[parentPath] = "This phone could not read the folder."
+                continue
+            }
             for (child in children) {
-                if (isIgnoredMirrorName(child.name)) continue
+                if (isIgnoredMirrorName(child.name)) {
+                    if (isAbandonedMirrorTemp(child)) child.delete()
+                    continue
+                }
                 if (Files.isSymbolicLink(child.toPath())) continue
-                val childPath = runCatching { DrivePaths.child(parentPath, child.name) }.getOrNull() ?: continue
+                val alias = aliases["$parentPath/${child.name}"]
+                val childPath = alias ?: runCatching { DrivePaths.child(parentPath, child.name) }.getOrNull() ?: continue
+                // Older versions created folders that Android then refused to fill. Once the safely
+                // named folder exists, drop that empty shell so it is not taken for a second folder.
+                if (!MirrorNames.isStorable(child.name) && File(dir, MirrorNames.safeName(child.name)).isDirectory &&
+                    child.isDirectory && child.delete()
+                ) continue
                 if (child.isDirectory) {
                     entries[childPath] = LocalScanned(childPath, SyncNodeKind.Folder, child, 0L, null)
                     queue.add(childPath to child)
@@ -1033,6 +1063,8 @@ internal class OfflineSyncEngine(
                     } else {
                         filesToHash += childPath to child
                     }
+                } else if (!Files.notExists(child.toPath())) {
+                    scan.unreadable[childPath] = "This phone could not read the file."
                 }
             }
         }
@@ -1046,7 +1078,12 @@ internal class OfflineSyncEngine(
                     while (true) {
                         ensureActive()
                         val (path, file) = filesToHash.getOrNull(next.getAndIncrement()) ?: break
-                        val digest = file.digest()
+                        val digest = try {
+                            file.digest()
+                        } catch (failure: IOException) {
+                            if (!Files.notExists(file.toPath())) scan.unreadable[path] = failure.syncReason()
+                            continue
+                        }
                         cacheStamp(file, digest.bytes, digest.hex)
                         synchronized(entries) {
                             entries[path] = LocalScanned(path, SyncNodeKind.File, file, digest.bytes, digest.hex)
@@ -1055,7 +1092,7 @@ internal class OfflineSyncEngine(
                 }
             }.awaitAll()
         }
-        entries
+        scan
     }
 
     private fun cachedStampIfClean(file: File, currentLen: Long): String? {
@@ -1121,6 +1158,42 @@ internal class OfflineSyncEngine(
         mutableState.value = mutableState.value + (accountKey to transform(current))
     }
 
+    /**
+     * Records finished downloads in groups, because every index update rewrites the whole manifest.
+     * A crash before a flush is harmless: the next scan finds identical files on both sides.
+     */
+    private inner class DownloadCheckpoint(private val accountKey: String, private val mirrorRoot: File) {
+        private val entries = LinkedHashMap<String, OfflineEntry>()
+        private val baselines = LinkedHashMap<String, SyncBaselineFile>()
+        private var lastFlush = clockMs()
+
+        @Synchronized
+        fun add(remote: DriveItem, target: File, localSha: String, remoteSha: String) {
+            val now = clockMs()
+            entries[remote.path] = OfflineEntry(remote, target.absolutePath, now, localSha)
+            baselines[remote.path] = SyncBaselineFile(remoteSha, remote.etag, remote.sizeBytes, remote.updatedAt, localSha)
+            if (entries.size >= CHECKPOINT_FILES || now - lastFlush >= CHECKPOINT_MS) flush()
+        }
+
+        @Synchronized
+        fun flush() {
+            lastFlush = clockMs()
+            if (entries.isEmpty()) return
+            offline.updateIndex(accountKey) { current ->
+                val added = entries.mapValues { (path, entry) ->
+                    entry.copy(pinnedAt = current.entries[path]?.pinnedAt ?: entry.pinnedAt)
+                }
+                current.copy(
+                    entries = current.entries + added,
+                    syncedFiles = current.syncedFiles + baselines,
+                    mirrorRoot = mirrorRoot.absolutePath,
+                )
+            }
+            entries.clear()
+            baselines.clear()
+        }
+    }
+
     private class QuotaBox(initial: Quota) {
         private val lock = Any()
         private var quota: Quota = initial
@@ -1150,10 +1223,18 @@ internal class OfflineSyncEngine(
 
     private companion object {
         const val RACY_CLEAN_WINDOW_MS = 2000L
+        const val CHECKPOINT_FILES = 64
+        const val CHECKPOINT_MS = 2000L
         val SYNC_CONFLICT_TIME: DateTimeFormatter =
             DateTimeFormatter.ofPattern("uuuuMMdd'T'HHmmss'Z'").withZone(ZoneOffset.UTC)
     }
 }
+
+private fun Throwable.syncReason(): String = when (this) {
+    is DriveFailure -> message
+    is java.nio.file.FileSystemException -> reason
+    else -> message?.substringAfterLast(": ")
+}.orEmpty().ifBlank { javaClass.simpleName }
 
 private fun hasAncestorIn(path: String, set: Set<String>): Boolean =
     ancestorsOf(path).any { it in set }
