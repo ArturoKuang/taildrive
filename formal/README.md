@@ -1,6 +1,6 @@
 # TailDrive Formal Verification Suite (`formal/`)
 
-This directory holds TailDrive's TLA+/TLC formal models, finite model-checking configurations (standard, deep, and negative canary kill proofs), and the machine-readable verification manifest (`manifest.json`) synchronized to commit `a90e76b` (`a90e76b0d5caf9b754be2f1ab6d2719ccf96f8a8`).
+This directory holds TailDrive's TLA+/TLC formal models, finite model-checking configurations (standard, deep, and negative canary kill proofs), and the machine-readable verification manifest (`manifest.json`) synchronized to commit `d0fc306` (`d0fc3067f1fbb897b3580787b39c56fd4d7be2b2`).
 
 ## Models
 
