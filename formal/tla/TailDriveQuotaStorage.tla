@@ -12,7 +12,7 @@
  *       Drive::open_file (Drive::open), Drive::collect_garbage,
  *   - drive/reads.rs, drive/rollback.rs and capacity.rs:
  *       Lease, BlobRollback and Reserved::collect
- *   - crates/taildrive-server/src/db.rs:
+ *   - crates/taildrive-server/src/db.rs and db/upload_quota.rs:
  *       check_target, write_file, delete_tree, used_bytes, pending_bytes,
  *       insert_upload, record_part, remove_upload, enqueue_garbage,
  *       garbage, forget_garbage, and SQLite usage triggers
@@ -70,7 +70,7 @@ CreateOnly == MaxBlobId + 1
 
 \* Uniform sentinel records (avoids comparing records with non-records in TLC)
 NoFile == [present |-> FALSE, key |-> 0, size |-> 0, version |-> 0]
-NoUpload == [active |-> FALSE, size |-> 0, partKey |-> 0]
+NoUpload == [active |-> FALSE, size |-> 0, partKey |-> 0, conflicted |-> FALSE]
 IdleWorker == [
     pc          |-> "idle",
     path        |-> "NONE",
@@ -98,7 +98,7 @@ WorkerPCs == {
 VARIABLES
     files,          \* [Paths -> [present, key, size, version]] (SQLite `files` table)
     usedBytes,      \* Nat: SQLite `usage.used_bytes` maintained by triggers
-    uploads,        \* [Paths -> [active, size, partKey]] (SQLite `uploads` + `upload_parts`)
+    uploads,        \* SQLite upload sessions, their parts and conflict markers
     uploadReaders,  \* [Paths -> 0..Cardinality(Workers)]: active put_part read locks
     uploadWriter,   \* [Paths -> Workers \cup {"NONE"}]: active complete write lock
     storage,        \* [BlobIds -> 0..MaxSize]: 0 = absent, >0 = stored blob size
@@ -125,7 +125,7 @@ SumLiveFileSizes(F) ==
 \* db::pending_bytes(conn, exclude) (db.rs:365-372)
 PendingBytes(F, U, excludePath) ==
     SumOver(Paths, [p \in Paths |->
-        IF p = excludePath \/ ~U[p].active THEN 0
+        IF p = excludePath \/ ~U[p].active \/ U[p].conflicted THEN 0
         ELSE Max(0, U[p].size - CurrentFileSize(F, p))])
 
 \* Reserved::collect(&mut slots, exclude) (drive.rs:59-77)
@@ -302,7 +302,7 @@ InitUpload(w, p, sz) ==
        IN
        /\ CheckDisk(free, resD, 0)
        /\ usedBytes + pending + resQ + growth <= QuotaLimit
-       /\ uploads' = [uploads EXCEPT ![p] = [active |-> TRUE, size |-> sz, partKey |-> 0]]
+       /\ uploads' = [uploads EXCEPT ![p] = [active |-> TRUE, size |-> sz, partKey |-> 0, conflicted |-> FALSE]]
        /\ UNCHANGED <<files, usedBytes, uploadReaders, uploadWriter,
                       storage, garbage, nextBlobId, worker, openError>>
 
@@ -358,6 +358,14 @@ PutPartCommit(w) ==
                      !.rollbackKey = k]]
               /\ UNCHANGED <<files, usedBytes, uploads, uploadWriter, garbage, nextBlobId, openError>>
 
+\* A stale condition at admission releases the promise without losing parts.
+CompleteConflict(p) ==
+    /\ uploads[p].active /\ ~uploads[p].conflicted /\ uploads[p].partKey /= 0
+    /\ uploadReaders[p] = 0 /\ uploadWriter[p] = "NONE"
+    /\ uploads' = [uploads EXCEPT ![p].conflicted = TRUE]
+    /\ UNCHANGED <<files, usedBytes, uploadReaders, uploadWriter, storage,
+                   garbage, nextBlobId, worker, openError>>
+
 \* Drive::complete Step 1: acquire upload_lock write guard + reserve_file(Some(id)) + stage from parts
 CompleteStart(w, p, kind) ==
     /\ worker[w].pc = "idle"
@@ -380,15 +388,14 @@ CompleteStart(w, p, kind) ==
        /\ CheckDisk(free, resD, sz)
        /\ uploadWriter' = [uploadWriter EXCEPT ![p] = w]
        /\ nextBlobId' = nextBlobId + 1
-       \* Notice drive.rs:215: resumable reservation sets resQuota = 0 because uploads[p]
-       \* already accounts for its growth in SQLite pending_bytes!
+       \* Only sessions without a conflict still have a durable quota claim.
        /\ worker' = [worker EXCEPT ![w] = [
               pc          |-> "complete_staged",
               path        |-> p,
               size        |-> sz,
               condition   |-> cond,
               blobKey     |-> nextBlobId,
-              resQuota    |-> 0,
+              resQuota    |-> IF uploads[p].conflicted THEN growth ELSE 0,
               resDisk     |-> 0,
               stagedBytes |-> sz,
               rollbackKey |-> 0
@@ -447,7 +454,9 @@ CompleteCommit(w) ==
                      !.pc = "rollback",
                      !.resQuota = 0,
                      !.resDisk = 0]]
-              /\ UNCHANGED <<files, usedBytes, uploads, uploadReaders,
+              /\ uploads' = IF diskOk /\ ~casOk THEN [uploads EXCEPT ![p].conflicted = TRUE]
+                            ELSE uploads
+              /\ UNCHANGED <<files, usedBytes, uploadReaders,
                              storage, garbage, nextBlobId, openError>>
 
 \* Drive::abort (drive.rs:490-513): acquires upload_lock write guard + reservations mutex
@@ -556,6 +565,7 @@ StorageStep ==
     \/ \E w \in Workers, p \in Paths, sz \in Sizes : InitUpload(w, p, sz)
     \/ \E w \in Workers, p \in Paths : PutPartStart(w, p)
     \/ \E w \in Workers : PutPartCommit(w)
+    \/ \E p \in Paths : CompleteConflict(p)
     \/ \E w \in Workers, p \in Paths, kind \in WriteKinds : CompleteStart(w, p, kind)
     \/ \E w \in Workers : CompletePublish(w) \/ CompleteCommit(w)
     \/ \E p \in Paths : AbortUpload(p) \/ DeleteFile(p)
@@ -595,6 +605,8 @@ TypeOK ==
     /\ usedBytes \in 0..(DiskTotal)
     /\ \A p \in Paths :
            /\ uploads[p].active \in BOOLEAN
+           /\ uploads[p].conflicted \in BOOLEAN
+           /\ (uploads[p].conflicted => uploads[p].active /\ uploads[p].partKey /= 0)
            /\ uploads[p].size \in ({0} \cup Sizes)
            /\ uploads[p].partKey \in 0..MaxBlobId
     /\ uploadReaders \in [Paths -> 0..Cardinality(Workers)]

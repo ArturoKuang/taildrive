@@ -170,16 +170,18 @@ impl Drive {
         let reserved = Reserved::collect(&mut slots, None);
         let path = file.path.clone();
         let condition = file.condition.clone();
-        let resumable = upload_id.is_some();
         let upload_id = upload_id.map(str::to_owned);
-        let (used, pending, previous) = self
+        let (used, pending, previous, promised) = self
             .db
             .run(move |conn| {
-                let current = db::check_target(conn, &path, &condition)?;
+                let id = upload_id.as_deref();
+                let current = db::check_target(conn, &path, &condition)
+                    .map_err(|error| db::release_quota_on_conflict(conn, id, error))?;
                 Ok((
                     db::used_bytes(conn)?,
-                    db::pending_bytes(conn, upload_id.as_deref())?,
+                    db::pending_bytes(conn, id)?,
                     current.map_or(0, |entry| entry.item.size_bytes),
+                    id.map(|id| db::upload_reserved(conn, id)).transpose()?.unwrap_or(false),
                 ))
             })
             .await?;
@@ -194,10 +196,10 @@ impl Drive {
         }
         self.check_quota(used, pending.saturating_add(reserved.quota), growth)?;
         self.check_disk(self.disk().await?.spool_free, reserved.disk, file.size)?;
-        // A resumable session already holds its growth in SQLite.
+        // A conflicted session must reserve its growth again on every retry.
         Ok(reserve(
             &mut slots,
-            if resumable { 0 } else { growth },
+            if promised { 0 } else { growth },
             file.size,
         ))
     }
@@ -323,7 +325,7 @@ impl Drive {
             .stage(body, size, &hash, &reservation.disk_remaining, false)
             .await?;
         let (retired, _) = self
-            .publish(staged, reservation, &hash, None, move |conn, key, _| {
+            .publish(staged, reservation, &hash, None, None, move |conn, key, _| {
                 let _session = session;
                 db::record_part(conn, &upload.id, number, key, size)
             })
@@ -375,10 +377,11 @@ impl Drive {
     ) -> ApiResult<(UploadResponse, bool)> {
         let hash = file.sha256.clone();
         let invalidate = Some(file.path.to_string());
-        let had_upload = upload.is_some();
+        let upload_id = upload.as_ref().map(|(id, _)| id.clone());
+        let had_upload = upload_id.is_some();
         let limit = self.quota_limit;
         let ((item, created, used), disk) = self
-            .publish(staged, reservation, &hash, invalidate, move |conn, key, reserved| {
+            .publish(staged, reservation, &hash, invalidate, upload_id, move |conn, key, reserved| {
                 let current = db::check_target(conn, &file.path, &file.condition)?;
                 let old_size = current.as_ref().map_or(0, |entry| entry.item.size_bytes);
                 let used = db::used_bytes(conn)?;
@@ -424,6 +427,7 @@ impl Drive {
         reservation: Arc<Reservation>,
         hash: &str,
         invalidate_path: Option<String>,
+        upload_id: Option<String>,
         commit: F,
     ) -> ApiResult<(T, Disk)>
     where
@@ -446,7 +450,15 @@ impl Drive {
                         .db
                         .run(move |conn| {
                             let tx = conn.transaction()?;
-                            let value = commit(&tx, &key, reserved.quota)?;
+                            let value = match commit(&tx, &key, reserved.quota) {
+                                Ok(value) => value,
+                                Err(error) => {
+                                    // Keep the publication intent armed. Persist the quota
+                                    // release outside the failed write, under the same lock.
+                                    tx.rollback()?;
+                                    return Err(db::release_quota_on_conflict(conn, upload_id.as_deref(), error));
+                                }
+                            };
                             BlobRollback::forget(&tx, &key)?;
                             tx.commit()?;
                             Ok(value)

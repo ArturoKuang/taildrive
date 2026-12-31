@@ -19,6 +19,9 @@ use crate::{
     precondition::Precondition,
 };
 
+mod upload_quota;
+pub(crate) use upload_quota::{pending_bytes, release_quota_on_conflict, upload_reserved};
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS files (
     id TEXT PRIMARY KEY,
@@ -63,6 +66,11 @@ CREATE TABLE IF NOT EXISTS upload_parts (
     object_key TEXT NOT NULL,
     size_bytes INTEGER NOT NULL,
     PRIMARY KEY (upload_id, part_num)
+);
+-- A conflicted session keeps its parts for retry, but no longer promises
+-- capacity. Existing uploads remain reserved when upgrading the database.
+CREATE TABLE IF NOT EXISTS conflicted_uploads (
+    upload_id TEXT PRIMARY KEY REFERENCES uploads(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS shares (
@@ -398,15 +406,6 @@ pub(crate) fn used_bytes(conn: &Connection) -> ApiResult<u64> {
         [],
         |row| row.get(0),
     )?)
-}
-
-pub(crate) fn pending_bytes(conn: &Connection, exclude: Option<&str>) -> ApiResult<u64> {
-    let mut stmt = conn.prepare(
-        "SELECT MAX(uploads.size_bytes - COALESCE(files.size_bytes, 0), 0)
-         FROM uploads LEFT JOIN files ON uploads.path = files.path WHERE (?1 IS NULL OR uploads.id <> ?1)",
-    )?;
-    let mut values = stmt.query_map([exclude], |row| row.get::<_, u64>(0))?;
-    values.try_fold(0_u64, |sum, size| Ok(sum.saturating_add(size?)))
 }
 
 #[derive(Debug)]
