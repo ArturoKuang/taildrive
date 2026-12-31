@@ -152,9 +152,31 @@ internal sealed interface UpdateInstallAction {
 @Serializable
 internal data class PendingInstall(val release: AppUpdateRelease, val awaitingPermission: Boolean)
 
-/** A download that failed the package check. The same file would fail again, so it is not offered again. */
+/**
+ * A verified file that turned out to be another app. It would fail again, so it is not offered again.
+ * Holding the package name means nothing less certain can be saved here.
+ */
 @Serializable
-internal data class RejectedApk(val sha256: String, val message: String)
+internal data class RejectedApk(val sha256: String, val packageName: String)
+
+internal sealed interface ApkProblem {
+    val message: String
+
+    data class WrongPackage(val packageName: String) : ApkProblem {
+        override val message get() = "Downloaded APK package ($packageName) does not match TailDrive."
+    }
+
+    /** Android also fails to read a good APK at times, so this can always be retried. */
+    data object Unreadable : ApkProblem {
+        override val message get() = "Android could not read the downloaded update. Try again."
+    }
+}
+
+internal fun apkProblem(archivePackage: String?, ownPackage: String): ApkProblem? = when (archivePackage) {
+    null -> ApkProblem.Unreadable
+    ownPackage -> null
+    else -> ApkProblem.WrongPackage(archivePackage)
+}
 
 internal interface UpdatePreferences {
     var autoCheckEnabled: Boolean
@@ -412,7 +434,7 @@ internal object ApkInstaller {
     fun installSettingsIntent(context: Context): Intent =
         Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
 
-    fun validateApkPackage(context: Context, apkFile: File): String? {
+    fun validateApkPackage(context: Context, apkFile: File): ApkProblem? {
         val archiveInfo = try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 context.packageManager.getPackageArchiveInfo(
@@ -425,11 +447,8 @@ internal object ApkInstaller {
             }
         } catch (_: Exception) {
             null
-        } ?: return "Downloaded APK could not be parsed."
-        if (archiveInfo.packageName != context.packageName) {
-            return "Downloaded APK package (${archiveInfo.packageName}) does not match TailDrive."
         }
-        return null
+        return apkProblem(archiveInfo?.packageName, context.packageName)
     }
 
     fun buildInstallIntent(context: Context, apkFile: File): Intent {
@@ -480,7 +499,16 @@ internal object ApkInstaller {
 private sealed interface StagedApk {
     data object Missing : StagedApk
     data class Rejected(val message: String) : StagedApk
+    data class Unreadable(val file: File) : StagedApk
     data class Ready(val file: File) : StagedApk
+
+    /** The checksum matched. The installer still needs [Ready], which is checked again on every tap. */
+    val verifiedFile: File?
+        get() = when (this) {
+            is Ready -> file
+            is Unreadable -> file
+            else -> null
+        }
 }
 
 internal class AppUpdateController(
@@ -491,7 +519,7 @@ internal class AppUpdateController(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val isAbiSupported: () -> Boolean = { ApkInstaller.isDeviceAbiSupported() },
-    private val validateApk: (File) -> String? = { null },
+    private val validateApk: (File) -> ApkProblem? = { null },
     private val canInstallPackages: () -> Boolean = { false },
     private val fallbackBuildInfo: () -> AppBuildInfo? = { null },
 ) {
@@ -590,14 +618,15 @@ internal class AppUpdateController(
         val isNewer = if (build.isDev) release.commitSha != build.commitSha else release.buildNumber > build.buildNumber
         val staged = if (isNewer) checkStagedApk(release) else StagedApk.Missing
         if (mutable.value.phase != UpdatePhase.Idle) return
+        val file = staged.verifiedFile
         when {
             // Nothing is offered from memory. If the file is gone, the check that follows finds the release again.
-            staged !is StagedApk.Ready -> prefs.pendingInstall = null
+            file == null -> prefs.pendingInstall = null
             !pending.awaitingPermission ->
-                transition { it.copy(phase = UpdatePhase.ReadyToInstall(release, staged.file)) }
+                transition { it.copy(phase = UpdatePhase.ReadyToInstall(release, file)) }
             // The app was stopped while the user was granting the permission: carry on.
             canInstallPackages() -> installStaged(release, staged)
-            else -> transition { it.copy(phase = UpdatePhase.NeedsInstallPermission(release, staged.file)) }
+            else -> transition { it.copy(phase = UpdatePhase.NeedsInstallPermission(release, file)) }
         }
     }
 
@@ -716,10 +745,10 @@ internal class AppUpdateController(
                             }
                             return@launch
                         }
-                        val staged = (found as? StagedApk.Ready)?.file
+                        val staged = found.verifiedFile
                         // With the server away GitHub may only have an older release. Keep a newer download.
                         val newerDownload = knownRelease?.takeIf { it.buildNumber > outcome.release.buildNumber }
-                            ?.let { (checkStagedApk(it) as? StagedApk.Ready)?.file }
+                            ?.let { checkStagedApk(it).verifiedFile }
                         val release = if (newerDownload != null) knownRelease else outcome.release
                         val apkFile = newerDownload ?: staged
                         transition { existing ->
@@ -862,6 +891,8 @@ internal class AppUpdateController(
             }
             is StagedApk.Rejected ->
                 transition { it.copy(phase = UpdatePhase.Error(staged.message, rejected = release)) }
+            is StagedApk.Unreadable ->
+                transition { it.copy(phase = UpdatePhase.Error(ApkProblem.Unreadable.message, release)) }
             StagedApk.Missing -> transition { it.copy(phase = UpdatePhase.Available(release)) }
         }
     }
@@ -873,15 +904,20 @@ internal class AppUpdateController(
         if (!isAbiSupported()) {
             StagedApk.Rejected("This release requires an arm64-v8a Android device.")
         } else if (rejected != null) {
-            StagedApk.Rejected(rejected.message)
+            StagedApk.Rejected(ApkProblem.WrongPackage(rejected.packageName).message)
         } else if (!isVerifiedStagedApk(file, release)) {
             StagedApk.Missing
         } else {
-            validateApk(file)?.let { problem ->
-                file.delete()
-                prefs.rejectedApk = RejectedApk(release.sha256, problem)
-                StagedApk.Rejected(problem)
-            } ?: StagedApk.Ready(file)
+            when (val problem = validateApk(file)) {
+                null -> StagedApk.Ready(file)
+                // Android may clear the cache between the checksum and this check.
+                ApkProblem.Unreadable -> if (file.isFile) StagedApk.Unreadable(file) else StagedApk.Missing
+                is ApkProblem.WrongPackage -> {
+                    file.delete()
+                    prefs.rejectedApk = RejectedApk(release.sha256, problem.packageName)
+                    StagedApk.Rejected(problem.message)
+                }
+            }
         }
     }
 

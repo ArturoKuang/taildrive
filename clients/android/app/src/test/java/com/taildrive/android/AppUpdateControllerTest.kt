@@ -29,6 +29,7 @@ class AppUpdateControllerTest {
     private val fromServer = release(49L, "https://home.example.ts.net/v1/updates/artifacts/app.apk")
     private val fromGithub = release(49L, "https://github.com/example/releases/app.apk")
 
+    private val wrongPackage = ApkProblem.WrongPackage("other.app")
     private val brokenNewer = release(50L, "https://github.com/example/releases/broken.apk").copy(sha256 = "b".repeat(64))
     private val newer = release(50L, "https://home.example.ts.net/v1/updates/artifacts/new.apk")
 
@@ -129,12 +130,12 @@ class AppUpdateControllerTest {
     @Test fun rejectedNewerReleaseLeavesAnInstallableDownloadAlone() = harness {
         find(fromGithub)
         controller.downloadAndInstall(null, NetworkState.Disconnected)
-        prefs.rejectedApk = RejectedApk(brokenNewer.sha256, "wrong package")
+        prefs.rejectedApk = RejectedApk(brokenNewer.sha256, wrongPackage.packageName)
         checkHandler = { available(brokenNewer) }
         controller.checkForUpdates(manual = false, connection = null, network = NetworkState.Disconnected)
         assertEquals(UpdatePhase.ReadyToInstall(fromGithub, staged(fromGithub)), phase)
         check()
-        assertEquals(UpdatePhase.Error("wrong package", fromGithub, brokenNewer), phase)
+        assertEquals(UpdatePhase.Error(wrongPackage.message, fromGithub, brokenNewer), phase)
         restartApp()
         assertEquals(UpdatePhase.ReadyToInstall(fromGithub, staged(fromGithub)), phase)
     }
@@ -279,11 +280,11 @@ class AppUpdateControllerTest {
 
     @Test fun cachedApkOfAnotherPackageIsRejected() = harness {
         stage(fromGithub)
-        apkProblem = "wrong package"
+        apkProblem = wrongPackage
         controller.markInstallPermissionRequired(fromGithub, stage(fromGithub))
         controller.onInstallPermissionResult(granted = true)
         assertNull(nextAction())
-        assertEquals(UpdatePhase.Error("wrong package", rejected = fromGithub), phase)
+        assertEquals(UpdatePhase.Error(wrongPackage.message, rejected = fromGithub), phase)
     }
 
     @Test fun cachedApkIsNotInstalledOnAnUnsupportedDevice() = harness {
@@ -421,13 +422,13 @@ class AppUpdateControllerTest {
         find(fromGithub)
         controller.downloadAndInstall(null, NetworkState.Disconnected)
         nextAction()
-        apkProblem = "wrong package"
+        apkProblem = wrongPackage
         restartApp()
         assertEquals(UpdatePhase.Idle, phase)
         restartApp()
         assertEquals(UpdatePhase.Idle, phase)
         check()
-        assertEquals("wrong package", (phase as UpdatePhase.Error).message)
+        assertEquals(wrongPackage.message, (phase as UpdatePhase.Error).message)
         assertNull(controller.state.value.availableRelease)
         controller.downloadAndInstall(null, NetworkState.Disconnected)
         assertEquals(1, downloads.size)
@@ -439,9 +440,9 @@ class AppUpdateControllerTest {
 
     @Test fun rejectedFreshDownloadShowsWhyAndCannotBeRetried() = harness {
         find(fromGithub)
-        apkProblem = "wrong package"
+        apkProblem = wrongPackage
         controller.downloadAndInstall(null, NetworkState.Disconnected)
-        assertEquals("wrong package", (phase as UpdatePhase.Error).message)
+        assertEquals(wrongPackage.message, (phase as UpdatePhase.Error).message)
         assertNull(controller.state.value.availableRelease)
         assertTrue(controller.state.value.hasUndismissedBanner)
         controller.dismissBanner()
@@ -495,6 +496,54 @@ class AppUpdateControllerTest {
         assertEquals(UpdatePhase.NeedsInstallPermission(fromGithub, staged(fromGithub)), phase)
     }
 
+    // Only a certain rejection blocks a release.
+
+    @Test fun unreadableApkCanBeRetriedWithoutAnotherDownload() = harness {
+        find(fromGithub)
+        apkProblem = ApkProblem.Unreadable
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        assertEquals(fromGithub, (phase as UpdatePhase.Error).release)
+        assertNull(prefs.rejectedApk)
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        assertEquals(fromGithub, (phase as UpdatePhase.Error).release)
+        apkProblem = null
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        assertEquals(UpdateInstallAction.InstallApk(fromGithub, staged(fromGithub)), nextAction())
+        assertEquals(1, downloads.size)
+    }
+
+    @Test fun unreadableApkCanStillBeInstalledAfterARestart() = harness {
+        find(fromGithub)
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        nextAction()
+        apkProblem = ApkProblem.Unreadable
+        repeat(2) {
+            restartApp()
+            assertEquals(fromGithub, controller.state.value.availableRelease)
+        }
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        assertEquals(fromGithub, (phase as UpdatePhase.Error).release)
+        assertNull(nextAction())
+        restartApp()
+        apkProblem = null
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        assertEquals(UpdateInstallAction.InstallApk(fromGithub, staged(fromGithub)), nextAction())
+        assertEquals(1, downloads.size)
+    }
+
+    @Test fun apkClearedWhileItIsReadIsOfferedAgain() = harness {
+        find(fromGithub)
+        stage(fromGithub)
+        onValidate = { it.delete() }
+        apkProblem = ApkProblem.Unreadable
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        onValidate = {}
+        apkProblem = null
+        assertEquals(fromGithub, controller.state.value.availableRelease)
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        assertEquals(UpdateInstallAction.InstallApk(fromGithub, staged(fromGithub)), nextAction())
+    }
+
     private fun release(build: Long, url: String) = AppUpdateRelease(
         version = "0.1.0-main.$build",
         channel = "main",
@@ -532,7 +581,8 @@ class AppUpdateControllerTest {
         var checks = 0
         var now = 1_000_000_000L
         var abiSupported = true
-        var apkProblem: String? = null
+        var apkProblem: ApkProblem? = null
+        var onValidate: (File) -> Unit = {}
         var buildInfo: suspend () -> AppBuildInfo = { prodBuild }
         var checkHandler: suspend (server: String?) -> UpdateCheckOutcome = { available(fromGithub) }
         var downloadHandler: suspend (url: String, dest: File) -> Unit = { _, dest -> dest.writeBytes(payload) }
@@ -548,7 +598,7 @@ class AppUpdateControllerTest {
             ioDispatcher = io,
             clockMs = { now },
             isAbiSupported = { abiSupported },
-            validateApk = { apkProblem },
+            validateApk = { onValidate(it); apkProblem },
             canInstallPackages = { canInstall },
             fallbackBuildInfo = { prodBuild },
         )

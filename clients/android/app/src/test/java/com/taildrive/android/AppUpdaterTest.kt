@@ -442,7 +442,7 @@ class AppUpdaterTest {
                     cacheRoot = cacheDir,
                     ioDispatcher = Dispatchers.Unconfined,
                     isAbiSupported = { true },
-                    validateApk = { "Downloaded APK package does not match TailDrive." },
+                    validateApk = { ApkProblem.WrongPackage("other.app") },
                 )
                 val conn = Connection.parse("https://drive.example.ts.net", "tok")
                 controller.checkForUpdates(manual = true, connection = conn, network = NetworkState.Disconnected)
@@ -450,7 +450,7 @@ class AppUpdaterTest {
 
                 controller.downloadAndInstall(conn, NetworkState.Disconnected)
                 val error = controller.state.value.phase as UpdatePhase.Error
-                assertEquals("Downloaded APK package does not match TailDrive.", error.message)
+                assertEquals(ApkProblem.WrongPackage("other.app").message, error.message)
                 assertFalse(stagedApkFile(cacheDir, release).exists())
             } finally {
                 scope.cancel()
@@ -581,6 +581,16 @@ class AppUpdaterTest {
         assertTrue(updateSourceText(https).contains("server first"))
         assertEquals("Checks GitHub releases.", updateSourceText(Connection.parse("http://100.64.0.9:8787", "tok").url))
         assertEquals("Checks GitHub releases.", updateSourceText(null))
+    }
+
+    @Test fun onlyAReadableApkOfAnotherPackageIsACertainRejection() {
+        assertNull(apkProblem("com.taildrive.android", "com.taildrive.android"))
+        assertEquals(ApkProblem.WrongPackage("other.app"), apkProblem("other.app", "com.taildrive.android"))
+        assertEquals(ApkProblem.Unreadable, apkProblem(null, "com.taildrive.android"))
+        // What an earlier version saved for an unreadable file no longer blocks anything.
+        assertTrue(runCatching {
+            driveJson.decodeFromString<RejectedApk>("""{"sha256":"aa","message":"Downloaded APK could not be parsed."}""")
+        }.isFailure)
     }
 
     @Test fun nativeFailuresUseReadableMessages() {
