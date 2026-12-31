@@ -878,3 +878,19 @@ async fn distinct_large_numbers_advance_reader_version() {
     assert_eq!(second["version"], 2);
     srv.stop().await;
 }
+
+#[tokio::test]
+async fn stale_range_from_zero_preserves_reader_progress() {
+    let srv = fresh().await;
+    let cred = srv.pair("reader", "macos").await;
+    let book = b"abcdef";
+    let hex = sha(book);
+    let first = put(&srv, &cred, &hex, book[..4].to_vec(), Some("bytes 0-3/6".into())).await;
+    assert_eq!(first.status(), StatusCode::ACCEPTED);
+    let stale = put(&srv, &cred, &hex, vec![b'a'], Some("bytes 0-0/6".into())).await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert_eq!(stale.headers()["upload-offset"], "4");
+    let done = put(&srv, &cred, &hex, book[4..].to_vec(), Some("bytes 4-5/6".into())).await;
+    assert_eq!(done.status(), StatusCode::CREATED);
+    srv.stop().await;
+}

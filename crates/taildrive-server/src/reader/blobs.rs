@@ -248,12 +248,13 @@ impl Blobs {
         };
         let key = sha.clone();
         let known_total = store.run(move |conn, _| Ok(store::upload_total(conn, &key)?)).await?;
-        let mut offset = if known_total == Some(total) { self.part_len(&sha).await } else { 0 };
-        if start == 0 {
-            offset = 0; // a whole-body PUT (or a resume from zero) restarts the upload
-        }
-        if start != offset {
-            return Err(offset_mismatch("Content-Range start must equal Upload-Offset", offset));
+        // Only a whole-body PUT may replace a partial upload. A ranged retry
+        // must agree with the current offset even when it starts at zero.
+        if headers.contains_key(header::CONTENT_RANGE) {
+            let offset = self.part_len(&sha).await;
+            if start != offset || (offset > 0 && known_total != Some(total)) {
+                return Err(offset_mismatch("Content-Range must match the partial upload", offset));
+            }
         }
         // The free-disk floor gates book uploads only, so a full Mac mini pauses books while
         // highlights, notes and words keep syncing. 507 disk_full lets clients show that state.
