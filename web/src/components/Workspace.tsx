@@ -123,7 +123,12 @@ export function Workspace({
   }, [fixture]);
 
   useEffect(() => {
-    if (fixture || !online || tab !== 'drive') return;
+    if (fixture) return;
+    if (!online) {
+      setLoadingFolder(false);
+      return;
+    }
+    if (tab !== 'drive') return;
     const controller = new AbortController();
     setLoadingFolder(true);
     setFolderError(null);
@@ -715,7 +720,7 @@ export function Workspace({
                       </button>
                     ) : (
                       <span className="folder-count tabular">
-                        {loadingFolder && !cachedItems ? 'Loading…' : `${items.length} ${items.length === 1 ? 'item' : 'items'}`}
+                        {online && loadingFolder && !cachedItems ? 'Loading…' : `${items.length} ${items.length === 1 ? 'item' : 'items'}`}
                       </span>
                     )}
                   </div>

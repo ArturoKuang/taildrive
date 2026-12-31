@@ -691,6 +691,52 @@ try {
     passed++;
   }
 
+  // Regression #52: Going offline during an in-flight folder load exits the toolbar "Loading…" state.
+  {
+    let releaseSlow;
+    const { context, page, pageErrors } = await newMockPage(browser, origin, async (route, req, url) => {
+      if (url.pathname === '/v1/health') {
+        await route.fulfill({ json: BASE_HEALTH });
+        return true;
+      }
+      if (url.pathname === '/v1/shares') {
+        await route.fulfill({ json: { items: [] } });
+        return true;
+      }
+      if (url.pathname === '/v1/files' && req.method() === 'GET') {
+        const p = url.searchParams.get('path') || '';
+        if (p === '') {
+          await route.fulfill({
+            json: {
+              path: '',
+              items: [makeItem({ id: 'd_slow', name: 'slowdir', path: 'slowdir', type: 'folder', size_bytes: 0, mime: null, sha256: null, etag: null })],
+              next_cursor: null,
+            },
+          });
+          return true;
+        }
+        if (p === 'slowdir') {
+          await new Promise((r) => { releaseSlow = r; });
+          await route.abort('failed').catch(() => {});
+          return true;
+        }
+      }
+      return false;
+    });
+
+    await page.goto(origin + '/');
+    await page.locator('.file-name-text:has-text("slowdir")').click();
+    await page.locator('.folder-count:has-text("Loading")').waitFor();
+    await context.setOffline(true);
+    await page.locator('text=Folder unavailable offline').waitFor();
+    const toolbarText = (await page.locator('.folder-count').textContent())?.trim();
+    releaseSlow?.();
+    assert.equal(toolbarText, '0 items', `toolbar must not stay stuck loading while offline, got ${toolbarText}`);
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+    passed++;
+  }
+
   console.log('UI cases passed: ' + passed);
 } finally {
   await browser?.close();
