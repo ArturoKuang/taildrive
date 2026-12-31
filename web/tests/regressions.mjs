@@ -737,6 +737,41 @@ try {
     passed++;
   }
 
+  // Regression #50: Mobile file table (<= 640px) renders More actions button without clipping inside its cell.
+  {
+    const { context, page, pageErrors } = await newMockPage(
+      browser,
+      origin,
+      async (route, _req, url) => {
+        if (url.pathname.startsWith('/v1/files/thumbnail')) {
+          await route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg"/>' });
+          return true;
+        }
+        return false;
+      },
+      { viewport: { width: 390, height: 844 } },
+    );
+
+    await page.goto(origin + '/?ui_fixture=1');
+    await page.waitForFunction(() => typeof window.__SET_UI_STATE__ === 'function');
+    await page.evaluate(() => window.__SET_UI_STATE__('populated'));
+    await page.getByRole('button', { name: 'Close details' }).click();
+    const box = await page.evaluate(() => {
+      const td = document.querySelector('.file-row td:last-child');
+      const btn = td?.querySelector('[data-menu-trigger]');
+      if (!td || !btn) return null;
+      const t = td.getBoundingClientRect();
+      const b = btn.getBoundingClientRect();
+      return { tdLeft: t.left, tdRight: t.right, btnLeft: b.left, btnRight: b.right };
+    });
+    assert.ok(box, 'expected actions cell and button');
+    assert.ok(box.btnLeft >= box.tdLeft - 0.5, `button left (${box.btnLeft}) clipped by cell left (${box.tdLeft})`);
+    assert.ok(box.btnRight <= box.tdRight + 0.5, `button right (${box.btnRight}) clipped by cell right (${box.tdRight})`);
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+    passed++;
+  }
+
   console.log('UI cases passed: ' + passed);
 } finally {
   await browser?.close();

@@ -2006,7 +2006,12 @@
   }
 
   .file-table .col-actions {
-    width: 52px;
+    width: 56px;
+  }
+
+  .file-table tbody td:last-child {
+    padding-left: 4px;
+    padding-right: 8px;
   }
 
   .folder-toolbar {
