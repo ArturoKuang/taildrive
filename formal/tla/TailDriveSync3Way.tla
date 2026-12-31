@@ -21,6 +21,10 @@
  * Atomic boundaries modeled:
  *   - StartSync: remoteSnapshot + mirror.scan + plan_folder_sync + checkpoint
  *     equal/deleted pruning (SyncWorker.swift:162-193).
+ *     OfflineSyncEngine.runFolderSyncPass may first forget baseline entries that do not prove a
+ *     delete by the user. This stands for lost or replaced storage and uses one of the MaxEdits.
+ *     It also leaves every DeleteRemote to the next pass, which has to find the item missing too.
+ *     Both are optional steps, because only Android does them.
  *   - ApplyNextAction: executes the next planned SyncAction in exact Pass 3
  *     order. The server evaluates every precondition in the transaction that
  *     commits the write (precondition.rs), so the check and the write are one
@@ -214,13 +218,14 @@ VARIABLES
     snapRemote,         \* Remote snapshot at StartSync (SyncWorker.swift:162)
     plan,               \* [AllPaths -> Actions]: remaining actions in current sync cycle
     unavailable,        \* SUBSET AllPaths: failed/blocked paths in current sync cycle (SyncWorker.swift:196)
+    missing,            \* SUBSET AllPaths: items the last Android pass found missing without deleting them remotely
     editsLeft,          \* 0..MaxEdits: remaining user edit budget for quiescence
     requiredSurviving,  \* Ghost set SUBSET (BasePaths \X ContentVals): active user edits that must not be silently lost
     cleanDeleted        \* Ghost set SUBSET BasePaths: files cleanly deleted by one side and untouched by the other
 
 vars == <<
     local, remote, baseline, phase, snapLocal, snapRemote, plan, unavailable,
-    editsLeft, requiredSurviving, cleanDeleted
+    missing, editsLeft, requiredSurviving, cleanDeleted
 >>
 
 (* ------------------------------------------------------------------------- *)
@@ -253,6 +258,7 @@ Init ==
     /\ phase = "idle"
     /\ plan = [p \in AllPaths |-> "None"]
     /\ unavailable = {}
+    /\ missing = {}
     /\ editsLeft = MaxEdits
     /\ cleanDeleted = {}
 
@@ -305,7 +311,7 @@ UserWriteFile(side, p, v) ==
           /\ requiredSurviving' = req2
           /\ cleanDeleted' = cleanDeleted \ {p}
           /\ editsLeft' = editsLeft - 1
-          /\ UNCHANGED <<baseline, phase, snapLocal, snapRemote, plan, unavailable>>
+          /\ UNCHANGED <<missing, baseline, phase, snapLocal, snapRemote, plan, unavailable>>
 
 \* Delete a file at p \in BasePaths on local (or remote)
 UserDeleteFile(side, p) ==
@@ -325,7 +331,7 @@ UserDeleteFile(side, p) ==
           /\ requiredSurviving' = req1
           /\ cleanDeleted' = cd1
           /\ editsLeft' = editsLeft - 1
-          /\ UNCHANGED <<baseline, phase, snapLocal, snapRemote, plan, unavailable>>
+          /\ UNCHANGED <<missing, baseline, phase, snapLocal, snapRemote, plan, unavailable>>
 
 \* Create folder "a" on local (or remote)
 UserCreateFolder(side) ==
@@ -340,7 +346,7 @@ UserCreateFolder(side) ==
           /\ remote' = IF side = "remote" THEN newS ELSE remote
           /\ cleanDeleted' = cleanDeleted \ {"a"}
           /\ editsLeft' = editsLeft - 1
-          /\ UNCHANGED <<baseline, phase, snapLocal, snapRemote, plan, unavailable, requiredSurviving>>
+          /\ UNCHANGED <<missing, baseline, phase, snapLocal, snapRemote, plan, unavailable, requiredSurviving>>
 
 \* Recursively delete folder "a" (and all its children) on local (or remote)
 UserDeleteFolderSubtree(side) ==
@@ -365,7 +371,7 @@ UserDeleteFolderSubtree(side) ==
           /\ requiredSurviving' = requiredSurviving \ removedPairs
           /\ cleanDeleted' = cleanDeleted \cup newlyClean
           /\ editsLeft' = editsLeft - 1
-          /\ UNCHANGED <<baseline, phase, snapLocal, snapRemote, plan, unavailable>>
+          /\ UNCHANGED <<missing, baseline, phase, snapLocal, snapRemote, plan, unavailable>>
 
 \* Kind change on "a": replace folder "a" (and its subtree) with a file "a" = v
 UserReplaceFolderWithFile(side, v) ==
@@ -394,7 +400,7 @@ UserReplaceFolderWithFile(side, v) ==
           /\ requiredSurviving' = req2
           /\ cleanDeleted' = (cleanDeleted \ {"a"}) \cup newlyClean
           /\ editsLeft' = editsLeft - 1
-          /\ UNCHANGED <<baseline, phase, snapLocal, snapRemote, plan, unavailable>>
+          /\ UNCHANGED <<missing, baseline, phase, snapLocal, snapRemote, plan, unavailable>>
 
 \* Another client edits an existing remote file while this client's Upload or
 \* DeleteRemote of it is pending.
@@ -414,7 +420,7 @@ MidSyncRemoteEdit(p, v) ==
        /\ requiredSurviving' = req2
        /\ cleanDeleted' = cleanDeleted \ {p}
        /\ editsLeft' = editsLeft - 1
-       /\ UNCHANGED <<local, baseline, phase, snapLocal, snapRemote, plan, unavailable>>
+       /\ UNCHANGED <<missing, local, baseline, phase, snapLocal, snapRemote, plan, unavailable>>
 
 \* Another client creates p (a file, or folder "a") while this client's Upload
 \* of a new file at p, or its DeleteRemote of the folder around p, is pending.
@@ -434,7 +440,7 @@ MidSyncRemoteCreate(p, e) ==
                             ELSE requiredSurviving
     /\ cleanDeleted' = cleanDeleted \ {p}
     /\ editsLeft' = editsLeft - 1
-    /\ UNCHANGED <<local, baseline, phase, snapLocal, snapRemote, plan, unavailable>>
+    /\ UNCHANGED <<missing, local, baseline, phase, snapLocal, snapRemote, plan, unavailable>>
 
 \* Another client replaces folder "a" with a file while this client's
 \* DeleteRemote of the folder is pending.
@@ -457,7 +463,7 @@ MidSyncRemoteReplaceFolder(v) ==
               AddNew(requiredSurviving \ removedPairs, "a", v, local["a"], baseline["a"])
        /\ cleanDeleted' = cleanDeleted \ {"a"}
        /\ editsLeft' = editsLeft - 1
-       /\ UNCHANGED <<local, baseline, phase, snapLocal, snapRemote, plan, unavailable>>
+       /\ UNCHANGED <<missing, local, baseline, phase, snapLocal, snapRemote, plan, unavailable>>
 
 (* ------------------------------------------------------------------------- *)
 (* SyncWorker.sync reconciliation (SyncWorker.swift:156-365)                 *)
@@ -466,22 +472,38 @@ MidSyncRemoteReplaceFolder(v) ==
 StartSync ==
     /\ phase = "idle"
     /\ (local /= remote \/ baseline /= local)
-    /\ LET p == PlanFolderSync(local, remote, baseline)
+    \* Android forgets missing items it cannot prove the user removed, or everything if the folder
+    \* was replaced.
+    /\ \E forgotten \in {{}} \cup (IF editsLeft = 0 THEN {} ELSE {AllPaths} \cup
+                 (SUBSET {q \in AllPaths : IsPresent(baseline[q]) /\ ~IsPresent(local[q])})),
+          looksTwice \in BOOLEAN :
+       LET base == [q \in AllPaths |-> IF q \in forgotten THEN "NONE" ELSE baseline[q]]
+           p == PlanFolderSync(local, remote, base)
+           waiting == IF looksTwice
+                      THEN {q \in AllPaths :
+                               /\ p[q] = "DeleteRemote"
+                               /\ \E c \in {q} \cup Descendants(q) :
+                                      p[c] = "DeleteRemote" /\ c \notin missing}
+                      ELSE {}
            \* SyncWorker.swift:183-192: prune paths absent from both sides,
            \* and immediately record paths already equal on both sides.
            newBase == [q \in AllPaths |->
                           IF local[q] = "NONE" /\ remote[q] = "NONE" THEN "NONE"
                           ELSE IF local[q] = remote[q] /\ IsPresent(local[q]) THEN local[q]
-                          ELSE baseline[q]]
-           hasWork == \E q \in AllPaths : p[q] /= "None"
+                          ELSE base[q]]
+           hasWork == \E q \in AllPaths \ waiting : p[q] /= "None"
        IN
        /\ baseline' = newBase
        /\ snapLocal' = local
        /\ snapRemote' = remote
-       /\ plan' = p
-       /\ unavailable' = {}
+       /\ plan' = [q \in AllPaths |-> IF q \in waiting THEN "None" ELSE p[q]]
+       /\ unavailable' = IF hasWork THEN waiting ELSE {}
+       /\ missing' = waiting
        /\ phase' = IF hasWork THEN "syncing" ELSE "idle"
-       /\ UNCHANGED <<local, remote, editsLeft, requiredSurviving, cleanDeleted>>
+       /\ editsLeft' = IF forgotten = {} THEN editsLeft ELSE editsLeft - 1
+       \* Forgetting an item brings it back on purpose.
+       /\ cleanDeleted' = cleanDeleted \ forgotten
+       /\ UNCHANGED <<local, remote, requiredSurviving>>
 
 \* Deterministic Pass 3 emission order (sync.rs:172-175):
 \* Tier 1: Forward depth 0, Tier 2: Forward depth 1,
@@ -551,46 +573,46 @@ ApplyNextAction ==
        IF blocked THEN
            /\ plan' = [plan EXCEPT ![p] = "None"]
            /\ unavailable' = unavailable \cup {p}
-           /\ UNCHANGED <<local, remote, baseline, phase, snapLocal, snapRemote,
+           /\ UNCHANGED <<missing, local, remote, baseline, phase, snapLocal, snapRemote,
                           editsLeft, requiredSurviving, cleanDeleted>>
        ELSE
            CASE act = "CreateRemoteFolder" ->
                /\ remote' = [remote EXCEPT ![p] = "DIR"]
                /\ baseline' = [baseline EXCEPT ![p] = "DIR"]
                /\ plan' = [plan EXCEPT ![p] = "None"]
-               /\ UNCHANGED <<local, phase, snapLocal, snapRemote, unavailable,
+               /\ UNCHANGED <<missing, local, phase, snapLocal, snapRemote, unavailable,
                               editsLeft, requiredSurviving, cleanDeleted>>
              [] act = "CreateLocalFolder" ->
                /\ local' = [local EXCEPT ![p] = "DIR"]
                /\ baseline' = [baseline EXCEPT ![p] = "DIR"]
                /\ plan' = [plan EXCEPT ![p] = "None"]
-               /\ UNCHANGED <<remote, phase, snapLocal, snapRemote, unavailable,
+               /\ UNCHANGED <<missing, remote, phase, snapLocal, snapRemote, unavailable,
                               editsLeft, requiredSurviving, cleanDeleted>>
              [] act = "Upload" ->
                IF UploadRefused(p) /\ ~IsPresent(snapRemote[p]) /\ remote[p] = local[p] THEN
                    \* Both devices created the same content. The next cycle records it.
                    /\ plan' = [plan EXCEPT ![p] = "None"]
                    /\ unavailable' = unavailable \cup {p}
-                   /\ UNCHANGED <<local, remote, baseline, phase, snapLocal, snapRemote,
+                   /\ UNCHANGED <<missing, local, remote, baseline, phase, snapLocal, snapRemote,
                                   editsLeft, requiredSurviving, cleanDeleted>>
                ELSE IF UploadRefused(p) THEN
                    \* 409 ERR_CONFLICT -> saveConflict preserves local copy as sibling
                    /\ local' = PreserveConflictLocal(local, remote, p)
                    /\ baseline' = [baseline EXCEPT ![p] = "NONE"]
                    /\ plan' = [plan EXCEPT ![p] = "None"]
-                   /\ UNCHANGED <<remote, phase, snapLocal, snapRemote, unavailable,
+                   /\ UNCHANGED <<missing, remote, phase, snapLocal, snapRemote, unavailable,
                                   editsLeft, requiredSurviving, cleanDeleted>>
                ELSE
                    /\ remote' = [remote EXCEPT ![p] = local[p]]
                    /\ baseline' = [baseline EXCEPT ![p] = local[p]]
                    /\ plan' = [plan EXCEPT ![p] = "None"]
-                   /\ UNCHANGED <<local, phase, snapLocal, snapRemote, unavailable,
+                   /\ UNCHANGED <<missing, local, phase, snapLocal, snapRemote, unavailable,
                                   editsLeft, requiredSurviving, cleanDeleted>>
              [] act = "Download" ->
                /\ local' = [local EXCEPT ![p] = remote[p]]
                /\ baseline' = [baseline EXCEPT ![p] = remote[p]]
                /\ plan' = [plan EXCEPT ![p] = "None"]
-               /\ UNCHANGED <<remote, phase, snapLocal, snapRemote, unavailable,
+               /\ UNCHANGED <<missing, remote, phase, snapLocal, snapRemote, unavailable,
                               editsLeft, requiredSurviving, cleanDeleted>>
              [] act = "DeleteRemote" ->
                \* 409 ERR_CONFLICT or ERR_NOT_EMPTY. The worker skips the delete of every
@@ -600,26 +622,26 @@ ApplyNextAction ==
                    LET skipped == {p} \cup {anc \in Ancestors(p) : plan[anc] = "DeleteRemote"} IN
                    /\ plan' = [q \in AllPaths |-> IF q \in skipped THEN "None" ELSE plan[q]]
                    /\ unavailable' = unavailable \cup skipped
-                   /\ UNCHANGED <<local, remote, baseline, phase, snapLocal, snapRemote,
+                   /\ UNCHANGED <<missing, local, remote, baseline, phase, snapLocal, snapRemote,
                                   editsLeft, requiredSurviving, cleanDeleted>>
                ELSE
                    /\ remote' = [remote EXCEPT ![p] = "NONE"]
                    /\ baseline' = [baseline EXCEPT ![p] = "NONE"]
                    /\ plan' = [plan EXCEPT ![p] = "None"]
-                   /\ UNCHANGED <<local, phase, snapLocal, snapRemote, unavailable,
+                   /\ UNCHANGED <<missing, local, phase, snapLocal, snapRemote, unavailable,
                                   editsLeft, requiredSurviving, cleanDeleted>>
              [] act = "DeleteLocal" ->
                \* LocalMirror.delete rejects non-empty folder (LocalMirror.swift:150-155)
                IF IsFolder(local[p]) /\ (\E c \in Descendants(p) : IsPresent(local[c])) THEN
                    /\ plan' = [plan EXCEPT ![p] = "None"]
                    /\ unavailable' = unavailable \cup {p}
-                   /\ UNCHANGED <<local, remote, baseline, phase, snapLocal, snapRemote,
+                   /\ UNCHANGED <<missing, local, remote, baseline, phase, snapLocal, snapRemote,
                                   editsLeft, requiredSurviving, cleanDeleted>>
                ELSE
                    /\ local' = [local EXCEPT ![p] = "NONE"]
                    /\ baseline' = [baseline EXCEPT ![p] = "NONE"]
                    /\ plan' = [plan EXCEPT ![p] = "None"]
-                   /\ UNCHANGED <<remote, phase, snapLocal, snapRemote, unavailable,
+                   /\ UNCHANGED <<missing, remote, phase, snapLocal, snapRemote, unavailable,
                                   editsLeft, requiredSurviving, cleanDeleted>>
              [] act = "Conflict" ->
                \* SyncWorker.saveConflict (SyncWorker.swift:324-340): moves local copy
@@ -627,7 +649,7 @@ ApplyNextAction ==
                /\ local' = PreserveConflictLocal(local, remote, p)
                /\ baseline' = [baseline EXCEPT ![p] = "NONE"]
                /\ plan' = [plan EXCEPT ![p] = "None"]
-               /\ UNCHANGED <<remote, phase, snapLocal, snapRemote, unavailable,
+               /\ UNCHANGED <<missing, remote, phase, snapLocal, snapRemote, unavailable,
                               editsLeft, requiredSurviving, cleanDeleted>>
 
 FinishSync ==
@@ -635,7 +657,7 @@ FinishSync ==
     /\ NextTier = 0
     /\ phase' = "idle"
     /\ unavailable' = {}
-    /\ UNCHANGED <<local, remote, baseline, snapLocal, snapRemote, plan,
+    /\ UNCHANGED <<missing, local, remote, baseline, snapLocal, snapRemote, plan,
                    editsLeft, requiredSurviving, cleanDeleted>>
 
 \* Stuttering step once converged (keeps the transition system deadlock-free)
@@ -678,6 +700,7 @@ TypeOK ==
     /\ snapRemote \in [AllPaths -> Entries]
     /\ plan \in [AllPaths -> Actions]
     /\ unavailable \subseteq AllPaths
+    /\ missing \subseteq AllPaths
     /\ editsLeft \in 0..MaxEdits
     /\ requiredSurviving \subseteq (BasePaths \X ContentVals)
     /\ cleanDeleted \subseteq BasePaths
