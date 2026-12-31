@@ -544,6 +544,52 @@ class AppUpdateControllerTest {
         assertEquals(UpdateInstallAction.InstallApk(fromGithub, staged(fromGithub)), nextAction())
     }
 
+    // GitHub may lag behind the server, so "up to date" does not undo a newer release.
+
+    @Test fun upToDateAnswerKeepsANewerDownload() = harness {
+        find(newer)
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        checkHandler = { UpdateCheckOutcome.UpToDate(prodBuild) }
+        controller.checkForUpdates(manual = false, connection = null, network = NetworkState.Disconnected)
+        assertEquals(UpdatePhase.ReadyToInstall(newer, staged(newer)), phase)
+        check()
+        assertEquals(UpdatePhase.ReadyToInstall(newer, staged(newer)), phase)
+        restartApp()
+        assertEquals(UpdatePhase.ReadyToInstall(newer, staged(newer)), phase)
+    }
+
+    @Test fun upToDateAnswerKeepsAPendingInstallPermission() = harness {
+        controller.markInstallPermissionRequired(newer, stage(newer))
+        controller.onInstallPermissionResult(granted = false)
+        checkHandler = { UpdateCheckOutcome.UpToDate(prodBuild) }
+        controller.checkForUpdates(manual = false, connection = null, network = NetworkState.Disconnected)
+        assertEquals(UpdatePhase.NeedsInstallPermission(newer, staged(newer)), phase)
+    }
+
+    @Test fun upToDateAnswerDoesNotForgetANewerReleaseThatWasSeen() = harness {
+        find(newer)
+        checkHandler = { server -> if (server != null) available(newer) else UpdateCheckOutcome.UpToDate(prodBuild) }
+        controller.checkForUpdates(manual = false, connection = null, network = NetworkState.Disconnected)
+        assertEquals(UpdatePhase.Available(newer), phase)
+        check()
+        assertEquals(UpdatePhase.Error("Build 50 can't be reached right now. Try again later.", newer), phase)
+        restartApp()
+        assertEquals("not shown from memory", UpdatePhase.Idle, phase)
+        now += FAILED_CHECK_BACKOFF_MS
+        controller.maybeAutoCheck(home, NetworkState.Connected)
+        assertEquals(UpdatePhase.Available(newer), phase)
+    }
+
+    @Test fun upToDateAnswerForgetsAReleaseThatIsInstalledNow() = harness {
+        find(newer)
+        buildInfo = { prodBuild.copy(buildNumber = 50L) }
+        checkHandler = { UpdateCheckOutcome.UpToDate(prodBuild.copy(buildNumber = 50L)) }
+        restartApp()
+        check()
+        assertEquals(UpdatePhase.UpToDate, phase)
+        assertNull(prefs.newestSeen)
+    }
+
     private fun release(build: Long, url: String) = AppUpdateRelease(
         version = "0.1.0-main.$build",
         channel = "main",

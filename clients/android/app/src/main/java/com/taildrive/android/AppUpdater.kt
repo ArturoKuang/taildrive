@@ -567,7 +567,7 @@ internal class AppUpdateController(
 
     private fun UpdateState.withNewestSeen() = copy(
         newestSeen = when (phase) {
-            UpdatePhase.Idle, UpdatePhase.UpToDate -> null
+            UpdatePhase.UpToDate -> null
             // A file that can't be installed must not count as a newer release to wait for.
             else -> listOfNotNull(newestSeen, availableRelease)
                 .filter { it.sha256 != (phase as? UpdatePhase.Error)?.rejected?.sha256 }
@@ -661,7 +661,8 @@ internal class AppUpdateController(
         val downloaded = current.phase is UpdatePhase.ReadyToInstall ||
             current.phase is UpdatePhase.NeedsInstallPermission
         // A newer release that was out of reach is worth another look sooner, downloaded or not.
-        val newerIsOut = current.unreachableNewer != null
+        val newerIsOut = current.unreachableNewer != null ||
+            (current.availableRelease == null && current.newestSeen != null)
         val interval = if (newerIsOut) FAILED_CHECK_BACKOFF_MS else UPDATE_CHECK_INTERVAL_MS
         val scheduled = (!downloaded || newerIsOut) && shouldRunScheduledAutoCheck(
             current.autoCheckEnabled, current.currentBuild, prefs.lastCheckedAtMs, clockMs(), interval,
@@ -720,11 +721,26 @@ internal class AppUpdateController(
                 lastObservedServerBuild = maxOf(lastObservedServerBuild, serverBuild)
                 when (outcome) {
                     is UpdateCheckOutcome.UpToDate -> {
+                        // GitHub is published after the server, so it may not know a newer release yet.
+                        val installed = outcome.current.buildNumber
+                        val newer = knownRelease?.takeIf { it.buildNumber > installed }
+                        val apkFile = newer?.let { checkStagedApk(it).verifiedFile }
                         transition {
                             if (it.phase != startPhase) return@transition it
+                            val seen = it.newestSeen?.takeIf { release -> release.buildNumber > installed }
                             it.copy(
                                 currentBuild = outcome.current,
-                                phase = if (manual) UpdatePhase.UpToDate else UpdatePhase.Idle,
+                                newestSeen = seen,
+                                phase = when {
+                                    newer != null && apkFile != null -> downloadedPhase(startPhase, newer, apkFile)
+                                    manual && seen != null -> UpdatePhase.Error(
+                                        "Build ${seen.buildNumber} can't be reached right now. Try again later.",
+                                        newer,
+                                    )
+                                    newer != null -> UpdatePhase.Available(newer)
+                                    manual -> UpdatePhase.UpToDate
+                                    else -> UpdatePhase.Idle
+                                },
                             )
                         }
                     }
@@ -732,7 +748,10 @@ internal class AppUpdateController(
                         val found = checkStagedApk(outcome.release)
                         if (found is StagedApk.Rejected) {
                             val usable = knownRelease?.takeIf { it.sha256 != outcome.release.sha256 }
-                            transition {
+                            transition { state ->
+                                val it = state.copy(
+                                    newestSeen = state.newestSeen?.takeIf { it.sha256 != outcome.release.sha256 },
+                                )
                                 when {
                                     it.phase != startPhase -> it
                                     manual -> it.copy(
@@ -753,12 +772,10 @@ internal class AppUpdateController(
                         val apkFile = newerDownload ?: staged
                         transition { existing ->
                             if (existing.phase != startPhase) return@transition existing
-                            val nextPhase = when {
-                                apkFile == null -> UpdatePhase.Available(release)
-                                // Granting the permission must still open the installer.
-                                startPhase is UpdatePhase.NeedsInstallPermission && startPhase.apkFile == apkFile ->
-                                    UpdatePhase.NeedsInstallPermission(release, apkFile)
-                                else -> UpdatePhase.ReadyToInstall(release, apkFile)
+                            val nextPhase = if (apkFile == null) {
+                                UpdatePhase.Available(release)
+                            } else {
+                                downloadedPhase(startPhase, release, apkFile)
                             }
                             existing.copy(
                                 currentBuild = outcome.current,
@@ -786,6 +803,14 @@ internal class AppUpdateController(
             }
         }
     }
+
+    // Granting the permission must still open the installer.
+    private fun downloadedPhase(before: UpdatePhase, release: AppUpdateRelease, apkFile: File) =
+        if (before is UpdatePhase.NeedsInstallPermission && before.apkFile == apkFile) {
+            UpdatePhase.NeedsInstallPermission(release, apkFile)
+        } else {
+            UpdatePhase.ReadyToInstall(release, apkFile)
+        }
 
     fun downloadAndInstall(connection: Connection?, network: NetworkState) {
         val current = mutable.value
