@@ -47,6 +47,11 @@ internal class HttpTailDriveRepository(
         json<DeleteResult>(request("files", path = DrivePaths.normalize(path),
             parameters = mapOf("recursive" to recursive.toString())).delete().build()).quota
 
+    override suspend fun deleteUnchanged(item: DriveItem): Quota =
+        json<DeleteResult>(request("files", path = DrivePaths.normalize(item.path),
+            parameters = mapOf("recursive" to "false"))
+            .header("If-Match", item.etag ?: "\"${item.id}\"").delete().build()).quota
+
     override suspend fun share(path: String): ShareLink =
         json<ShareLink>(request("shares").post(body(ShareRequest(DrivePaths.normalize(path), 86400))).build())
             .absolute(base)
@@ -63,7 +68,7 @@ internal class HttpTailDriveRepository(
         } else {
             val builder = request("files", path = remote)
                 .header(CHECKSUM_HEADER, source.digest.hex)
-            if (ifMatch != null) builder.header("If-Match", ifMatch)
+            builder.condition(ifMatch)
             val request = builder
                 .put(object : RequestBody() {
                     override fun contentType(): MediaType = source.mime?.toMediaTypeOrNull() ?: BINARY
@@ -90,11 +95,14 @@ internal class HttpTailDriveRepository(
         result
     }
 
+    private fun Request.Builder.condition(ifMatch: String?) =
+        if (ifMatch != null) header("If-Match", ifMatch) else header("If-None-Match", "*")
+
     private suspend fun uploadParts(
         path: String,
         source: UploadSource,
         progress: (TransferProgress) -> Unit,
-        ifMatch: String? = null,
+        ifMatch: String?,
     ): UploadResult {
         val total = source.digest.bytes
         val session = retryTransfer(progress, pause) {
@@ -126,7 +134,7 @@ internal class HttpTailDriveRepository(
             }
             val completeBuilder = request("uploads", session.id, "complete")
                 .header(CHECKSUM_HEADER, source.digest.hex)
-            if (ifMatch != null) completeBuilder.header("If-Match", ifMatch)
+            completeBuilder.condition(ifMatch)
             val complete = completeBuilder.post(ByteArray(0).toRequestBody()).build()
             return commit(path, source.digest, progress) { json(complete) }
         } catch (failure: Exception) {

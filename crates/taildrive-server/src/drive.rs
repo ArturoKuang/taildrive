@@ -27,6 +27,7 @@ use crate::{
     config::Config,
     db::{self, Db, Entry, StartupResult, Upload, WriteFile},
     error::{ApiError, ApiResult},
+    precondition::Precondition,
     storage::{ByteStream, Spool, StagedFile, StorageBackend, StorageError, free_on_disk},
     stream_cache::MetaCache,
     stream_engine::{OpenOutcome, StreamEngine},
@@ -168,13 +169,13 @@ impl Drive {
         let mut slots = self.reservations.write().await;
         let reserved = Reserved::collect(&mut slots, None);
         let path = file.path.clone();
-        let if_match = file.if_match.clone();
+        let condition = file.condition.clone();
         let resumable = upload_id.is_some();
         let upload_id = upload_id.map(str::to_owned);
         let (used, pending, previous) = self
             .db
             .run(move |conn| {
-                let current = db::check_target(conn, &path, if_match.as_deref())?;
+                let current = db::check_target(conn, &path, &condition)?;
                 Ok((
                     db::used_bytes(conn)?,
                     db::pending_bytes(conn, upload_id.as_deref())?,
@@ -243,7 +244,7 @@ impl Drive {
                     .db
                     .run(move |conn| {
                         let tx = conn.transaction()?;
-                        let current = db::check_target(&tx, &path, None)?;
+                        let current = db::check_target(&tx, &path, &Precondition::default())?;
                         if let Some(existing) = db::find_upload_at(&tx, &path)? {
                             if existing.size == size && existing.mime == mime {
                                 return Ok(InitUploadResponse {
@@ -337,7 +338,7 @@ impl Drive {
         self: &Arc<Self>,
         id: String,
         sha256: String,
-        if_match: Option<String>,
+        condition: Precondition,
     ) -> ApiResult<(UploadResponse, bool)> {
         let session = self.upload_lock(&id).write_owned().await;
         let (upload, parts) = self
@@ -353,7 +354,7 @@ impl Drive {
             size: upload.size,
             sha256,
             mime: upload.mime,
-            if_match,
+            condition,
         };
         let reservation = self.reserve_file(&file, Some(&upload.id)).await?;
         let part_specs = parts.into_iter().map(|p| (p.key, p.size)).collect();
@@ -378,7 +379,7 @@ impl Drive {
         let limit = self.quota_limit;
         let ((item, created, used), disk) = self
             .publish(staged, reservation, &hash, invalidate, move |conn, key, reserved| {
-                let current = db::check_target(conn, &file.path, file.if_match.as_deref())?;
+                let current = db::check_target(conn, &file.path, &file.condition)?;
                 let old_size = current.as_ref().map_or(0, |entry| entry.item.size_bytes);
                 let used = db::used_bytes(conn)?;
                 let projected = (used - old_size).saturating_add(file.size);
@@ -499,6 +500,7 @@ impl Drive {
         path: DrivePath,
         recursive: bool,
         sync_mode_aware: bool,
+        condition: Precondition,
     ) -> ApiResult<DeleteResponse> {
         let drive = self.clone();
         self.tasks
@@ -515,7 +517,7 @@ impl Drive {
                         .run(move |conn| {
                             let tx = conn.transaction()?;
                             crate::sync_mode::check_delete(&tx, &path, recursive, sync_mode_aware)?;
-                            let freed = db::delete_tree(&tx, &path, recursive)?;
+                            let freed = db::delete_tree(&tx, &path, recursive, &condition)?;
                             let used = db::used_bytes(&tx)?;
                             tx.commit()?;
                             Ok((freed, used))

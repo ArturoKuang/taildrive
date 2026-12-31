@@ -24,7 +24,7 @@ use futures_util::future::join_all;
 use reqwest::StatusCode;
 use rusqlite::Connection;
 use taildrive_core::{
-    client::{ClientError, TailDriveClient, UploadBody},
+    client::{ClientError, TailDriveClient, UploadBody, WriteCondition},
     hash::sha256_hex,
     models::{FileItem, FileType, InitUploadRequest, QuotaInfo, QuotaStatus},
     path::parse_path,
@@ -1243,7 +1243,7 @@ async fn drive_if_match_cas_and_raw_local_fs_quota_waves() {
                             "hot/cas.bin",
                             UploadBody::from_bytes(data),
                             None,
-                            Some(&etag),
+                            Some(etag.as_str()),
                         )
                         .await
                     {
@@ -1350,6 +1350,147 @@ async fn drive_if_match_cas_and_raw_local_fs_quota_waves() {
     assert!(post_db.garbage_keys.is_empty());
     assert_eq!(post_blobs, post_db.live_file_keys);
     assert!(collect_files_recursive(&dir.path().join("tmp")).is_empty());
+}
+
+/// Create-only uploads, `If-Match` uploads and conditional deletes race on one path. Payloads are
+/// unique, so every committed version has its own ETag. A version may only disappear through the
+/// one request that named it, which means that no write is ever lost silently.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conditional_writes_never_remove_a_version_they_did_not_name() {
+    let mut rng = Rng::new(env_seed().wrapping_add(0xD1FF));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = DriveServer::start(QUOTA_LIMIT, 0, None, dir).await;
+    let client = server.client();
+    let path = "hot/race.bin";
+
+    let mut written = BTreeSet::new();
+    let mut removed = BTreeSet::new();
+    let (mut creates, mut replaces, mut deletes) = (0, 0, 0);
+    let mut seen: Option<FileItem> = None;
+
+    for wave in 0..24usize {
+        let barrier = Arc::new(Barrier::new(12));
+        let results = join_all((0..12usize).map(|i| {
+            let (client, barrier, seen) = (client.clone(), barrier.clone(), seen.clone());
+            let mut data = format!("{wave}/{i}/").into_bytes();
+            data.extend_from_slice(&rng.payload(64));
+            let data = Bytes::from(data);
+            async move {
+                let init = if i == 0 {
+                    let request = InitUploadRequest {
+                        path: path.to_owned(),
+                        size_bytes: data.len() as u64,
+                        mime: None,
+                        part_size: None,
+                    };
+                    client.init_upload(&request).await.ok()
+                } else {
+                    None
+                };
+                let body = UploadBody::from_bytes(data.clone());
+                if let Some(init) = &init {
+                    let _ = client.put_part(&init.upload_id, 1, body).await;
+                }
+                barrier.wait().await;
+                match (i, &seen) {
+                    (0, _) => {
+                        let init = init?;
+                        let result = client
+                            .complete_upload(
+                                &init.upload_id,
+                                &sha256_hex(&data),
+                                WriteCondition::CreateOnly,
+                            )
+                            .await;
+                        if result.is_err() {
+                            let _ = client.abort_upload(&init.upload_id).await;
+                        }
+                        Some((None, result.map(|upload| upload.item.etag)))
+                    }
+                    (1..=4, _) | (_, None) => {
+                        let body = UploadBody::from_bytes(data);
+                        let result = client
+                            .put_file(path, body, None, WriteCondition::CreateOnly)
+                            .await;
+                        Some((None, result.map(|upload| upload.item.etag)))
+                    }
+                    // Deletes nearly always beat uploads, so half of the waves have none.
+                    (n, Some(item)) if n <= 8 || wave % 2 == 0 => {
+                        let body = UploadBody::from_bytes(data);
+                        let result = client
+                            .put_file(path, body, None, item.etag.as_deref())
+                            .await;
+                        Some((item.etag.clone(), result.map(|upload| upload.item.etag)))
+                    }
+                    (_, Some(item)) => {
+                        let result = client
+                            .delete_unchanged(path, &item.id, item.etag.as_deref())
+                            .await;
+                        Some((item.etag.clone(), result.map(|_| None)))
+                    }
+                }
+            }
+        }))
+        .await;
+
+        for (named, result) in results.into_iter().flatten() {
+            let stored = match result {
+                Ok(stored) => stored,
+                Err(error) => {
+                    assert!(is_expected_client_error(&error), "wave={wave}: {error}");
+                    continue;
+                }
+            };
+            match (&named, &stored) {
+                (None, _) => creates += 1,
+                (_, Some(_)) => replaces += 1,
+                (_, None) => deletes += 1,
+            }
+            if let Some(etag) = named {
+                assert!(
+                    removed.insert(etag),
+                    "wave={wave}: a version was removed twice"
+                );
+            }
+            if let Some(etag) = stored {
+                assert!(
+                    written.insert(etag),
+                    "wave={wave}: a version was written twice"
+                );
+            }
+        }
+
+        let current = list_tree_recursive(&client)
+            .await
+            .into_iter()
+            .find(|item| item.path == path);
+        let survivors: Vec<_> = written.difference(&removed).cloned().collect();
+        let stored: Vec<_> = current
+            .iter()
+            .filter_map(|item| item.etag.clone())
+            .collect();
+        assert_eq!(
+            survivors, stored,
+            "wave={wave}: a version was lost silently"
+        );
+
+        // Every third wave races on a version that is already gone.
+        if wave % 3 != 2 {
+            seen = current;
+        }
+        capture_and_verify(
+            &client,
+            server.dir.path(),
+            true,
+            &format!("conditional writes wave={wave}"),
+        )
+        .await;
+    }
+    assert!(
+        creates > 0 && replaces > 0 && deletes > 0,
+        "creates={creates} replaces={replaces} deletes={deletes}"
+    );
+    server.stop().await;
 }
 
 /// Canary self-test confirming `verify_drive_invariants` fails loudly on every class of violation.

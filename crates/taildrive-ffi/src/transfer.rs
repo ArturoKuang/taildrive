@@ -13,7 +13,7 @@ use futures_util::{
     stream,
 };
 use taildrive_core::{
-    client::{ClientError, TailDriveClient, UploadBody, retry},
+    client::{ClientError, TailDriveClient, UploadBody, WriteCondition, retry},
     hash::{Sha256Hasher, sha256_hex},
     models::{InitUploadRequest, InitUploadResponse, UploadResponse},
 };
@@ -217,7 +217,7 @@ pub(crate) async fn upload(
     client: &TailDriveClient,
     remote: &str,
     local: &Path,
-    if_match: Option<&str>,
+    condition: WriteCondition<'_>,
     observer: Option<Arc<dyn TransferObserver>>,
     permits: &Arc<Semaphore>,
 ) -> Result<UploadResult, FfiError> {
@@ -259,7 +259,7 @@ pub(crate) async fn upload(
             })??;
         tracker.report_exact(0)?;
         let (body, _) = tracker.build_body(bytes, digest);
-        tracker.map_result(client.put_file(remote, body, mime, if_match).await)?
+        tracker.map_result(client.put_file(remote, body, mime, condition).await)?
     } else {
         let session = client
             .init_upload(&InitUploadRequest {
@@ -270,7 +270,7 @@ pub(crate) async fn upload(
             })
             .await?;
         let result =
-            upload_parts_parallel(client, &session, std_file, if_match, &tracker, permits).await;
+            upload_parts_parallel(client, &session, std_file, condition, &tracker, permits).await;
         if result.is_err() {
             let _ = client.abort_upload(&session.upload_id).await;
         }
@@ -293,7 +293,7 @@ async fn upload_parts_parallel(
     client: &TailDriveClient,
     session: &InitUploadResponse,
     std_file: std::fs::File,
-    if_match: Option<&str>,
+    condition: WriteCondition<'_>,
     tracker: &Arc<UploadTracker>,
     permits: &Arc<Semaphore>,
 ) -> Result<UploadResponse, FfiError> {
@@ -502,6 +502,6 @@ async fn upload_parts_parallel(
 
     tracker.report_exact(total)?;
     Ok(client
-        .complete_upload(&session.upload_id, &full_sha256, if_match)
+        .complete_upload(&session.upload_id, &full_sha256, condition)
         .await?)
 }

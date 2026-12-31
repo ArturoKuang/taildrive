@@ -30,6 +30,7 @@ use crate::{
     content,
     db::{self, WriteFile},
     error::{ApiError, ApiResult},
+    precondition::Precondition,
     storage::{ByteStream, StorageError},
 };
 
@@ -302,7 +303,7 @@ async fn put_file(
         )
     })?;
     let sha256 = checksum(&headers)?;
-    let if_match = header_text(&headers, "if-match")?.map(str::to_owned);
+    let condition = Precondition::from_headers(&headers)?;
     let mime = mime(&path, header_text(&headers, "content-type")?)?;
     let (upload, created) = app
         .state
@@ -313,7 +314,7 @@ async fn put_file(
                 size,
                 sha256,
                 mime,
-                if_match,
+                condition,
             },
             byte_stream(body),
         )
@@ -327,11 +328,12 @@ async fn delete_file(
     headers: HeaderMap,
 ) -> ApiResult<Json<taildrive_core::models::DeleteResponse>> {
     let (path, recursive) = file_query(query)?;
+    let condition = Precondition::from_headers(&headers)?;
     let sync_mode_aware = header_text(&headers, CLIENT_CAPABILITIES_HEADER)?.is_some_and(|raw| {
         raw.split(',')
             .any(|cap| cap.trim().eq_ignore_ascii_case(SYNC_MODE_CAPABILITY))
     });
-    Ok(Json(app.state.drive.delete(path, recursive, sync_mode_aware).await?))
+    Ok(Json(app.state.drive.delete(path, recursive, sync_mode_aware, condition).await?))
 }
 
 #[derive(Deserialize)]
@@ -408,11 +410,11 @@ async fn complete_upload(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let Path(id) = path.map_err(|error| ApiError::bad(error.body_text()))?;
-    let if_match = header_text(&headers, "if-match")?.map(str::to_owned);
+    let condition = Precondition::from_headers(&headers)?;
     let (upload, created) = app
         .state
         .drive
-        .complete(id, checksum(&headers)?, if_match)
+        .complete(id, checksum(&headers)?, condition)
         .await?;
     Ok((write_status(created), Json(upload)).into_response())
 }
@@ -483,7 +485,7 @@ fn read_json<T>(payload: Result<Json<T>, JsonRejection>) -> ApiResult<T> {
     })
 }
 
-fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> ApiResult<Option<&'a str>> {
+pub(crate) fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> ApiResult<Option<&'a str>> {
     headers
         .get(name)
         .map(|header| {

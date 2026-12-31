@@ -14,7 +14,10 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::task::spawn_blocking;
 use uuid::Uuid;
 
-use crate::error::{ApiError, ApiResult};
+use crate::{
+    error::{ApiError, ApiResult},
+    precondition::Precondition,
+};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS files (
@@ -222,7 +225,7 @@ fn check_ancestors(conn: &Connection, path: &DrivePath) -> ApiResult<()> {
 pub(crate) fn check_target(
     conn: &Connection,
     path: &DrivePath,
-    if_match: Option<&str>,
+    condition: &Precondition,
 ) -> ApiResult<Option<Entry>> {
     let current = get(conn, path)?;
     if current
@@ -234,23 +237,7 @@ pub(crate) fn check_target(
         );
     }
     check_ancestors(conn, path)?;
-    if let Some(condition) = if_match {
-        let matches = current.as_ref().is_some_and(|entry| {
-            condition.trim() == "*"
-                || condition.split(',').map(str::trim).any(|tag| {
-                    Some(tag) == entry.item.etag.as_deref()
-                        || Some(tag) == entry.item.sha256.as_deref()
-                })
-        });
-        if !matches {
-            return Err(
-                ApiError::conflict("If-Match does not match the current version").details(json!({
-                    "path": path.as_str(),
-                    "current_etag": current.and_then(|entry| entry.item.etag),
-                })),
-            );
-        }
-    }
+    condition.check(path, current.as_ref())?;
     Ok(current)
 }
 
@@ -322,7 +309,7 @@ pub(crate) struct WriteFile {
     pub size: u64,
     pub sha256: String,
     pub mime: String,
-    pub if_match: Option<String>,
+    pub condition: Precondition,
 }
 
 pub(crate) fn write_file(
@@ -359,8 +346,14 @@ pub(crate) fn write_file(
     Ok(require(conn, path)?.item)
 }
 
-pub(crate) fn delete_tree(conn: &Connection, path: &DrivePath, recursive: bool) -> ApiResult<u64> {
+pub(crate) fn delete_tree(
+    conn: &Connection,
+    path: &DrivePath,
+    recursive: bool,
+    condition: &Precondition,
+) -> ApiResult<u64> {
     let entry = require(conn, path)?;
+    condition.check(path, Some(&entry))?;
     if !recursive
         && entry.item.kind == FileType::Folder
         && conn

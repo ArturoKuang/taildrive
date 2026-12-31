@@ -79,10 +79,10 @@
 ```
 (`POST /v1/folders` body `{"path":"docs/q4"}` -> `201` folder item; idempotent `409 ERR_ALREADY_EXISTS` if exists.)
 
-3. **`PUT /v1/files?path=<rel_path>`** — Headers: `Content-Type`, `Content-Length`, `X-Content-SHA256: <64-hex>` (required), optional `If-Match: <etag>`.
+3. **`PUT /v1/files?path=<rel_path>`** — Headers: `Content-Type`, `Content-Length`, `X-Content-SHA256: <64-hex>` (required), optional `If-Match: <etag>` (replace that version) or `If-None-Match: *` (create only).
    - Streams to temp blob, computes SHA-256 on the fly, verifies exact byte length + hash, commits atomically to SQLite + storage.
    - Returns `201 Created` (new) or `200 OK` (overwrite): `{ "item": <FileItem>, "quota": <Quota> }`.
-   - Errors: `400 ERR_INVALID_PATH`, `409 ERR_CONFLICT` (`If-Match` mismatch), `422 ERR_CHECKSUM_MISMATCH`, `507 ERR_QUOTA_EXCEEDED` / `ERR_DISK_FLOOR`.
+   - Errors: `400 ERR_INVALID_PATH`, `409 ERR_CONFLICT` (failed `If-Match` or `If-None-Match`, with `details.current_etag`; nothing is written), `422 ERR_CHECKSUM_MISMATCH`, `507 ERR_QUOTA_EXCEEDED` / `ERR_DISK_FLOOR`.
 
 4. **`GET /v1/files/content?path=<rel_path>`** -> `200 OK` (or `206 Partial Content` if `Range` header set).
    - Headers: `Content-Type`, `Content-Length`, `ETag: "<sha256>"`, `X-Content-SHA256: <sha256>`, `Content-Disposition`. `404 ERR_NOT_FOUND` if missing.
@@ -91,6 +91,8 @@
 ```json
 { "deleted": true, "path": "docs/spec.pdf", "freed_bytes": 204800, "quota": { "used_bytes": 104652800, "limit_bytes": 5368709120, "remaining_bytes": 5264036352, "disk_free_bytes": 32212459520, "disk_floor_bytes": 5368709120, "status": "ok" } }
 ```
+   - Optional `If-Match: <etag>` deletes only that version. A folder has no ETag, so its tag is its quoted `id`. Any other item at the path is `409 ERR_CONFLICT`, and a missing one stays `404`.
+   - Sync clients always send a precondition on `PUT`, `complete` and `DELETE`. Requests without one stay unconditional, for older clients.
 
 ### Storage Adapter Interface (Local FS in Slice 1 -> S3/SeaweedFS/Garage Drop-In)
 ```ts
@@ -111,5 +113,5 @@ interface StorageAdapter {
 - **Storage Trait:** Omit `stat()` and `usage()` from `StorageAdapter`; SQLite metadata tracks `used_bytes` (O(1) on S3/Garage), and storage exposes `disk_free_bytes()` (returning `None` on remote S3).
 - **Additional Error Codes:** `411 ERR_LENGTH_REQUIRED` (missing `Content-Length` on single-shot `PUT`), `409 ERR_NOT_EMPTY` (folder delete without `recursive=true`), `416 ERR_RANGE_NOT_SATISFIABLE` (invalid `Range` or 0-byte range).
 - **Phase 2 Extensions:**
-  - Resumable chunked uploads: `POST /v1/uploads` -> `{ upload_id, part_size }`, `PUT /v1/uploads/{id}/parts/{part_num}` (with `X-Content-SHA256`), `POST /v1/uploads/{id}/complete` (with final `X-Content-SHA256` + optional `If-Match`), `DELETE /v1/uploads/{id}`.
+  - Resumable chunked uploads: `POST /v1/uploads` -> `{ upload_id, part_size }`, `PUT /v1/uploads/{id}/parts/{part_num}` (with `X-Content-SHA256`), `POST /v1/uploads/{id}/complete` (with final `X-Content-SHA256` + optional `If-Match` or `If-None-Match: *`), `DELETE /v1/uploads/{id}`.
   - Expiring read-only share links: `POST /v1/shares` `{ path, expires_in_seconds }`, `GET /v1/shares`, `DELETE /v1/shares/{id}`, and public `GET /s/{token}` (stream download without auth, honoring expiry & revocation).
