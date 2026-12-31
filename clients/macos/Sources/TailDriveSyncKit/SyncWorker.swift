@@ -50,6 +50,12 @@ struct Checkpoint: Codable, Equatable {
     struct SentUpload: Codable, Equatable {
         let sha256: String
         let at: Date
+
+        /// The server may take 10 minutes to save an upload after its client is gone. Later, or if
+        /// the clock was set back, the same content in the cloud says nothing about this upload.
+        func mayStillBeSaved(at now: Date) -> Bool {
+            (0..<15 * 60).contains(now.timeIntervalSince(at))
+        }
     }
 
     var files: [String: Version] = [:]
@@ -122,39 +128,60 @@ struct Checkpoint: Codable, Equatable {
         } else if let hash = item.sha256 {
             let next = Version(sha256: hash, etag: item.etag, version: item.version)
             let changed = files[item.path] != next
-            if changed {
-                files[item.path] = next
-                sentUploads.removeValue(forKey: item.path)
-            }
+            if changed { files[item.path] = next }
+            // The local file and the server agree, so an earlier upload no longer matters.
+            let settled = sentUploads.removeValue(forKey: item.path) != nil
             let removedFolder = folders.remove(item.path) != nil
-            return changed || removedFolder
+            return changed || settled || removedFolder
         }
         return false
     }
 
+    /// Forgets an item, and everything in it if it is a folder. What stays here but is missing on
+    /// disk looks like something the user deleted. Below a file that took the place of a folder,
+    /// that is true, so those entries stay.
     @discardableResult
-    mutating func remove(_ path: String) -> Bool {
-        let r1 = files.removeValue(forKey: path) != nil
-        let r2 = folders.remove(path) != nil
+    mutating func remove(_ path: String, isFolder: Bool) -> Bool {
+        var paths: Set<String> = [path]
+        if isFolder {
+            let contents = path + "/"
+            for known in [Set(files.keys), folders, Set(recent), hydratedPaths, Set(hydratedAt.keys), Set(sentUploads.keys)] {
+                paths.formUnion(known.filter { $0.hasPrefix(contents) })
+            }
+        }
+        var changed = false
+        for path in paths {
+            if files.removeValue(forKey: path) != nil { changed = true }
+            if folders.remove(path) != nil { changed = true }
+            if hydratedPaths.remove(path) != nil { changed = true }
+            if hydratedAt.removeValue(forKey: path) != nil { changed = true }
+            if sentUploads.removeValue(forKey: path) != nil { changed = true }
+        }
         let oldRecentCount = recent.count
-        recent.removeAll { $0 == path }
-        let r3 = recent.count != oldRecentCount
-        let r4 = hydratedPaths.remove(path) != nil
-        let r5 = hydratedAt.removeValue(forKey: path) != nil
-        let r6 = sentUploads.removeValue(forKey: path) != nil
-        return r1 || r2 || r3 || r4 || r5 || r6
+        recent.removeAll { paths.contains($0) }
+        return changed || recent.count != oldRecentCount
     }
 
-    mutating func noteSent(_ sha256: String, to path: String) {
+    /// Returns the entry of an earlier upload of the same content.
+    @discardableResult
+    mutating func noteSent(_ sha256: String, to path: String) -> SentUpload? {
+        let earlier = sentUploads[path]?.first { $0.sha256 == sha256 }
         let others = (sentUploads[path] ?? []).filter { $0.sha256 != sha256 }
         sentUploads[path] = others.suffix(3) + [SentUpload(sha256: sha256, at: Date())]
+        return earlier
+    }
+
+    /// The server did not save this upload. An `earlier` one of the same content may still be saved.
+    mutating func noteRefused(_ sha256: String, to path: String, earlier: SentUpload?) {
+        let left = (sentUploads[path] ?? []).filter { $0.sha256 != sha256 } + (earlier.map { [$0] } ?? [])
+        sentUploads[path] = left.isEmpty ? nil : left
     }
 
     /// Records the cloud file if its content came from this Mac.
-    mutating func recordIfSent(_ item: FileItem) -> Bool {
-        guard sentUploads[item.path]?.contains(where: { $0.sha256 == item.sha256 }) == true else { return false }
+    mutating func recordIfSent(_ item: FileItem, now: Date = Date()) -> Bool {
+        let isOwn = sentUploads[item.path]?.contains { $0.sha256 == item.sha256 && $0.mayStillBeSaved(at: now) }
+        guard isOwn == true else { return false }
         record(item)
-        sentUploads.removeValue(forKey: item.path)
         return true
     }
 
@@ -336,8 +363,6 @@ final class SyncWorker: @unchecked Sendable {
     private static let safetyLocalScanInterval: TimeInterval = 5 * 60
     private static let evictionCheckInterval: TimeInterval = 60
     private static let checkpointSaveCoalesceInterval: TimeInterval = 2.0
-    /// The server may take 10 minutes to save an upload after its client is gone.
-    private static let sentUploadLifetime: TimeInterval = 15 * 60
     private static let thumbnailFailureBackoffSeconds: [TimeInterval] = [60, 300, 900, 1800]
 
     let client: TailDriveFfiClient
@@ -575,6 +600,11 @@ final class SyncWorker: @unchecked Sendable {
             let nextFolders = checkpoint.folders.filter { current.contains($0) }
             if nextFolders.count != checkpoint.folders.count {
                 checkpoint.folders = nextFolders
+                dirty = true
+            }
+            let nextSent = checkpoint.sentUploads.filter { current.contains($0.key) }
+            if nextSent.count != checkpoint.sentUploads.count {
+                checkpoint.sentUploads = nextSent
                 dirty = true
             }
             let nextRecent = checkpoint.recent.filter { state.local[$0] != nil }
@@ -1535,12 +1565,13 @@ final class SyncWorker: @unchecked Sendable {
     /// A cancelled upload may have been saved. Then the baseline is that version, whatever the user
     /// did with the file since.
     private func recordSentUploads(remote: [String: FileItem]) {
+        let now = Date()
         for (path, uploads) in checkpoint.sentUploads {
-            if let item = remote[path], checkpoint.recordIfSent(item) {
+            if let item = remote[path], checkpoint.recordIfSent(item, now: now) {
                 checkpointDirty = true
                 continue
             }
-            let open = uploads.filter { -$0.at.timeIntervalSinceNow < Self.sentUploadLifetime }
+            let open = uploads.filter { $0.mayStillBeSaved(at: now) }
             if open.count != uploads.count {
                 checkpoint.sentUploads[path] = open.isEmpty ? nil : open
                 checkpointDirty = true
@@ -1548,25 +1579,41 @@ final class SyncWorker: @unchecked Sendable {
         }
     }
 
-    /// Sends a file and remembers its content until the result is recorded.
+    /// Whether the server may have saved an upload that ended with `error`. The core sends the request
+    /// that saves the file once, so an answer from the server settles it, including 409 and 404. A 5xx
+    /// can follow the save or come from a proxy, except 507, which the server sends instead of saving.
+    private static func mayHaveSaved(_ error: Error) -> Bool {
+        switch error as? FfiError {
+        case .Http(let status, _, _, _): return status == 408 || (status >= 500 && status != 507)
+        case .Io, .Integrity, .InvalidPath, .Configuration: return false
+        case .Transport, .Cancelled, nil: return true
+        }
+    }
+
+    /// Sends a file and remembers its content while it is unknown whether the server saved it.
     private func upload(
         _ file: URL, sha256: String, to path: String, ifMatch: String?, deliver: @escaping (SyncUpdate) -> Void
     ) throws -> UploadResult {
-        func note() {
+        func update<T>(_ change: (inout Checkpoint) -> T) -> T {
             stateLock.withLock {
-                checkpoint.noteSent(sha256, to: path)
+                let result = change(&checkpoint)
                 checkpointDirty = true
                 try? saveIfDirtyLocked(force: false)
+                return result
             }
         }
-        note()
+        let earlier = update { $0.noteSent(sha256, to: path) }
         do {
             return try client.uploadWithProgress(
                 remotePath: path, localFilePath: file.path, ifMatch: ifMatch,
                 observer: ProgressReporter(path: path, direction: .upload, control: control, deliver: deliver)
             )
         } catch {
-            note()
+            if Self.mayHaveSaved(error) {
+                update { _ = $0.noteSent(sha256, to: path) }
+            } else {
+                update { $0.noteRefused(sha256, to: path, earlier: earlier) }
+            }
             throw error
         }
     }
@@ -1818,7 +1865,7 @@ final class SyncWorker: @unchecked Sendable {
         if let existing, existing.kind != .file || existing.sha256 != baseline {
             // Someone else's content is at the new name. Use a conflict name and retry.
             let occupied = try stateLock.withLock { () -> Set<String> in
-                try forgetBeforeMoveLocked(path)
+                try forgetBeforeMoveLocked(path, isFolder: false)
                 return Set(state.remote.keys)
             }
             try mirror.setAside(moved, at: path, occupiedRemotePaths: occupied)
@@ -2211,7 +2258,7 @@ final class SyncWorker: @unchecked Sendable {
                     try mirror.delete(target, expected: localEntry, path: path)
                     let recent = try stateLock.withLock { () -> [String] in
                         state.local.removeValue(forKey: path)
-                        if checkpoint.remove(path) { checkpointDirty = true }
+                        if checkpoint.remove(path, isFolder: localEntry.kind == .folder) { checkpointDirty = true }
                         try saveIfDirtyLocked(force: false)
                         return checkpoint.recent
                     }
@@ -2275,7 +2322,7 @@ final class SyncWorker: @unchecked Sendable {
                         state.didMutateRemote = true
                         if let updatedQuota { state.quota = updatedQuota }
                         state.remote.removeValue(forKey: path)
-                        if checkpoint.remove(path) { checkpointDirty = true }
+                        if checkpoint.remove(path, isFolder: planned.kind == .folder) { checkpointDirty = true }
                         try saveIfDirtyLocked(force: false)
                         return checkpoint.recent
                     }
@@ -2405,8 +2452,8 @@ final class SyncWorker: @unchecked Sendable {
 
     /// Call before moving the item at `path` to a conflict name. After a crash, a path that is in
     /// the checkpoint but not on disk looks like one the user deleted.
-    private func forgetBeforeMoveLocked(_ path: String) throws {
-        if checkpoint.remove(path) { checkpointDirty = true }
+    private func forgetBeforeMoveLocked(_ path: String, isFolder: Bool) throws {
+        if checkpoint.remove(path, isFolder: isFolder) { checkpointDirty = true }
         try saveIfDirtyLocked(force: true)
     }
 
@@ -2414,7 +2461,7 @@ final class SyncWorker: @unchecked Sendable {
         path: String, local: LocalEntry, remote: [String: FileItem]
     ) throws {
         guard control.permits(path) else { throw FfiError.Cancelled }
-        try forgetBeforeMoveLocked(path)
+        try forgetBeforeMoveLocked(path, isFolder: local.kind == .folder)
         let sibling = try mirror.preserveConflict(
             path: path, expected: local, occupiedRemotePaths: Set(remote.keys)
         )
