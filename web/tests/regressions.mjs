@@ -327,6 +327,10 @@ try {
 
     await page.goto(origin + '/');
     await page.locator('.file-row .media-thumb img').waitFor();
+    await page.waitForFunction(() => {
+      const img = document.querySelector('.file-row .media-thumb img');
+      return Boolean(img && img.complete && img.naturalWidth > 0);
+    });
     const src1 = await page.locator('.file-row .media-thumb img').getAttribute('src');
     await page.locator('input[type="file"]').setInputFiles([{ name: 'pic.png', mimeType: 'image/png', buffer: Buffer.from('v2-bytes') }]);
     await page.locator('.upload-item:has-text("pic.png") .upload-badge:has-text("Uploaded")').waitFor();
@@ -335,6 +339,67 @@ try {
     assert.notEqual(src1, src2, 'thumbnail URL must change after overwrite');
     assert.ok(src2?.includes(`v=${sha2}`), `expected thumbnail URL to include v=${sha2}, got ${src2}`);
     assert.deepEqual(thumbVersionsSeen.slice(0, 2), [sha1, sha2]);
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+    passed++;
+  }
+
+  // Regression #47: MediaViewer suspends shortcuts while dialog is open, ignores modifier combos, and lets Space activate buttons.
+  {
+    const wav = Buffer.alloc(44);
+    wav.write('RIFF', 0); wav.writeUInt32LE(36, 4); wav.write('WAVEfmt ', 8);
+    wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+    wav.writeUInt32LE(8000, 24); wav.writeUInt32LE(8000, 28); wav.writeUInt16LE(1, 32);
+    wav.writeUInt16LE(8, 34); wav.write('data', 36); wav.writeUInt32LE(0, 40);
+
+    const { context, page, pageErrors } = await newMockPage(browser, origin, async (route, req, url) => {
+      if (url.pathname === '/v1/health') {
+        await route.fulfill({ json: BASE_HEALTH });
+        return true;
+      }
+      if (url.pathname === '/v1/shares') {
+        await route.fulfill({ json: { items: [] } });
+        return true;
+      }
+      if (url.pathname === '/v1/files' && req.method() === 'GET') {
+        await route.fulfill({
+          json: {
+            path: '',
+            items: [makeItem({ id: 'f_wav', name: 'beep.wav', path: 'beep.wav', size_bytes: wav.length, mime: 'audio/wav' })],
+            next_cursor: null,
+          },
+        });
+        return true;
+      }
+      if (url.pathname === '/v1/files/content') {
+        await route.fulfill({ status: 200, contentType: 'audio/wav', body: wav });
+        return true;
+      }
+      return false;
+    });
+
+    await page.goto(origin + '/');
+    await page.locator('.file-name-text:has-text("beep.wav")').click();
+    await page.locator('.viewer-audio').waitFor();
+
+    // 1. Escape closes the foreground Delete dialog while keeping MediaViewer open
+    await page.locator('.viewer-header button[aria-label="Delete beep.wav"]').click();
+    await page.locator('dialog.workspace-dialog').waitFor();
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(100);
+    assert.equal(await page.locator('dialog.workspace-dialog').isVisible(), false, 'Escape must close foreground dialog');
+    assert.equal(await page.locator('.viewer-backdrop').isVisible(), true, 'MediaViewer must stay open after dismissing dialog');
+
+    // 2. Meta+D must not start a download
+    await page.keyboard.press('Meta+d');
+    await page.waitForTimeout(150);
+    assert.equal(await page.locator('.upload-tray').count(), 0, 'Meta+D must not trigger download');
+
+    // 3. Space on focused button activates the button instead of play/pause
+    await page.getByRole('button', { name: 'Toggle file details' }).focus();
+    await page.keyboard.press('Space');
+    await page.locator('.viewer-info-panel').waitFor();
+
     assert.deepEqual(pageErrors, []);
     await context.close();
     passed++;

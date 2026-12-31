@@ -824,6 +824,7 @@ export function Workspace({
                     online={online}
                     writable={writable}
                     syncBusy={busySyncPath === viewerItem.path}
+                    dialogOpen={Boolean(dialog)}
                     onSelect={(next) => {
                       setSelection(next.path);
                       setViewerPath(next.path);

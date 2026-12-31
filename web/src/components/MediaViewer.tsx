@@ -53,6 +53,7 @@ interface MediaViewerProps {
   online: boolean;
   writable: boolean;
   syncBusy: boolean;
+  dialogOpen?: boolean;
   onSelect: (item: FileItem) => void;
   onClose: () => void;
   onDownload: (item: FileItem) => void;
@@ -69,6 +70,7 @@ export function MediaViewer({
   online,
   writable,
   syncBusy,
+  dialogOpen = false,
   onSelect,
   onClose,
   onDownload,
@@ -216,6 +218,8 @@ export function MediaViewer({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (dialogOpen || event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
+      if (document.querySelector('dialog[open]')) return;
       if (event.target instanceof HTMLElement && event.target.closest('input, textarea, select')) return;
       if (event.key === 'Escape') {
         event.preventDefault();
@@ -242,6 +246,7 @@ export function MediaViewer({
         event.preventDefault();
         setZoomScale(null);
       } else if (event.key === ' ' && (content.kind === 'video' || content.kind === 'audio')) {
+        if (event.target instanceof HTMLElement && event.target.closest('button, a, [role="button"]')) return;
         event.preventDefault();
         const media = content.kind === 'video' ? videoRef.current : audioRef.current;
         if (media) {
@@ -252,7 +257,7 @@ export function MediaViewer({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [canNext, canPrev, content.kind, currentIndex, fileSiblings, item, onClose, onDownload, onSelect, online]);
+  }, [canNext, canPrev, content.kind, currentIndex, dialogOpen, fileSiblings, item, onClose, onDownload, onSelect, online]);
 
   const syncMode: SyncMode = item.sync_mode ?? 'offline';
   const onlineOnly = syncMode === 'online_only';
