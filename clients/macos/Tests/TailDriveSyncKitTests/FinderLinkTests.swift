@@ -82,4 +82,37 @@ final class FinderLinkTests: XCTestCase {
         } run: { _ in XCTFail("declined") }
         XCTAssertTrue(nested == (false, false))
     }
+
+    func testPublishedFolderCanChangeAndUnusableValuesAreRejected() throws {
+        let domain = "com.taildrive.tests.finder.\(UUID().uuidString)"
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer {
+            for key in ["TailDriveSyncFolder", "TailDriveLinkSecret"] {
+                CFPreferencesSetAppValue(key as CFString, nil, domain as CFString)
+            }
+            CFPreferencesAppSynchronize(domain as CFString)
+            try? FileManager.default.removeItem(at: root)
+        }
+        XCTAssertNil(FinderBridge.folder(domain: domain))
+        XCTAssertNil(FinderBridge.secret(domain: domain))
+
+        FinderBridge.publish(folder: root, domain: domain)
+        XCTAssertEqual(FinderBridge.folder(domain: domain)?.path, root.standardizedFileURL.path)
+        let secret = try XCTUnwrap(FinderBridge.secret(domain: domain))
+
+        let unmounted = URL(fileURLWithPath: "/Volumes/\(UUID().uuidString)/Drive")
+        FinderBridge.publish(folder: unmounted, domain: domain)
+        XCTAssertEqual(FinderBridge.folder(domain: domain)?.path, unmounted.path)
+        XCTAssertEqual(FinderBridge.secret(domain: domain), secret, "changing the folder keeps the secret")
+
+        let file = root.appendingPathComponent("file")
+        try Data().write(to: file)
+        for value in ["", "relative", "/", file.path, 7] as [Any] {
+            CFPreferencesSetAppValue(
+                "TailDriveSyncFolder" as CFString, value as CFPropertyList, domain as CFString
+            )
+            XCTAssertNil(FinderBridge.folder(domain: domain), "\(value)")
+        }
+    }
 }

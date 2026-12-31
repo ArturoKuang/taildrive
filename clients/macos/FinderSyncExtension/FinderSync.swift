@@ -2,7 +2,8 @@ import AppKit
 import FinderSync
 import Foundation
 
-/// Dropbox-style macOS Finder Sync Extension for `~/TailDrive`.
+/// Dropbox-style macOS Finder Sync Extension for the sync folder chosen in the app, or
+/// `~/TailDrive` when the app has not published a usable one.
 ///
 /// Provides:
 /// - Native sync status badges directly on files & folders in Finder:
@@ -22,12 +23,16 @@ final class TailDriveFinderSync: FIFinderSync {
     private static let folderIconXattr = "com.taildrive.folder_icon"
     private static let tagsXattr = "com.apple.metadata:_kMDItemUserTags"
 
+    private var folderObserver: NSObjectProtocol?
+
     override init() {
         super.init()
         let controller = FIFinderSyncController.default()
-        if let root = Self.tailDriveRootURL() {
-            controller.directoryURLs = [root]
-        }
+        watchSyncFolder()
+        // The app posts this when the user picks another folder.
+        folderObserver = DistributedNotificationCenter.default().addObserver(
+            forName: FinderBridge.didChange, object: nil, queue: .main
+        ) { [weak self] _ in self?.watchSyncFolder() }
         controller.setBadgeImage(
             Self.makeOfflineBadgeImage(),
             label: "Available offline",
@@ -38,6 +43,14 @@ final class TailDriveFinderSync: FIFinderSync {
             label: "Online-only",
             forBadgeIdentifier: Self.onlineOnlyBadge
         )
+    }
+
+    private func watchSyncFolder() {
+        guard let root = FinderBridge.folder() ?? Self.tailDriveRootURL() else { return }
+        // Finder reports resolved paths, so a folder reached through a symlink needs both.
+        let roots: Set<URL> = [root, root.resolvingSymlinksInPath()]
+        let controller = FIFinderSyncController.default()
+        if controller.directoryURLs != roots { controller.directoryURLs = roots }
     }
 
     override func requestBadgeIdentifier(for url: URL) {
