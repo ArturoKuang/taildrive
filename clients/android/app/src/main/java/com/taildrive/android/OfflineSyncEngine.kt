@@ -1315,14 +1315,10 @@ internal class OfflineSyncEngine(
                 scan.addUnreadable(parentPath, dir, UNREADABLE_FOLDER)
                 continue
             }
-            val names = children.mapTo(HashSet()) { it.name }
             for (child in children) {
                 if (isIgnoredMirrorName(child.name)) {
                     if (isAbandonedMirrorTemp(child)) child.delete()
-                    // An app is still writing this file and will give it its real name when done.
-                    pendingMirrorName(child.name)?.takeIf { it !in names }?.let { name ->
-                        runCatching { DrivePaths.child(parentPath, name) }.onSuccess { scan.uncertain += it }
-                    }
+                    scan.uncertain += paths.awaiting(parentPath, child.name)
                     continue
                 }
                 if (Files.isSymbolicLink(child.toPath())) continue

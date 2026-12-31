@@ -123,6 +123,20 @@ internal class MirrorPaths(
     /** Equal for paths that may share a place on the phone. */
     fun key(path: String): String = path.split('/').joinToString("/", transform = MirrorNames::safeName).lowercase(Locale.ROOT)
 
+    /**
+     * The missing drive paths that [hidden] in [parentPath] may be about to become. An app is still writing
+     * that file, and Android calls it `.pending-<expiry>-<name>` until it is done. Nothing shows yet which of
+     * several spellings it will be. Android also cuts the middle out of a name that gets too long like this.
+     */
+    fun awaiting(parentPath: String, hidden: String): List<String> {
+        val name = PENDING_NAME.matchEntire(hidden)?.groupValues?.get(1) ?: return emptyList()
+        val prefix = hidden.removeSuffix(name)
+        fun isCut(path: String) = path.substringBeforeLast('/', "") == parentPath &&
+            !MirrorNames.isStorable(prefix + MirrorNames.safeName(path.substringAfterLast('/')))
+        val cut = if ("..." in name) byPlace.values.flatten().filter(::isCut) else emptyList()
+        return (byPlace[key("$parentPath/$name")].orEmpty() + cut).filter { place(it)?.exists() != true }
+    }
+
     /** The drive path of [child], or null when TailDrive does not allow its name. */
     fun of(parentPath: String, child: File): String? {
         val exact = runCatching { DrivePaths.child(parentPath, child.name) }.getOrNull()
@@ -146,11 +160,5 @@ internal class MirrorPaths(
 
 internal fun sameNameHere(owner: String) =
     "Android cannot tell its name from ${owner.substringAfterLast('/')}. Rename one of them to sync both."
-
-/**
- * The name an app will give its file once it is complete. Android stores it as
- * `.pending-<expiry>-<name>` until then.
- */
-internal fun pendingMirrorName(name: String): String? = PENDING_NAME.matchEntire(name)?.groupValues?.get(1)
 
 private val PENDING_NAME = Regex("\\.pending-\\d+-(.+)")

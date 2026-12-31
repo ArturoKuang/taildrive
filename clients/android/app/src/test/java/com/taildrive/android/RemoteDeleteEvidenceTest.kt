@@ -459,6 +459,56 @@ class RemoteDeleteEvidenceTest : OfflineSyncTestCase() {
         assertEquals(3, repo.listAll("Notes").size)
     }
 
+    /** Lets another app write [name] in the place of [path], and expects the server to keep [path] meanwhile. */
+    private suspend fun assertKeptWhileAnAppWrites(path: String, name: String) {
+        val place = store.mirrorTarget("acct", path)
+        val text = place.readText()
+        // As seen on Android 15.
+        val hidden = StringBuilder(".pending-1767200000-$name")
+        if (hidden.length > 255) {
+            while (hidden.length > 252) hidden.deleteCharAt(hidden.length / 2)
+            hidden.insert(hidden.length / 2, "...")
+        }
+        val pending = File(place.parentFile, "$hidden")
+        assertTrue(place.renameTo(pending))
+        repeat(3) { assertEquals("$path as $name", OfflineSyncSummary(), sync()) }
+        assertEquals(text, repo.readText(path))
+
+        pending.writeText("$text, edited")
+        assertTrue(pending.renameTo(File(place.parentFile, name)))
+        assertEquals("$path as $name", OfflineSyncSummary(uploaded = 1), sync())
+        assertEquals("$text, edited", repo.readText(path))
+        assertEquals(OfflineSyncSummary(), sync())
+    }
+
+    @Test
+    fun aFileAnAppIsStillWritingUnderItsSafeNameIsNotTakenForDeleted() = runBlocking {
+        val files = listOf("Meeting: 10am?.md", "Plan: B/Why?.md", "Plan: B/plain.md", "${"Long ".repeat(47)}.md", "${"Longer? ".repeat(40)}.md")
+            .map { "Vault/$it" }
+        repo.putFolder("Vault")
+        repo.putFolder("Vault/Plan: B")
+        repo.putFile("Vault/other.md", "other")
+        files.forEach { repo.putFile(it, it) }
+        pin("Vault")
+        for (path in files) assertKeptWhileAnAppWrites(path, MirrorNames.safeName(path.substringAfterLast('/')))
+    }
+
+    @Test
+    fun aFileAnAppIsStillWritingInOtherCaseIsNotTakenForDeleted() = runBlocking {
+        assumeCaseIsIgnored()
+        seedNotes()
+        repo.putFile("Notes/Meeting: 10am?.md", "Meeting")
+        pin("Notes")
+        assertKeptWhileAnAppWrites("Notes/top.md", "TOP.md")
+        assertKeptWhileAnAppWrites("Notes/Meeting: 10am?.md", MirrorNames.safeName("Meeting: 10am?.md").uppercase())
+
+        // A file that is there as well can be synced and deleted as always.
+        local("Notes/.pending-1767200000-TOP.md").writeText("another one")
+        store.mirrorTarget("acct", "Notes/top.md").writeText("edited")
+        assertEquals(OfflineSyncSummary(uploaded = 1), sync())
+        assertEquals("edited", repo.readText("Notes/top.md"))
+    }
+
     @Test
     fun pinningAFileAgainKeepsAnEditThatWasNeverUploaded() = runBlocking {
         repo.putFile("plan.md", "v1")
