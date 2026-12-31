@@ -5,12 +5,12 @@ description: Run and maintain TailDrive's formal verification suite — TLA+/TLC
 
 # Formal Verification Skill: `taildrive`
 
-Synchronized to commit **`9e71823`** (`9e71823b5beafacc5357685a426669e5b42d466e`).
+Synchronized to commit **`3b4e549`** (`3b4e5495f6780e4f5d03231e23348f16f0ef019c`), including conditional sync changes from `9e71823` (`9e71823b5beafacc5357685a426669e5b42d466e`).
 Manifest source of truth: `formal/manifest.json` (pinned `tla2tools.jar` SHA-256 `18e0d9caa517a6553ef50c7105191b1bfcfe5cc630bdbceefc087093e0520ce3`).
 
 ---
 
-## 1. Coverage Map (`sync_commit: 9e71823`)
+## 1. Coverage Map (`sync_commit: 3b4e549`)
 
 ### TLA+ Protocol & Concurrency Models (Gate G1)
 
@@ -18,13 +18,13 @@ Manifest source of truth: `formal/manifest.json` (pinned `tla2tools.jar` SHA-256
 | --- | --- | --- | --- | --- |
 | `ReaderSyncProtocol` | `formal/tla/ReaderSyncProtocol.{tla,cfg,_Deep.cfg,_Canary.cfg}` | `docs/reader-sync/SYNC_SPEC.md`, `crates/taildrive-server/src/reader/wire.rs`, `crates/taildrive-server/src/reader/store.rs`, `crates/taildrive-server/src/reader/blobs.rs`, `crates/taildrive-server/src/capacity.rs` | `wire::{same, decide, position_rejection, decide_position}`, `store::{push, apply, apply_position, apply_record, write_head, write_new, open_conflict, append_side, pull, resolve, register_book}`, `blobs::Blobs::{put, finish, recover}`, `capacity::reserve_book` | `skip_conflict_check` -> `NoSilentOverwrite` |
 | `TailDriveSync3Way` | `formal/tla/TailDriveSync3Way.{tla,cfg,_Deep.cfg,_Canary.cfg,_CanaryDeleteRace.cfg,_CanaryCreateRace.cfg}` | `crates/taildrive-ffi/src/sync.rs`, Android `ThreeWaySyncPlanner.kt` and `OfflineSyncEngine.kt`, `clients/macos/Sources/TailDriveSyncKit/SyncWorker.swift`, `clients/macos/Sources/TailDriveSyncKit/LocalMirror.swift` | `plan_folder_sync`, `SyncEntry`, `SyncAction`, `ThreeWaySyncPlanner::plan`, `OfflineSyncEngine::runFolderSyncPass`, `SyncWorker::{sync, runFullDuplexTransferWave, executeUploadAction, runDeleteWave, saveConflictLocked}`, `Checkpoint`, `LocalMirror::{preserveConflict, delete, validate}` | `drop_keep_folder_guard` -> `NonEmptyFolderProtected`; `unconditional_delete_race`, `unconditional_create_race` -> `NoSilentEditLoss` |
-| `TailDriveQuotaStorage` | `formal/tla/TailDriveQuotaStorage.{tla,cfg,_Deep.cfg,_Canary.cfg}` | `crates/taildrive-server/src/{drive.rs,drive/reads.rs,drive/rollback.rs,capacity.rs}`, `crates/taildrive-server/src/db.rs`, `crates/taildrive-server/src/precondition.rs`, `crates/taildrive-server/src/storage/mod.rs` | `Drive::{put, reserve_file, reserve_part, init_upload, put_part, complete, commit_file, publish, abort, delete, open_file, open_pinned, collect_garbage}`, `Reserved::collect`, `BlobRollback`, `Precondition::check`, `db::{check_target, write_file, delete_tree, used_bytes, pending_bytes, record_part, remove_upload, enqueue_garbage, forget_garbage}`, `Spool::{open, stage}`, `Reads::defer_if_reading` | `skip_commit_quota_recheck` -> `QuotaNeverExceeded` |
+| `TailDriveQuotaStorage` | `formal/tla/TailDriveQuotaStorage.{tla,cfg,_Deep.cfg,_Canary.cfg}` | `crates/taildrive-server/src/{drive.rs,drive/reads.rs,drive/rollback.rs,capacity.rs}`, `crates/taildrive-server/src/{db.rs,db/upload_quota.rs}`, `crates/taildrive-server/src/precondition.rs`, `crates/taildrive-server/src/storage/mod.rs` | `Drive::{put, reserve_file, reserve_part, init_upload, put_part, complete, commit_file, publish, abort, delete, open_file, open_pinned, collect_garbage}`, `Reserved::collect`, `BlobRollback`, `Precondition::check`, `db::{check_target, write_file, delete_tree, used_bytes, pending_bytes, release_quota_on_conflict, upload_reserved, record_part, remove_upload, enqueue_garbage, forget_garbage}`, `Spool::{open, stage}`, `Reads::defer_if_reading` | `skip_commit_quota_recheck` -> `QuotaNeverExceeded` |
 
 ### Interpreting the models
 
 - Run `./td test offline-sync` to exercise the shared planner cases in Rust, Kotlin and Swift. A valid 64-digit hex digest identifies one content value regardless of letter case. The sync model compares content values and sequential planner actions. Swift executes independent transfers in waves after folder creation and before bottom-up deletes. The model does not exhaustively schedule worker threads, hydration or thumbnail activity.
 - The sync model lets another client edit, create or replace a path between the snapshot and the conditional upload or delete. Keep `MaxEdits = 2`: with 3, `NoSilentEditLoss` also reports a user who deletes the folder that holds a conflict copy, because the ghost set does not track deliberate deletes of copies.
-- The quota model serializes metadata and reservation mutations. The implementation uses the write side of an RwLock for mutations and permits concurrent read-side opens. Part assembly debits the same disk reservation as streaming writes. A selected response pins an immutable object until close or cancellation. Recovery drops staging files and moves outstanding publication intents into garbage. The model abstracts away buffers, stream caches and the order of independent garbage deletions.
+- The quota model serializes metadata and reservation mutations. The implementation uses the write side of an RwLock for mutations and permits concurrent read-side opens. Part assembly debits the same disk reservation as streaming writes. A completion conflict releases the quota claim and retains the verified parts. Every later attempt reserves its growth again. A selected response pins an immutable object until close or cancellation. Recovery drops staging files and moves outstanding publication intents into garbage. The model abstracts away buffers, stream caches and the order of independent garbage deletions.
 - Reader live-payload validation precedes the SQLite transaction. Resolution identity includes the conflict ID. The replay and conflict harness tests cover these wire details. The model treats the request as one abstract identity. The core streaming hash now uses ring, with digest equivalence checked in the property harness.
 
 ### Rust Code-Level Formal Harnesses (Gate G2)
@@ -34,7 +34,7 @@ Manifest source of truth: `formal/manifest.json` (pinned `tla2tools.jar` SHA-256
 | `crates/taildrive-core/tests/formal_properties.rs` | `crates/taildrive-core/src/path.rs`, `crates/taildrive-core/src/hash.rs` | Path canonicalization (NFC/NFD equivalence, traversal/control-char rejection, conflict-path round-trip bounds) and SHA-256 determinism. |
 | `crates/taildrive-ffi/tests/formal_sync_3way.rs` | `crates/taildrive-ffi/src/sync.rs` | Stateful refinement & property tests of `plan_folder_sync` across randomized nested trees, deletes, kind conflicts, and convergence, plus another device winning the race against one planned upload or delete. |
 | `crates/taildrive-server/tests/formal_reader_sync.rs` | `crates/taildrive-server/src/reader/{wire.rs,store.rs,blobs.rs}`, `crates/taildrive-server/src/capacity.rs` | Exhaustive §6 merge matrix, word-id fixture, idempotency, crash-before-commit rollback, register rules 1–3, and `disk_full` isolation against real SQLite `reader.db`. |
-| `crates/taildrive-server/tests/formal_drive_quota.rs` | `crates/taildrive-server/src/{drive.rs,drive/reads.rs,drive/rollback.rs,capacity.rs,db.rs,precondition.rs,storage/mod.rs}` | Concurrent `put`, resumable uploads, `delete`, `open_file`, `If-Match` / `If-None-Match` races, `BlobRollback`, disk-floor, and GC invariants against real `Drive` + SQLite `taildrive.db`. |
+| `crates/taildrive-server/tests/formal_drive_quota.rs` | `crates/taildrive-server/src/{drive.rs,drive/reads.rs,drive/rollback.rs,capacity.rs,db.rs,db/upload_quota.rs,precondition.rs,storage/mod.rs}` | Concurrent `put`, resumable uploads, `delete`, `open_file`, `If-Match` / `If-None-Match` races, `BlobRollback`, disk-floor, and GC invariants against real `Drive` + SQLite `taildrive.db`. |
 
 ---
 

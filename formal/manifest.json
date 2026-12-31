@@ -1,6 +1,6 @@
 {
   "repo": "ArturoKuang/taildrive",
-  "sync_commit": "9e71823b5beafacc5357685a426669e5b42d466e",
+  "sync_commit": "3b4e5495f6780e4f5d03231e23348f16f0ef019c",
   "tla2tools_sha256": "18e0d9caa517a6553ef50c7105191b1bfcfe5cc630bdbceefc087093e0520ce3",
   "models": [
     {
@@ -217,6 +217,7 @@
         "crates/taildrive-server/src/drive/rollback.rs",
         "crates/taildrive-server/src/capacity.rs",
         "crates/taildrive-server/src/db.rs",
+        "crates/taildrive-server/src/db/upload_quota.rs",
         "crates/taildrive-server/src/precondition.rs",
         "crates/taildrive-server/src/storage/mod.rs"
       ],
@@ -244,6 +245,8 @@
         "db::delete_tree",
         "db::used_bytes",
         "db::pending_bytes",
+        "db::release_quota_on_conflict",
+        "db::upload_reserved",
         "db::record_part",
         "db::remove_upload",
         "db::enqueue_garbage",
@@ -355,6 +358,7 @@
         "crates/taildrive-server/src/drive/rollback.rs",
         "crates/taildrive-server/src/capacity.rs",
         "crates/taildrive-server/src/db.rs",
+        "crates/taildrive-server/src/db/upload_quota.rs",
         "crates/taildrive-server/src/precondition.rs",
         "crates/taildrive-server/src/storage/mod.rs"
       ]

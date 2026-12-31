@@ -1,14 +1,14 @@
 # TailDrive Formal Verification Suite (`formal/`)
 
-This directory holds TailDrive's TLA+/TLC formal models, finite model-checking configurations (standard, deep, and negative canary kill proofs), and the machine-readable verification manifest (`manifest.json`) synchronized to commit `9e71823` (`9e71823b5beafacc5357685a426669e5b42d466e`).
+This directory holds TailDrive's TLA+/TLC formal models, finite model-checking configurations (standard, deep, and negative canary kill proofs), and the machine-readable verification manifest (`manifest.json`) synchronized to commit `3b4e549` (`3b4e5495f6780e4f5d03231e23348f16f0ef019c`). The merge at `bcaf13b` includes the conditional sync changes from `9e71823` (`9e71823b5beafacc5357685a426669e5b42d466e`).
 
 ## Models
 
 | Model | Spec & Configs | Covered Implementation | Key Verified Properties | Canary Defect (`BUG_MODE`) -> Expected Violation |
 | --- | --- | --- | --- | --- |
-| `ReaderSyncProtocol` | `formal/tla/ReaderSyncProtocol.{tla,cfg,_Deep.cfg,_Canary.cfg}` | `crates/taildrive-server/src/reader/{wire.rs,store.rs,blobs.rs}`, `docs/reader-sync/SYNC_SPEC.md` | `SeqStrictlyMonotonic`, `IdempotentReplaySound`, `PositionNeverConflicts`, `IdenticalContentNeverConflicts`, `NoSilentOverwrite`, `BookRegisterDeterministic`, `DiskFullNeverBlocksRecords`, `SeqNeverDecreases` | `skip_conflict_check` -> `NoSilentOverwrite` |
+| `ReaderSyncProtocol` | `formal/tla/ReaderSyncProtocol.{tla,cfg,_Deep.cfg,_Canary.cfg}` | `crates/taildrive-server/src/reader/{wire.rs,store.rs,blobs.rs}`, `crates/taildrive-server/src/capacity.rs`, `docs/reader-sync/SYNC_SPEC.md` | `SeqStrictlyMonotonic`, `IdempotentReplaySound`, `PositionNeverConflicts`, `IdenticalContentNeverConflicts`, `NoSilentOverwrite`, `BookRegisterDeterministic`, `BookCapacitySafe`, `DiskFullNeverBlocksRecords`, `SeqNeverDecreases` | `skip_conflict_check` -> `NoSilentOverwrite` |
 | `TailDriveSync3Way` | `formal/tla/TailDriveSync3Way.{tla,cfg,_Deep.cfg,_Canary.cfg,_CanaryDeleteRace.cfg,_CanaryCreateRace.cfg}` | `crates/taildrive-ffi/src/sync.rs`, `clients/macos/Sources/TailDriveSyncKit/{SyncWorker.swift,LocalMirror.swift}`, Android `{ThreeWaySyncPlanner,OfflineSyncEngine}.kt` | `TreeWellFormed`, `NoSilentEditLoss`, `NoResurrectionOfCleanDelete`, `NonEmptyFolderProtected`, `EventualConvergence` | `drop_keep_folder_guard` -> `NonEmptyFolderProtected`; `unconditional_delete_race` and `unconditional_create_race` -> `NoSilentEditLoss` |
-| `TailDriveQuotaStorage` | `formal/tla/TailDriveQuotaStorage.{tla,cfg,_Deep.cfg,_Canary.cfg}` | `crates/taildrive-server/src/{drive.rs,db.rs,precondition.rs,storage/mod.rs}` | `QuotaNeverExceeded`, `UsageMatchesLiveFiles`, `DiskFloorRespected`, `NoDanglingLiveBlob`, `NoOrphanedBlob`, `GarbageEventuallyReclaimed` | `skip_commit_quota_recheck` -> `QuotaNeverExceeded` |
+| `TailDriveQuotaStorage` | `formal/tla/TailDriveQuotaStorage.{tla,cfg,_Deep.cfg,_Canary.cfg}` | `crates/taildrive-server/src/{drive.rs,drive/reads.rs,drive/rollback.rs,capacity.rs,db.rs,db/upload_quota.rs,precondition.rs,storage/mod.rs}` | `QuotaNeverExceeded`, `UsageMatchesLiveFiles`, `DiskFloorRespected`, `NoDanglingLiveBlob`, `NoOrphanedBlob`, `GarbageEventuallyReclaimed` | `skip_commit_quota_recheck` -> `QuotaNeverExceeded` |
 
 ## Bounds Summary
 
