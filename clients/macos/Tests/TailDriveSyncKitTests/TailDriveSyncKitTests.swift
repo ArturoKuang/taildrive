@@ -180,7 +180,7 @@ final class TailDriveSyncKitTests: XCTestCase {
     }
 
     /// Completes another device's change from inside a sync callback.
-    private func race(_ change: @escaping () throws -> Void) {
+    func race(_ change: @escaping () throws -> Void) {
         let done = DispatchSemaphore(value: 0)
         DispatchQueue.global().async {
             defer { done.signal() }

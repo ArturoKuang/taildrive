@@ -34,6 +34,24 @@ extension TailDriveSyncKitTests {
             if let folderPath { _ = try client.setSyncMode(path: folderPath, syncMode: .onlineOnly) }
         }
 
+        /// Another device's upload. A nil `replacing` creates the file.
+        func put(_ path: String, _ text: String, replacing etag: String? = nil) throws {
+            let staged = root.appendingPathComponent(UUID().uuidString)
+            try Data(text.utf8).write(to: staged)
+            _ = try client.uploadFile(remotePath: path, localFilePath: staged.path, ifMatch: etag)
+        }
+
+        func etag(_ path: String) throws -> String {
+            let items = try client.listTree(cursor: nil, limit: 1000).items
+            return try XCTUnwrap(items.first { $0.path == path }?.etag)
+        }
+
+        /// The text of every remote file by path.
+        func remoteTexts() throws -> [String: String] {
+            let files = try client.listTree(cursor: nil, limit: 1000).items.filter { $0.kind == .file }
+            return try Dictionary(uniqueKeysWithValues: files.map { ($0.path, try remoteText($0.path)) })
+        }
+
         func remotePaths() throws -> [String] {
             try client.listTree(cursor: nil, limit: 1000).items.map(\.path).sorted()
         }
@@ -383,6 +401,157 @@ extension TailDriveSyncKitTests {
             XCTAssertTrue(moved.hasPrefix("trip (conflict "))
             XCTAssertEqual(try rig.remoteText(moved), "photo a")
             XCTAssertEqual(try rig.remoteText("trip"), "a file named trip")
+        }
+    }
+
+    /// Runs one sync cycle and `change` as another device, once, when `moment` first matches.
+    /// Returns whether the worker asked for another cycle.
+    private func sync(
+        _ worker: SyncWorker, racing change: @escaping () throws -> Void, when moment: @escaping (SyncUpdate) -> Bool
+    ) throws -> Bool {
+        let lock = NSLock()
+        var raced = false
+        var rescan = false
+        try worker.sync { update in
+            if case .rescan = update { lock.withLock { rescan = true } }
+            guard moment(update), lock.withLock({ defer { raced = true }; return !raced }) else { return }
+            self.race(change)
+        }
+        XCTAssertTrue(raced, "the competing change never ran")
+        return rescan
+    }
+
+    private func uploading(_ path: String) -> (SyncUpdate) -> Bool {
+        { if case .transfer(let transfer) = $0 { transfer.path == path && transfer.direction == .upload } else { false } }
+    }
+
+    private func finished(_ path: String) -> (SyncUpdate) -> Bool {
+        { if case .finished(path) = $0 { true } else { false } }
+    }
+
+    func testMovedPlaceholderNeverOverwritesAFileCreatedDuringTheMove() throws {
+        // One request, then a multipart upload that only learns of the race on completion.
+        for mine in ["photo a", String(repeating: "a", count: 5 * 1024 * 1024)] {
+            try withRig { rig in
+                try rig.seed("cam/a.txt", mine, onlineOnly: "cam")
+                let worker = try rig.worker()
+                try worker.sync { _ in }
+                try FileManager.default.moveItem(at: rig.stub("cam/a.txt"), to: rig.stub("cam/b.txt"))
+
+                let rescan = try sync(worker, racing: { try rig.put("cam/b.txt", "theirs") }, when: uploading("cam/b.txt"))
+                XCTAssertTrue(rescan)
+                XCTAssertEqual(try rig.remoteTexts(), ["cam/a.txt": mine, "cam/b.txt": "theirs"])
+
+                for _ in 0..<3 { try worker.sync { _ in } }
+                var texts = try rig.remoteTexts()
+                XCTAssertEqual(texts.removeValue(forKey: "cam/b.txt"), "theirs")
+                XCTAssertEqual(Array(texts.values), [mine])
+                XCTAssertTrue(try XCTUnwrap(texts.keys.first).hasPrefix("cam/b (conflict "))
+            }
+        }
+    }
+
+    func testMovedPlaceholderNeverOverwritesAnEditMadeDuringTheMove() throws {
+        try withRig { rig in
+            try rig.seed("cam/a.txt", "photo a", onlineOnly: "cam")
+            try rig.seed("cam/b.txt", "photo b")
+            let worker = try rig.worker()
+            try worker.sync { _ in }
+            try FileManager.default.removeItem(at: rig.stub("cam/b.txt"))
+            try FileManager.default.moveItem(at: rig.stub("cam/a.txt"), to: rig.stub("cam/b.txt"))
+
+            let etag = try rig.etag("cam/b.txt")
+            let rescan = try sync(
+                worker, racing: { try rig.put("cam/b.txt", "edited", replacing: etag) }, when: uploading("cam/b.txt")
+            )
+            XCTAssertTrue(rescan)
+            XCTAssertEqual(try rig.remoteTexts(), ["cam/a.txt": "photo a", "cam/b.txt": "edited"])
+
+            for _ in 0..<3 { try worker.sync { _ in } }
+            let texts = try rig.remoteTexts()
+            XCTAssertEqual(texts["cam/b.txt"], "edited")
+            XCTAssertEqual(texts.values.sorted(), ["edited", "photo a"])
+        }
+    }
+
+    func testSameContentCreatedDuringAPlaceholderMoveMakesNoCopy() throws {
+        try withRig { rig in
+            try rig.seed("cam/a.txt", "photo a", onlineOnly: "cam")
+            let worker = try rig.worker()
+            try worker.sync { _ in }
+            try FileManager.default.moveItem(at: rig.stub("cam/a.txt"), to: rig.stub("cam/b.txt"))
+
+            _ = try sync(worker, racing: { try rig.put("cam/b.txt", "photo a") }, when: uploading("cam/b.txt"))
+            for _ in 0..<2 { try worker.sync { _ in } }
+
+            XCTAssertEqual(try rig.remoteTexts(), ["cam/b.txt": "photo a"])
+            XCTAssertNotNil(PlaceholderStub.read(from: rig.stub("cam/b.txt"), expectedPath: "cam/b.txt"))
+        }
+    }
+
+    func testPlaceholderMoveKeepsAVersionUploadedToItsOldPath() throws {
+        // Another device edits the old path after its content was copied, or replaces the file there.
+        for replace in [false, true] {
+            try withRig { rig in
+                try rig.seed("cam/a.txt", "photo a", onlineOnly: "cam")
+                let worker = try rig.worker()
+                try worker.sync { _ in }
+                try FileManager.default.moveItem(at: rig.stub("cam/a.txt"), to: rig.stub("cam/b.txt"))
+
+                let etag = try rig.etag("cam/a.txt")
+                let rescan = try sync(worker, racing: {
+                    if replace { _ = try rig.client.deletePath(path: "cam/a.txt", recursive: false) }
+                    try rig.put("cam/a.txt", "theirs", replacing: replace ? nil : etag)
+                }, when: finished("cam/b.txt"))
+                XCTAssertTrue(rescan)
+
+                for _ in 0..<2 {
+                    XCTAssertEqual(try rig.remoteTexts(), ["cam/a.txt": "theirs", "cam/b.txt": "photo a"])
+                    try worker.sync { _ in }
+                }
+                XCTAssertNotNil(PlaceholderStub.read(from: rig.stub("cam/a.txt"), expectedPath: "cam/a.txt"))
+            }
+        }
+    }
+
+    func testRenamingAnOnlineOnlyFolderKeepsAFileAddedToItDuringTheMove() throws {
+        try withRig { rig in
+            try rig.seed("cam/a.txt", "photo a", onlineOnly: "cam")
+            let worker = try rig.worker()
+            try worker.sync { _ in }
+            try FileManager.default.moveItem(
+                at: rig.folder.appendingPathComponent("cam"), to: rig.folder.appendingPathComponent("trip")
+            )
+
+            _ = try sync(worker, racing: { try rig.put("cam/new.txt", "theirs") }, when: finished("trip/a.txt"))
+            for _ in 0..<2 {
+                XCTAssertEqual(try rig.remoteTexts(), ["cam/new.txt": "theirs", "trip/a.txt": "photo a"])
+                try worker.sync { _ in }
+            }
+        }
+    }
+
+    func testSwappingPlaceholdersKeepsAnEditMadeDuringTheSwap() throws {
+        try withRig { rig in
+            let files = FileManager.default
+            try rig.seed("cam/a.txt", "photo a", onlineOnly: "cam")
+            try rig.seed("cam/b.txt", "photo b")
+            let worker = try rig.worker()
+            try worker.sync { _ in }
+            try files.moveItem(at: rig.stub("cam/a.txt"), to: rig.stub("cam/tmp"))
+            try files.moveItem(at: rig.stub("cam/b.txt"), to: rig.stub("cam/a.txt"))
+            try files.moveItem(at: rig.stub("cam/tmp"), to: rig.stub("cam/b.txt"))
+
+            let etag = try rig.etag("cam/b.txt")
+            _ = try sync(
+                worker, racing: { try rig.put("cam/b.txt", "edited", replacing: etag) }, when: uploading("cam/b.txt")
+            )
+            for _ in 0..<3 { try worker.sync { _ in } }
+
+            let texts = try rig.remoteTexts()
+            XCTAssertEqual(texts["cam/a.txt"], "photo b")
+            XCTAssertEqual(texts["cam/b.txt"], "edited")
+            XCTAssertEqual(texts.values.sorted(), ["edited", "photo a", "photo b"])
         }
     }
 }

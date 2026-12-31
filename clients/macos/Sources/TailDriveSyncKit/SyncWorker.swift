@@ -1593,11 +1593,21 @@ final class SyncWorker: @unchecked Sendable {
             return
         }
 
-        if existing == nil, try remoteItem(path) != nil { throw SyncError.changed(path) }
-        let result = try client.uploadWithProgress(
-            remotePath: path, localFilePath: staged.path, ifMatch: existing?.etag,
-            observer: ProgressReporter(path: path, direction: .upload, control: control, deliver: deliver)
-        )
+        let result: UploadResult
+        do {
+            // Replaces only the version from the snapshot, or creates the file if there was none.
+            result = try client.uploadWithProgress(
+                remotePath: path, localFilePath: staged.path, ifMatch: existing?.etag,
+                observer: ProgressReporter(path: path, direction: .upload, control: control, deliver: deliver)
+            )
+        } catch let error as FfiError {
+            guard case .Http(409, "ERR_CONFLICT", _, _) = error,
+                  try remoteItem(path)?.etag != existing?.etag else { throw error }
+            // Another device wrote to the new path first. The next cycle moves the placeholder to a
+            // conflict name, or adopts the file if it has the same content.
+            deliver(.rescan)
+            throw SyncError.changed(path)
+        }
         var item = result.item
         stateLock.withLock {
             state.didMutateRemote = true
@@ -1607,6 +1617,8 @@ final class SyncWorker: @unchecked Sendable {
         if origin.syncMode == .onlineOnly, !origin.syncModeInherited, item.syncMode != .onlineOnly {
             item = try client.setSyncMode(path: path, syncMode: .onlineOnly).item
         }
+        // The old path may go only while the new one holds this content.
+        guard item.sha256 == hash else { throw SyncError.changed(path) }
         try mirror.adopt(moved, as: item, server: serverURL)
         try stateLock.withLock {
             state.remote[path] = item
