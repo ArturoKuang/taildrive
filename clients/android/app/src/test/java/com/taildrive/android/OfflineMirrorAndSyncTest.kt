@@ -574,6 +574,29 @@ class OfflineMirrorAndSyncTest {
         assertFalse(legacyFile.exists())
     }
 
+    @Test
+    fun unreadableFolderDoesNotDeleteRemoteChildren() = runBlocking {
+        val repo = InMemoryTailDriveRepository()
+        repo.putFolder("Docs")
+        repo.putFile("Docs/note.md", "original")
+        val store = OfflineStore(metadataDir) { sharedMirrorDir }
+        val engine = OfflineSyncEngine(store, cacheDir)
+        store.markFolderPinned("acct", "Docs")
+        engine.syncAccount("acct", repo)
+        val dir = File(sharedMirrorDir, "Docs")
+        try {
+            assertTrue(dir.setReadable(false, false))
+            assertTrue(dir.setExecutable(false, false))
+            org.junit.Assume.assumeTrue(dir.listFiles() == null)
+            val result = runCatching { engine.syncAccount("acct", repo) }
+            assertTrue(repo.exists("Docs/note.md"))
+            assertTrue(result.isFailure)
+        } finally {
+            dir.setExecutable(true, true)
+            dir.setReadable(true, true)
+        }
+    }
+
     private fun fileItem(path: String, content: String, sha: String): DriveItem = DriveItem(
         id = "id:$path",
         name = path.substringAfterLast('/'),

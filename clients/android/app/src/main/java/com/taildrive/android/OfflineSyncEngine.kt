@@ -1008,7 +1008,9 @@ internal class OfflineSyncEngine(
         while (queue.isNotEmpty()) {
             ensureActive()
             val (parentPath, dir) = queue.removeFirst()
-            val children = dir.listFiles().orEmpty()
+            // A failed listing is not evidence that every child was deleted.
+            val children = dir.listFiles()
+                ?: throw java.io.IOException("Cannot read offline folder. Check storage access and retry.")
             for (child in children) {
                 if (isIgnoredMirrorName(child.name)) continue
                 if (Files.isSymbolicLink(child.toPath())) continue
