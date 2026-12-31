@@ -9,7 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 STUB = """#!/bin/sh
 echo "$(basename "$0") $1 ${3##*/}" >> "$CALLS"
-[ "$(basename "$0")" != "$FAIL" ]
+case "$(basename "$0") $1" in "$FAIL"*) [ -z "$FAIL" ] ;; esac
 """
 SERVICES = ["com.local.garage.plist", "com.local.taildrive-server.plist"]
 
@@ -46,7 +46,7 @@ class StorageMigration(unittest.TestCase):
         self.assertEqual(started, SERVICES)
 
     def test_failure_on_the_new_storage_does_not_switch_back(self):
-        result, config, _, _, _ = self.migrate("TAILDRIVE_QUOTA_BYTES=1\n", fail="launchctl")
+        result, config, _, _, _ = self.migrate("TAILDRIVE_QUOTA_BYTES=1\n", fail="launchctl bootstrap")
         self.assertIn("/new/garage/data", config)
         self.assertNotEqual(result.returncode, 0)
 
