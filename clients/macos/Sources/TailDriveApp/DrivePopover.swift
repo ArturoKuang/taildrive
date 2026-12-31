@@ -262,7 +262,7 @@ struct DrivePopover: View {
                             ProgressView().controlSize(.small)
                         }
                     case .retrying(let attempt):
-                        Text("Retrying (\(attempt)/3)…").foregroundStyle(.orange).font(.system(size: 11))
+                        Text("Retrying (attempt \(attempt))…").foregroundStyle(.orange).font(.system(size: 11))
                     case .failed(let message):
                         Text(message).foregroundStyle(.red).font(.system(size: 11))
                     case .cancelled:
