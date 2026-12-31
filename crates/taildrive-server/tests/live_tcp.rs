@@ -1457,6 +1457,7 @@ async fn thumbnail_endpoint_generates_caches_and_rejects_non_media() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["cache-control"], "private, no-cache");
     assert_eq!(
         resp.headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -1480,6 +1481,7 @@ async fn thumbnail_endpoint_generates_caches_and_rejects_non_media() {
         .await
         .unwrap();
     assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(cached.headers()["cache-control"], "private, no-cache");
 
     let unsupported = server
         .http

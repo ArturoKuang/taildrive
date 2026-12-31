@@ -227,7 +227,7 @@ impl ThumbnailService {
             return Response::builder()
                 .status(StatusCode::NOT_MODIFIED)
                 .header(header::ETAG, thumb.etag)
-                .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+                .header(header::CACHE_CONTROL, "private, no-cache")
                 .body(Body::empty())
                 .map_err(|err| ApiError::internal(err.to_string()));
         }
@@ -236,7 +236,7 @@ impl ThumbnailService {
             .header(header::CONTENT_TYPE, "image/jpeg")
             .header(header::CONTENT_LENGTH, thumb.bytes.len().to_string())
             .header(header::ETAG, thumb.etag)
-            .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+            .header(header::CACHE_CONTROL, "private, no-cache")
             .body(Body::from(thumb.bytes))
             .map_err(|err| ApiError::internal(err.to_string()))
     }
