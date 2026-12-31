@@ -11,7 +11,10 @@ use axum::{
     response::Response,
 };
 use futures_util::TryStreamExt;
-use image::{DynamicImage, GenericImageView, ImageFormat, codecs::jpeg::JpegEncoder};
+use image::{
+    DynamicImage, GenericImageView, ImageDecoder, ImageFormat, ImageReader,
+    codecs::jpeg::JpegEncoder, metadata::Orientation,
+};
 use taildrive_core::path::DrivePath;
 use tokio::{fs, io::AsyncWriteExt, process::Command, sync::Semaphore};
 
@@ -28,6 +31,8 @@ const MAX_CONCURRENT_JOBS: usize = 4;
 const THUMB_JPEG_QUALITY: u8 = 78;
 const PREVIEW_JPEG_QUALITY: u8 = 84;
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(15);
+/// Raise this when the rendered pixels change, so old cache entries and ETags stop matching.
+const RENDER_REVISION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MediaKind {
@@ -153,8 +158,8 @@ impl ThumbnailService {
             .clone()
             .ok_or_else(|| ApiError::internal("file entry missing object key"))?;
 
-        let etag = format!("\"{sha}-{bucket}\"");
-        let cache_path = self.cache_dir.join(format!("{sha}_{bucket}.jpg"));
+        let etag = format!("\"{sha}-{bucket}-r{RENDER_REVISION}\"");
+        let cache_path = self.cache_dir.join(format!("{sha}_{bucket}_r{RENDER_REVISION}.jpg"));
         if let Ok(cached) = fs::read(&cache_path).await
             && !cached.is_empty()
         {
@@ -332,13 +337,23 @@ fn render_rust_image(
             "could not decode image for thumbnail",
         )
     })?;
-    let resized = resize_preserving_aspect(img, max_px);
+    let mut resized = resize_preserving_aspect(img, max_px);
+    resized.apply_orientation(orientation(raw));
     let quality = if max_px >= 1000 {
         PREVIEW_JPEG_QUALITY
     } else {
         THUMB_JPEG_QUALITY
     };
     encode_jpeg(&resized, quality)
+}
+
+/// Cameras store the sensor's pixels and describe the rotation in the metadata.
+fn orientation(raw: &[u8]) -> Orientation {
+    ImageReader::new(Cursor::new(raw))
+        .with_guessed_format()
+        .ok()
+        .and_then(|reader| reader.into_decoder().ok()?.orientation().ok())
+        .unwrap_or(Orientation::NoTransforms)
 }
 
 fn guess_image_format(raw: &[u8], name: &str, mime: Option<&str>) -> Option<ImageFormat> {
@@ -552,5 +567,27 @@ mod tests {
             render_rust_image(&png_bytes.into_inner(), "wide.png", Some("image/png"), 256).unwrap();
         let decoded = image::load_from_memory_with_format(&thumb, ImageFormat::Jpeg).unwrap();
         assert_eq!(decoded.dimensions(), (256, 128));
+    }
+
+    #[test]
+    fn jpeg_thumbnail_follows_the_exif_orientation() {
+        // Red left half, blue right half. Orientation 6 means "rotate 90 degrees clockwise".
+        let src = RgbImage::from_fn(640, 320, |x, _| {
+            if x < 320 { Rgb([220, 20, 20]) } else { Rgb([20, 20, 220]) }
+        });
+        let mut jpeg = Cursor::new(Vec::new());
+        src.write_to(&mut jpeg, ImageFormat::Jpeg).unwrap();
+        let mut exif = b"Exif\0\0MM\0\x2a\0\0\0\x08\0\x01".to_vec();
+        exif.extend_from_slice(&[0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0]);
+        let mut photo = vec![0xff, 0xd8, 0xff, 0xe1, 0, exif.len() as u8 + 2];
+        photo.extend(exif);
+        photo.extend_from_slice(&jpeg.into_inner()[2..]);
+
+        let thumb = render_rust_image(&photo, "portrait.jpg", Some("image/jpeg"), 256).unwrap();
+        let thumb = image::load_from_memory_with_format(&thumb, ImageFormat::Jpeg).unwrap();
+        assert_eq!(thumb.dimensions(), (128, 256));
+        let pixel = |y| thumb.get_pixel(64, y).0;
+        assert!(pixel(40)[0] > 150 && pixel(40)[2] < 100, "red belongs at the top");
+        assert!(pixel(216)[2] > 150 && pixel(216)[0] < 100, "blue belongs at the bottom");
     }
 }
