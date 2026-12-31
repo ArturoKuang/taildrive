@@ -66,6 +66,12 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate {
         registerBundleAndExtensionsIfNeeded()
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let model = Self.model else { return .terminateNow }
+        model.finishForShutdown { sender.reply(toApplicationShouldTerminate: true) }
+        return .terminateLater
+    }
+
     func applicationShouldOpenUntitledFile(_ sender: NSApplication) -> Bool {
         false
     }

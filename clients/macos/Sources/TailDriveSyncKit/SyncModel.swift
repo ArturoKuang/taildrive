@@ -162,9 +162,12 @@ public final class SyncModel: ObservableObject {
             let token = token.trimmingCharacters(in: .whitespacesAndNewlines)
             saving = true
             worker?.control.setRunning(false)
+            // An unfinished upload can only be cleaned up by the client that started it.
+            let current = self.configuration?.server == configuration.server
+                && (try? store.token(for: configuration.server)) == token ? worker?.client : nil
             queue.async { [weak self] in
                 let result = Result {
-                    let client = try Self.makeClient(configuration, token: token)
+                    let client = try current ?? Self.makeClient(configuration, token: token)
                     let health = try client.health()
                     let worker = try SyncWorker(
                         configuration: configuration,
@@ -613,6 +616,17 @@ public final class SyncModel: ObservableObject {
         network.cancel()
         watcher = nil
         worker?.control.setRunning(false)
+    }
+
+    /// Stops syncing, and calls `completion` once the results of running uploads are saved. The
+    /// native call needs up to 5 seconds for that. The updater waits 15 seconds for the app to exit.
+    public func finishForShutdown(timeout: TimeInterval = 8, completion: @escaping @MainActor () -> Void) {
+        prepareForShutdown()
+        guard let worker else { return completion() }
+        DispatchQueue.global(qos: .userInitiated).async {
+            worker.finishUploads(timeout: timeout)
+            DispatchQueue.main.async { completion() }
+        }
     }
 
     private func start(_ configuration: DriveConfiguration, token: String) throws {
