@@ -1,15 +1,14 @@
 use std::{future::Future, time::Duration};
 
-use bytes::Bytes;
-use futures_util::Stream;
 pub use reqwest::Response;
 use reqwest::{
-    Body, Method, StatusCode, Url,
-    header::{CONTENT_LENGTH, CONTENT_TYPE, IF_MATCH, IF_RANGE, RANGE},
+    Method, StatusCode, Url,
+    header::{CONTENT_TYPE, IF_MATCH, IF_RANGE, RANGE},
 };
 use serde::de::DeserializeOwned;
 
 use crate::models::*;
+pub use crate::upload_body::UploadBody;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -24,6 +23,8 @@ pub enum ClientError {
     },
     #[error("TailDrive returned {0} without an error envelope")]
     UnexpectedStatus(StatusCode),
+    #[error("upload stalled: no progress for {0:?}")]
+    UploadStalled(Duration),
 }
 
 impl ClientError {
@@ -42,6 +43,7 @@ impl ClientError {
             Self::UnexpectedStatus(status) => {
                 status.is_server_error() || *status == StatusCode::TOO_MANY_REQUESTS
             }
+            Self::UploadStalled(_) => true,
             Self::InvalidBaseUrl => false,
         }
     }
@@ -81,44 +83,13 @@ pub struct TailDriveClient {
     /// concurrent transfers over HTTPS/Tailscale use independent TCP connections without
     /// HTTP/2 single-connection head-of-line blocking or connection-window throttling.
     bulk_http: reqwest::Client,
+    /// Like `bulk_http` but without a read timeout, which would limit how long a request body
+    /// may take to send. `upload_stall` bounds uploads instead.
+    upload_http: reqwest::Client,
+    upload_stall: Option<Duration>,
     complete_http: reqwest::Client,
     base: Url,
     bearer: Option<String>,
-}
-
-pub struct UploadBody {
-    pub content_length: u64,
-    pub sha256: String,
-    pub body: Body,
-}
-
-impl UploadBody {
-    pub fn from_bytes(bytes: Bytes) -> Self {
-        Self {
-            content_length: bytes.len() as u64,
-            sha256: crate::hash::sha256_hex(&bytes),
-            body: bytes.into(),
-        }
-    }
-
-    pub fn streaming<S, E>(content_length: u64, sha256: String, stream: S) -> Self
-    where
-        S: Stream<Item = Result<Bytes, E>> + Send + 'static,
-        E: Into<Box<dyn std::error::Error + Send + Sync>>,
-    {
-        Self {
-            content_length,
-            sha256,
-            body: Body::wrap_stream(stream),
-        }
-    }
-
-    fn apply(self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        request
-            .header(CONTENT_LENGTH, self.content_length)
-            .header("x-content-sha256", self.sha256)
-            .body(self.body)
-    }
 }
 
 impl TailDriveClient {
@@ -129,6 +100,7 @@ impl TailDriveClient {
             reqwest::Client::builder(),
             reqwest::Client::builder(),
             reqwest::Client::builder(),
+            None,
         )
     }
 
@@ -163,6 +135,7 @@ impl TailDriveClient {
             reqwest::Client::builder()
                 .connect_timeout(io_timeout)
                 .read_timeout(complete_read_timeout),
+            Some(io_timeout),
         )
     }
 
@@ -172,6 +145,7 @@ impl TailDriveClient {
         builder: reqwest::ClientBuilder,
         bulk_builder: reqwest::ClientBuilder,
         complete_builder: reqwest::ClientBuilder,
+        upload_stall: Option<Duration>,
     ) -> Result<Self, ClientError> {
         let base = Url::parse(base).map_err(|_| ClientError::InvalidBaseUrl)?;
         if !matches!(base.scheme(), "http" | "https")
@@ -191,14 +165,21 @@ impl TailDriveClient {
             .pool_idle_timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        let bulk_http = bulk_builder
-            .http1_only()
-            .tcp_nodelay(true)
-            .tcp_keepalive(Duration::from_secs(30))
-            .pool_max_idle_per_host(32)
-            .pool_idle_timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        let bulk = |builder: reqwest::ClientBuilder| {
+            builder
+                .http1_only()
+                .tcp_nodelay(true)
+                .tcp_keepalive(Duration::from_secs(30))
+                .pool_max_idle_per_host(32)
+                .pool_idle_timeout(Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+        };
+        let bulk_http = bulk(bulk_builder)?;
+        let upload_http = bulk(match upload_stall {
+            Some(stall) => reqwest::Client::builder().connect_timeout(stall),
+            None => reqwest::Client::builder(),
+        })?;
         let complete_http = complete_builder
             .tcp_nodelay(true)
             .tcp_keepalive(Duration::from_secs(30))
@@ -210,6 +191,8 @@ impl TailDriveClient {
         Ok(Self {
             http,
             bulk_http,
+            upload_http,
+            upload_stall,
             complete_http,
             base,
             bearer,
@@ -240,6 +223,10 @@ impl TailDriveClient {
 
     fn bulk_request(&self, method: Method, segments: &[&str]) -> reqwest::RequestBuilder {
         self.request_with(&self.bulk_http, method, segments)
+    }
+
+    fn upload_request(&self, method: Method, segments: &[&str]) -> reqwest::RequestBuilder {
+        self.request_with(&self.upload_http, method, segments)
     }
 
     pub async fn health(&self) -> Result<HealthResponse, ClientError> {
@@ -287,12 +274,13 @@ impl TailDriveClient {
         if_match: Option<&str>,
     ) -> Result<UploadResponse, ClientError> {
         let mut request = self
-            .bulk_request(Method::PUT, &["v1", "files"])
+            .upload_request(Method::PUT, &["v1", "files"])
             .query(&[("path", path)]);
         if let Some(mime) = mime {
             request = request.header(CONTENT_TYPE, mime);
         }
-        json(body.apply(conditional(request, if_match))).await
+        let (request, progress) = body.attach(conditional(request, if_match));
+        progress.run(self.upload_stall, json(request)).await
     }
 
     /// Returns response headers and a streaming body, including for a partial download.
@@ -377,11 +365,11 @@ impl TailDriveClient {
     }
 
     pub async fn put_part(&self, id: &str, part: u64, body: UploadBody) -> Result<(), ClientError> {
-        checked(body.apply(self.bulk_request(
+        let (request, progress) = body.attach(self.upload_request(
             Method::PUT,
             &["v1", "uploads", id, "parts", &part.to_string()],
-        )))
-        .await?;
+        ));
+        progress.run(self.upload_stall, checked(request)).await?;
         Ok(())
     }
 

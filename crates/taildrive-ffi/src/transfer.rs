@@ -99,26 +99,9 @@ impl UploadTracker {
 
     fn build_body(&self, bytes: Bytes, digest: String) -> (UploadBody, Arc<AtomicU64>) {
         let attempt_sent = Arc::new(AtomicU64::new(0));
-        let Some(observer) = self.observer.clone() else {
-            return (
-                UploadBody {
-                    content_length: bytes.len() as u64,
-                    sha256: digest,
-                    body: bytes.into(),
-                },
-                attempt_sent,
-            );
+        let Some(observer) = self.observer.clone().filter(|_| !bytes.is_empty()) else {
+            return (UploadBody::with_sha256(bytes, digest), attempt_sent);
         };
-        if bytes.is_empty() {
-            return (
-                UploadBody {
-                    content_length: 0,
-                    sha256: digest,
-                    body: Bytes::new().into(),
-                },
-                attempt_sent,
-            );
-        }
         let size = bytes.len() as u64;
         let sent_global = self.sent.clone();
         let attempt_counter = attempt_sent.clone();

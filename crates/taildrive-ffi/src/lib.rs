@@ -96,6 +96,10 @@ impl From<ClientError> for FfiError {
                 message: error.without_url().to_string(),
                 retryable,
             },
+            ClientError::UploadStalled(_) => Self::Transport {
+                message: error.to_string(),
+                retryable,
+            },
             ClientError::InvalidBaseUrl => Self::Configuration {
                 message: error.to_string(),
             },
