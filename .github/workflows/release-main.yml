@@ -22,18 +22,24 @@ jobs:
     needs: formal-verify
     if: needs.formal-verify.outputs.publish == 'true'
     runs-on: [self-hosted, macOS, ARM64, macmini-ci]
+    # Normal runs take about 3 minutes. A hung release blocks every later one,
+    # because the release-main concurrency group does not cancel in progress.
+    timeout-minutes: 45
     steps:
       - name: Checkout full history
+        timeout-minutes: 5
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
       - name: Configure toolchain PATH
+        timeout-minutes: 2
         run: |
           echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Compute release metadata
+        timeout-minutes: 2
         id: meta
         run: |
           build_number=$(git rev-list --count HEAD)
@@ -68,6 +74,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Package TailDrive server and web UI
+        timeout-minutes: 20
         env:
           TAILDRIVE_CHANNEL: main
           TAILDRIVE_BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
@@ -79,6 +86,7 @@ jobs:
           ./scripts/package-server.sh
 
       - name: Package macOS TailDrive.app
+        timeout-minutes: 15
         env:
           TAILDRIVE_CHANNEL: main
           TAILDRIVE_BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
@@ -90,6 +98,7 @@ jobs:
           ./scripts/package-macos.sh
 
       - name: Package Android APK (if Android SDK/NDK installed)
+        timeout-minutes: 20
         env:
           TAILDRIVE_CHANNEL: main
           TAILDRIVE_BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
@@ -114,6 +123,7 @@ jobs:
           fi
 
       - name: Build and sign GitHub and server manifests
+        timeout-minutes: 5
         env:
           TAILDRIVE_UPDATE_SIGNING_KEY: ${{ secrets.TAILDRIVE_UPDATE_SIGNING_KEY }}
           RELEASE_DIR: ${{ runner.temp }}/release-dist
@@ -196,6 +206,7 @@ jobs:
             --output "${{ runner.temp }}/release-dist/server-manifest.json.sig"
 
       - name: Publish immutable GitHub release and update main-latest pointer
+        timeout-minutes: 10
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_DIR: ${{ runner.temp }}/release-dist
@@ -255,6 +266,7 @@ jobs:
           done
 
       - name: Auto-update TailDrive server and publish local releases on macmini-ci
+        timeout-minutes: 10
         env:
           RELEASE_DIR: ${{ runner.temp }}/release-dist
           SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
