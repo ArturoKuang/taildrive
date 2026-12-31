@@ -1446,6 +1446,7 @@
 .modal-card {
   width: 100%;
   max-width: 440px;
+  padding: 0;
   background: var(--bg-surface);
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-panel);

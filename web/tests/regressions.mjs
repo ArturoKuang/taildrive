@@ -797,6 +797,32 @@ try {
     passed++;
   }
 
+  // Regression #56: WorkspaceDialog resets UA <dialog> padding so header/footer span edge-to-edge.
+  {
+    const { context, page, pageErrors } = await newMockPage(browser, origin, async (route, _req, url) => {
+      if (url.pathname.startsWith('/v1/files/thumbnail')) {
+        await route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg"/>' });
+        return true;
+      }
+      return false;
+    });
+
+    await page.goto(origin + '/?ui_fixture=1');
+    await page.waitForFunction(() => typeof window.__SET_UI_STATE__ === 'function');
+    await page.evaluate(() => window.__SET_UI_STATE__('populated'));
+    await page.getByRole('button', { name: 'New Folder' }).click();
+    const pad = await page.evaluate(() => {
+      const dlg = document.querySelector('dialog.modal-card');
+      if (!dlg) return null;
+      const cs = getComputedStyle(dlg);
+      return [cs.paddingTop, cs.paddingRight, cs.paddingBottom, cs.paddingLeft];
+    });
+    assert.deepEqual(pad, ['0px', '0px', '0px', '0px'], `expected 0px dialog padding, got ${JSON.stringify(pad)}`);
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+    passed++;
+  }
+
   console.log('UI cases passed: ' + passed);
 } finally {
   await browser?.close();
