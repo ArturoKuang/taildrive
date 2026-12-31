@@ -53,11 +53,11 @@ fn crash_hook() -> Option<String> {
 }
 
 impl Reader {
-    pub(crate) async fn open(config: &Config, storage: Arc<dyn StorageBackend>) -> StartupResult<Arc<Self>> {
+    pub(crate) async fn open(config: &Config, storage: Arc<dyn StorageBackend>, reservations: crate::capacity::Reservations) -> StartupResult<Arc<Self>> {
         tokio::fs::create_dir_all(config.data_dir.join("reader").join("uploads")).await?;
         let hook = crash_hook();
         let store = Store::open(config.data_dir.join("reader.db"), hook.as_deref() == Some("push_before_commit")).await?;
-        let blobs = Blobs::new(storage, config.data_dir.clone(), config.free_floor_bytes, config.reader_book_quota_bytes);
+        let blobs = Blobs::new(storage, config.data_dir.clone(), config.free_floor_bytes, config.reader_book_quota_bytes, reservations);
         blobs.recover(&store).await.map_err(|e| format!("reader upload recovery failed: {}", e.message))?;
         Ok(Arc::new(Self {
             store,

@@ -16,6 +16,7 @@ use super::{Drive, Reserved, UPLOAD_LOCKS, quota_exceeded};
 use crate::{
     db::{self, Upload},
     error::{ApiError, ApiResult},
+    precondition::Precondition,
 };
 
 const MIN_PART_SIZE: u64 = 1024 * 1024;
@@ -90,7 +91,7 @@ impl Drive {
             .run(move |conn| {
                 drive.expire_idle(conn)?;
                 let tx = conn.transaction()?;
-                let current = db::check_target(&tx, &path, None)?;
+                let current = db::check_target(&tx, &path, &Precondition::default())?;
                 if let Some(existing) = db::find_upload_at(&tx, &path)? {
                     if existing.size == size && existing.mime == mime {
                         touch(&tx, &existing.id)?;

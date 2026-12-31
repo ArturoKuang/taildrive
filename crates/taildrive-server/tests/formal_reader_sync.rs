@@ -3091,3 +3091,63 @@ async fn regression_push_rejects_live_record_with_null_payload() {
         "LIVE NULL PAYLOAD BUG CONFIRMED: POST /v1/changes accepted deleted=false, payload=null with {push_status} {push_body}; feed={feed}"
     );
 }
+
+#[tokio::test]
+async fn book_upload_rechecks_disk_after_staging() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let srv = TestServer::start().await;
+    let cred = srv.pair("writer", "macos").await;
+    let sha = sha256_hex(b"book");
+    let path = format!("/v1/blobs/{sha}");
+    let mut stream = tokio::net::TcpStream::connect(srv.addr).await.unwrap();
+    let request = format!(
+        "PUT /v1/reader{path} HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer {cred}\r\nContent-Length: 4\r\n\r\nboo"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let response = srv
+                .http
+                .head(srv.url(&path))
+                .bearer_auth(&cred)
+                .send()
+                .await
+                .unwrap();
+            if response.headers()["upload-offset"] == "3" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    srv.storage.set_free_bytes(FULL_FREE_BYTES);
+    stream.write_all(b"k").await.unwrap();
+    let mut status = [0; 12];
+    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut status))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&status, b"HTTP/1.1 507");
+    drop(stream);
+    let get = srv
+        .http
+        .get(srv.url(&path))
+        .bearer_auth(&cred)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get.status(), StatusCode::NOT_FOUND);
+    srv.storage.set_free_bytes(HEALTHY_FREE_BYTES);
+    let retry = srv
+        .http
+        .put(srv.url(&path))
+        .bearer_auth(&cred)
+        .body("book")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retry.status(), StatusCode::CREATED);
+    srv.stop().await;
+}

@@ -1,6 +1,6 @@
 {
   "repo": "ArturoKuang/taildrive",
-  "sync_commit": "cc0b1e4011c50cdc1642643f70b853f8649190f6",
+  "sync_commit": "9e71823b5beafacc5357685a426669e5b42d466e",
   "tla2tools_sha256": "18e0d9caa517a6553ef50c7105191b1bfcfe5cc630bdbceefc087093e0520ce3",
   "models": [
     {
@@ -14,7 +14,8 @@
         "docs/reader-sync/SYNC_SPEC.md",
         "crates/taildrive-server/src/reader/wire.rs",
         "crates/taildrive-server/src/reader/store.rs",
-        "crates/taildrive-server/src/reader/blobs.rs"
+        "crates/taildrive-server/src/reader/blobs.rs",
+        "crates/taildrive-server/src/capacity.rs"
       ],
       "covered_symbols": [
         "wire::same",
@@ -32,7 +33,10 @@
         "store::pull",
         "store::resolve",
         "store::register_book",
-        "blobs::Blobs::put"
+        "blobs::Blobs::put",
+        "blobs::Blobs::finish",
+        "blobs::Blobs::recover",
+        "capacity::reserve_book"
       ],
       "properties": [
         {
@@ -76,6 +80,11 @@
           "harm": "Highlights, notes, and vocabulary stop syncing just because the Mac mini's disk is near its floor for large PDF/EPUB blobs."
         },
         {
+          "name": "BookCapacitySafe",
+          "summary": "Committed and in-flight book uploads fit within the configured book quota, with each digest charged once.",
+          "harm": "Concurrent uploads each claim the same free capacity."
+        },
+        {
           "name": "SeqNeverDecreases",
           "summary": "Temporal action property verifying that meta.seq is monotonically non-decreasing across every transition.",
           "harm": "Cursor regression causing pull feeds to stall across restarts or transactions."
@@ -110,9 +119,20 @@
       "deep_config": "formal/tla/TailDriveSync3Way_Deep.cfg",
       "canary_config": "formal/tla/TailDriveSync3Way_Canary.cfg",
       "canary_expected_invariant": "NonEmptyFolderProtected",
+      "extra_canaries": [
+        {
+          "config": "formal/tla/TailDriveSync3Way_CanaryDeleteRace.cfg",
+          "expected_invariant": "NoSilentEditLoss"
+        },
+        {
+          "config": "formal/tla/TailDriveSync3Way_CanaryCreateRace.cfg",
+          "expected_invariant": "NoSilentEditLoss"
+        }
+      ],
       "covered_files": [
         "crates/taildrive-ffi/src/sync.rs",
         "clients/android/app/src/main/java/com/taildrive/android/ThreeWaySyncPlanner.kt",
+        "clients/android/app/src/main/java/com/taildrive/android/OfflineSyncEngine.kt",
         "clients/macos/Sources/TailDriveSyncKit/SyncWorker.swift",
         "clients/macos/Sources/TailDriveSyncKit/LocalMirror.swift"
       ],
@@ -122,9 +142,11 @@
         "SyncAction",
         "SyncWorker::sync",
         "ThreeWaySyncPlanner::plan",
+        "OfflineSyncEngine::runFolderSyncPass",
         "SyncWorker::runSingleSerialAction",
         "SyncWorker::runParallelRemoteFolderWave",
         "SyncWorker::runFullDuplexTransferWave",
+        "SyncWorker::executeUploadAction",
         "SyncWorker::runDeleteWave",
         "SyncWorker::saveConflictLocked",
         "Checkpoint",
@@ -145,7 +167,7 @@
         },
         {
           "name": "NoSilentEditLoss",
-          "summary": "Every active local or remote user edit survives either at its original path, its conflict sibling copy, or under a moved kind-conflict folder subtree, including across mid-sync If-Match 409 upload races.",
+          "summary": "Every active local or remote user edit survives either at its original path, its conflict sibling copy, or under a moved kind-conflict folder subtree, including when another client edits, creates or replaces the path between the snapshot and a conditional upload or delete.",
           "harm": "User edits silently overwritten by a concurrent remote edit or wiped out by an opposing folder/file delete."
         },
         {
@@ -179,7 +201,7 @@
       "non_goals": [
         "POSIX symlink traversal rejection, .DS_Store filtering, and APFS mtime/inode hash-cache invalidation.",
         "Network transport retries, per-path SyncControl pause/block UI state, and streaming download progress callbacks.",
-        "Multi-client mid-sync races on unconditional DELETE /v1/files or new-file PUT without If-None-Match (documented as real-code findings; modeled separately under BUG_MODE = \"unconditional_delete_race\")."
+        "Clients that send no precondition: older app versions, Web UI uploads, and deletes a user confirms in an app. The server still applies those unconditionally."
       ]
     },
     {
@@ -192,7 +214,11 @@
       "covered_files": [
         "crates/taildrive-server/src/drive.rs",
         "crates/taildrive-server/src/drive/sessions.rs",
+        "crates/taildrive-server/src/drive/reads.rs",
+        "crates/taildrive-server/src/drive/rollback.rs",
+        "crates/taildrive-server/src/capacity.rs",
         "crates/taildrive-server/src/db.rs",
+        "crates/taildrive-server/src/precondition.rs",
         "crates/taildrive-server/src/storage/mod.rs"
       ],
       "covered_symbols": [
@@ -208,9 +234,13 @@
         "Drive::abort",
         "Drive::delete",
         "Drive::open_file",
+        "Drive::open_pinned",
+        "Reads::defer_if_reading",
+        "Spool::open",
         "Drive::collect_garbage",
         "Reserved::collect",
         "BlobRollback",
+        "Precondition::check",
         "db::check_target",
         "db::write_file",
         "db::delete_tree",
@@ -245,17 +275,17 @@
         },
         {
           "name": "NoDanglingLiveBlob",
-          "summary": "Every live file and every recorded resumable upload part points to a present blob of exact matching size in storage that is not in garbage; open_file never reads a deleted or retired blob.",
+          "summary": "Every live file and every recorded resumable upload part points to a present blob of exact matching size in storage that is not in garbage. A response can finish reading a retired object until its last lease closes.",
           "harm": "404/500 download failures or corrupted resumable upload reassembly when GC races with open_file or complete."
         },
         {
           "name": "NoOrphanedBlob",
-          "summary": "Every blob occupying storage is accounted for by a live file, a live upload part, an active publish/BlobRollback guard, or the SQLite garbage queue.",
+          "summary": "Every blob occupying storage is accounted for by a live file, a live upload part, a durable publication intent, or the SQLite garbage queue.",
           "harm": "Silent disk leaks from failed commits, aborted uploads, or rolled-back If-Match conflicts."
         },
         {
           "name": "GarbageEventuallyReclaimed",
-          "summary": "Temporal liveness property proving that under weak fairness of CollectGarbage and BlobRollback, every retired or rolled-back blob in garbage is eventually deleted from storage and forgotten from SQLite.",
+          "summary": "Temporal liveness property proving that under weak fairness of CollectGarbage, BlobRollback and response closure, every retired or rolled-back blob in garbage is eventually deleted from storage and forgotten from SQLite.",
           "harm": "Retired blobs accumulating forever and starving free disk space below the floor."
         }
       ],
@@ -315,7 +345,8 @@
       "covered_files": [
         "crates/taildrive-server/src/reader/wire.rs",
         "crates/taildrive-server/src/reader/store.rs",
-        "crates/taildrive-server/src/reader/blobs.rs"
+        "crates/taildrive-server/src/reader/blobs.rs",
+        "crates/taildrive-server/src/capacity.rs"
       ]
     },
     {
@@ -323,7 +354,11 @@
       "covered_files": [
         "crates/taildrive-server/src/drive.rs",
         "crates/taildrive-server/src/drive/sessions.rs",
+        "crates/taildrive-server/src/drive/reads.rs",
+        "crates/taildrive-server/src/drive/rollback.rs",
+        "crates/taildrive-server/src/capacity.rs",
         "crates/taildrive-server/src/db.rs",
+        "crates/taildrive-server/src/precondition.rs",
         "crates/taildrive-server/src/storage/mod.rs"
       ]
     }

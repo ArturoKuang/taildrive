@@ -1,8 +1,12 @@
+mod reads;
+mod rollback;
+
+use rollback::BlobRollback;
 use std::{
     path::PathBuf,
     sync::{
-        Arc, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -14,16 +18,15 @@ use taildrive_core::{
     models::{DeleteResponse, QuotaInfo, QuotaStatus, UploadResponse},
     path::DrivePath,
 };
-use tokio::{
-    fs,
-    sync::{Mutex, RwLock},
-};
+use tokio::sync::{Mutex, RwLock};
 use tokio_util::task::TaskTracker;
 
 use crate::{
+    capacity::{Reservation, Reservations, Reserved, reserve},
     config::Config,
     db::{self, Db, Entry, StartupResult, WriteFile},
     error::{ApiError, ApiResult},
+    precondition::Precondition,
     storage::{ByteStream, Spool, StagedFile, StorageBackend, StorageError, free_on_disk},
     stream_cache::MetaCache,
     stream_engine::{OpenOutcome, StreamEngine},
@@ -43,44 +46,12 @@ pub(crate) struct Drive {
     spool_dir: PathBuf,
     quota_limit: u64,
     floor: u64,
-    reservations: RwLock<Vec<Weak<Reservation>>>,
+    pub(crate) reservations: Reservations,
     upload_locks: [Arc<RwLock<()>>; UPLOAD_LOCKS],
+    reads: reads::Reads,
     garbage_lock: Mutex<()>,
     has_garbage: AtomicBool,
     tasks: TaskTracker,
-}
-
-struct Reservation {
-    quota: u64,
-    disk_remaining: Arc<AtomicU64>,
-}
-
-#[derive(Default)]
-struct Reserved {
-    quota: u64,
-    disk: u64,
-}
-
-impl Reserved {
-    fn collect(
-        reservations: &mut Vec<Weak<Reservation>>,
-        exclude: Option<&Arc<Reservation>>,
-    ) -> Self {
-        let mut total = Self::default();
-        reservations.retain(|weak| {
-            let Some(reservation) = weak.upgrade() else {
-                return false;
-            };
-            if !exclude.is_some_and(|excluded| Arc::ptr_eq(excluded, &reservation)) {
-                total.quota = total.quota.saturating_add(reservation.quota);
-                total.disk = total
-                    .disk
-                    .saturating_add(reservation.disk_remaining.load(Ordering::Relaxed));
-            }
-            true
-        });
-        total
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -95,21 +66,22 @@ impl Drive {
         storage: Arc<dyn StorageBackend>,
     ) -> StartupResult<Arc<Self>> {
         let spool_dir = config.data_dir.join("tmp");
-        fs::create_dir_all(&spool_dir).await?;
-        let db = Db::open(config.data_dir.join("taildrive.db")).await?;
         let tasks = TaskTracker::new();
+        let spool = Spool::open(config.data_dir.clone(), tasks.clone()).await?;
+        let db = Db::open(config.data_dir.join("taildrive.db")).await?;
         let stream = StreamEngine::new(storage.clone(), config.stream_cache_bytes);
         let drive = Arc::new(Self {
             db,
             storage,
             stream,
             meta_cache: MetaCache::new(),
-            spool: Spool::new(spool_dir.clone(), tasks.clone()),
+            spool,
             spool_dir,
             quota_limit: config.quota_bytes,
             floor: config.free_floor_bytes,
-            reservations: RwLock::new(Vec::new()),
+            reservations: Reservations::default(),
             upload_locks: std::array::from_fn(|_| Arc::new(RwLock::new(()))),
+            reads: reads::Reads::default(),
             garbage_lock: Mutex::new(()),
             has_garbage: AtomicBool::new(true),
             tasks,
@@ -195,7 +167,7 @@ impl Drive {
         let mut slots = self.reservations.write().await;
         let reserved = Reserved::collect(&mut slots, None);
         let path = file.path.clone();
-        let if_match = file.if_match.clone();
+        let condition = file.condition.clone();
         let resumable = upload_id.is_some();
         let upload_id = upload_id.map(str::to_owned);
         let drive = self.clone();
@@ -203,7 +175,7 @@ impl Drive {
             .db
             .run(move |conn| {
                 drive.expire_idle(conn)?;
-                let current = db::check_target(conn, &path, if_match.as_deref())?;
+                let current = db::check_target(conn, &path, &condition)?;
                 Ok((
                     db::used_bytes(conn)?,
                     db::pending_bytes(conn, upload_id.as_deref())?,
@@ -295,7 +267,7 @@ impl Drive {
         self: &Arc<Self>,
         id: String,
         sha256: String,
-        if_match: Option<String>,
+        condition: Precondition,
     ) -> ApiResult<(UploadResponse, bool)> {
         let session = self.upload_lock(&id).write_owned().await;
         let (upload, parts) = self
@@ -311,7 +283,7 @@ impl Drive {
             size: upload.size,
             sha256,
             mime: upload.mime,
-            if_match,
+            condition,
         };
         let reservation = self.reserve_file(&file, Some(&upload.id)).await?;
         let part_specs = parts.into_iter().map(|p| (p.key, p.size)).collect();
@@ -336,7 +308,7 @@ impl Drive {
         let limit = self.quota_limit;
         let ((item, created, used), disk) = self
             .publish(staged, reservation, &hash, invalidate, move |conn, key, reserved| {
-                let current = db::check_target(conn, &file.path, file.if_match.as_deref())?;
+                let current = db::check_target(conn, &file.path, &file.condition)?;
                 let old_size = current.as_ref().map_or(0, |entry| entry.item.size_bytes);
                 let used = db::used_bytes(conn)?;
                 let projected = (used - old_size).saturating_add(file.size);
@@ -392,7 +364,7 @@ impl Drive {
         let key = format!("{}/{}", &hash[..2], db::id("b"));
         self.tasks
             .spawn(async move {
-                let mut guard = BlobRollback { drive: drive.clone(), key: Some(key.clone()) };
+                let mut guard = BlobRollback::arm(drive.clone(), &key).await?;
                 let result = async {
                     drive.storage.publish(&key, staged.path()).await?;
                     staged.remove().await;
@@ -405,6 +377,7 @@ impl Drive {
                         .run(move |conn| {
                             let tx = conn.transaction()?;
                             let value = commit(&tx, &key, reserved.quota)?;
+                            BlobRollback::forget(&tx, &key)?;
                             tx.commit()?;
                             Ok(value)
                         })
@@ -412,7 +385,7 @@ impl Drive {
                     if let Some(path) = &invalidate_path {
                         drive.meta_cache.invalidate_path(path);
                     }
-                    guard.key = None;
+                    guard.disarm();
                     drop(reservation);
                     Ok((committed, disk))
                 }
@@ -431,6 +404,8 @@ impl Drive {
         self: &Arc<Self>,
         path: DrivePath,
         recursive: bool,
+        sync_mode_aware: bool,
+        condition: Precondition,
     ) -> ApiResult<DeleteResponse> {
         let drive = self.clone();
         self.tasks
@@ -446,7 +421,8 @@ impl Drive {
                         .db
                         .run(move |conn| {
                             let tx = conn.transaction()?;
-                            let freed = db::delete_tree(&tx, &path, recursive)?;
+                            crate::sync_mode::check_delete(&tx, &path, recursive, sync_mode_aware)?;
+                            let freed = db::delete_tree(&tx, &path, recursive, &condition)?;
                             let used = db::used_bytes(&tx)?;
                             tx.commit()?;
                             Ok((freed, used))
@@ -477,16 +453,16 @@ impl Drive {
         self.db.run(move |conn| db::shared_file(conn, &token)).await
     }
 
-    pub(crate) async fn open_file(&self, path: DrivePath, headers: &HeaderMap) -> ApiResult<OpenOutcome> {
+    pub(crate) async fn open_file(self: &Arc<Self>, path: DrivePath, headers: &HeaderMap) -> ApiResult<OpenOutcome> {
         let _guard = self.reservations.read().await;
         let entry = self.lookup_file(path).await?;
-        self.stream.open_entry(entry, headers).await
+        self.open_pinned(entry, headers).await
     }
 
-    pub(crate) async fn open_share(&self, token: String, headers: &HeaderMap) -> ApiResult<OpenOutcome> {
+    pub(crate) async fn open_share(self: &Arc<Self>, token: String, headers: &HeaderMap) -> ApiResult<OpenOutcome> {
         let _guard = self.reservations.read().await;
         let entry = self.db.run(move |conn| db::shared_file(conn, &token)).await?;
-        self.stream.open_entry(entry, headers).await
+        self.open_pinned(entry, headers).await
     }
 
     async fn lookup_file(&self, path: DrivePath) -> ApiResult<Entry> {
@@ -516,7 +492,8 @@ impl Drive {
         if keys.is_empty() {
             return;
         }
-        let results: Vec<Option<String>> = stream::iter(keys)
+        let ready = keys.into_iter().filter(|key| !self.reads.defer_if_reading(key));
+        let results: Vec<Option<String>> = stream::iter(ready)
             .map(|key| async move {
                 self.stream.invalidate(&key);
                 match self.storage.delete(&key).await {
@@ -537,15 +514,6 @@ impl Drive {
     }
 }
 
-fn reserve(slots: &mut Vec<Weak<Reservation>>, quota: u64, disk: u64) -> Arc<Reservation> {
-    let reservation = Arc::new(Reservation {
-        quota,
-        disk_remaining: Arc::new(AtomicU64::new(disk)),
-    });
-    slots.push(Arc::downgrade(&reservation));
-    reservation
-}
-
 fn quota_exceeded(limit: u64, used: u64, promised: u64, requested: u64) -> ApiError {
     ApiError::new(
         StatusCode::INSUFFICIENT_STORAGE,
@@ -556,35 +524,4 @@ fn quota_exceeded(limit: u64, used: u64, promised: u64, requested: u64) -> ApiEr
         "requested_bytes": requested, "used_bytes": used, "limit_bytes": limit,
         "remaining_bytes": limit.saturating_sub(used).saturating_sub(promised),
     }))
-}
-
-struct BlobRollback {
-    drive: Arc<Drive>,
-    key: Option<String>,
-}
-
-impl BlobRollback {
-    fn rollback(&mut self) -> Option<tokio::task::JoinHandle<()>> {
-        let key = self.key.take()?;
-        let drive = self.drive.clone();
-        Some(self.drive.tasks.spawn(async move {
-            drive.stream.invalidate(&key);
-            if let Err(error) = drive.storage.delete(&key).await
-                && !matches!(error, StorageError::NotFound)
-            {
-                tracing::warn!(%key, %error, "blob rollback will retry on the next cleanup");
-                let _ = drive
-                    .db
-                    .run(move |conn| db::enqueue_garbage(conn, &key))
-                    .await;
-                drive.has_garbage.store(true, Ordering::Release);
-            }
-        }))
-    }
-}
-
-impl Drop for BlobRollback {
-    fn drop(&mut self) {
-        self.rollback();
-    }
 }

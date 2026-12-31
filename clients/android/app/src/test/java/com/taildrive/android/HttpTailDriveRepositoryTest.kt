@@ -59,6 +59,7 @@ class HttpTailDriveRepositoryTest {
         assertEquals("/v1/files?path=one.bin", request.path)
         assertEquals(source.digest.bytes.toString(), request.getHeader("Content-Length"))
         assertEquals(source.digest.hex, request.getHeader(CHECKSUM_HEADER))
+        assertEquals("*", request.getHeader("If-None-Match"))
         assertEquals(source.digest, sha256(request.body.inputStream()))
         assertTrue(waits.isEmpty())
     }
@@ -97,6 +98,7 @@ class HttpTailDriveRepositoryTest {
         val complete = take("POST")
         assertEquals("/v1/uploads/u_1/complete", complete.path)
         assertEquals(source.digest.hex, complete.getHeader(CHECKSUM_HEADER))
+        assertEquals("*", complete.getHeader("If-None-Match"))
         assertEquals(listOf(1000L), waits)
         assertTrue(progress.contains(TransferProgress.Backoff(1)))
         assertEquals(TransferProgress.Bytes(source.digest.bytes, source.digest.bytes), progress.last())

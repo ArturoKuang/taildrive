@@ -485,9 +485,17 @@ internal class OfflineSyncEngine(
                             throw cancelled
                         } catch (failure: DriveFailure) {
                             quotaBox.release(growth)
-                            if (failure.status == 409 && failure.code == "ERR_CONFLICT") {
+                            if (failure.isLostRace) {
                                 runCatching {
-                                    if (validateLocalUnchanged(local)) {
+                                    val winner = if (existingRemote == null) repository.find(path) else null
+                                    if (existingRemote == null && winner == null) {
+                                        // Another device is still uploading here. Try again next sync.
+                                        unavailable += path
+                                        skippedErrors.incrementAndGet()
+                                    } else if (winner != null && winner.sha256.equals(local.sha256, ignoreCase = true)) {
+                                        unavailable += path
+                                        needsFollowUp.set(true)
+                                    } else if (validateLocalUnchanged(local)) {
                                         preserveLocalConflict(mirrorRoot, local, remoteItems.keys)
                                         localItems.remove(path)
                                         offline.updateIndex(accountKey) { current ->
@@ -499,7 +507,11 @@ internal class OfflineSyncEngine(
                                         conflicts.incrementAndGet()
                                         needsFollowUp.set(true)
                                     }
-                                }.onFailure { skippedErrors.incrementAndGet() }
+                                }.onFailure {
+                                    if (it is CancellationException) throw it
+                                    unavailable += path
+                                    skippedErrors.incrementAndGet()
+                                }
                             } else if (failure.retryable || failure.status == 401) {
                                 throw failure
                             } else {
@@ -663,19 +675,22 @@ internal class OfflineSyncEngine(
                                     unavailable += path
                                     return@withPermit
                                 }
+                                val planned = remoteItems[path]
                                 val target = offline.resolveMirrorPath(mirrorRoot, path)
-                                if (target.exists()) {
+                                if (planned == null || target.exists()) {
                                     unavailable += path
                                     needsFollowUp.set(true)
                                     return@withPermit
                                 }
                                 try {
                                     val newQuota = try {
-                                        repository.delete(path, recursive = false)
+                                        repository.deleteUnchanged(planned)
                                     } catch (failure: DriveFailure) {
                                         when {
                                             failure.status == 404 || failure.code == "ERR_NOT_FOUND" -> null
-                                            failure.status == 409 && failure.code == "ERR_NOT_EMPTY" -> {
+                                            // Another device added to the folder or replaced this version.
+                                            failure.status == 409 && failure.code == "ERR_NOT_EMPTY" ||
+                                                failure.isLostRace -> {
                                                 unavailable += path
                                                 needsFollowUp.set(true)
                                                 return@withPermit
@@ -727,16 +742,10 @@ internal class OfflineSyncEngine(
         quotaBox: QuotaBox,
     ): OfflineSyncSummary = withContext(Dispatchers.IO) {
         val mirrorRoot = offline.activeMirrorRoot(accountKey)
-        val byParent = paths.groupBy { it.substringBeforeLast('/', "") }
         val remoteByPath = HashMap<String, DriveItem>()
-        for ((parent, _) in byParent) {
+        for (path in paths.distinctBy { it.substringBeforeLast('/', "") }) {
             ensureActive()
-            val items = try {
-                repository.listAll(parent)
-            } catch (failure: DriveFailure) {
-                if (failure.status == 404 || failure.code == "ERR_NOT_FOUND") emptyList() else throw failure
-            }
-            for (item in items) remoteByPath[item.path] = item
+            for (item in repository.listSiblings(path)) remoteByPath[item.path] = item
         }
 
         var uploaded = 0
@@ -744,6 +753,36 @@ internal class OfflineSyncEngine(
         var deletedLocal = 0
         var conflicts = 0
         var skipped = 0
+
+        suspend fun keepBoth(path: String, localFile: File, liveSha: String, remote: DriveItem) {
+            val scanned = LocalScanned(path, SyncNodeKind.File, localFile, localFile.length(), liveSha)
+            val siblingPath = preserveLocalConflict(mirrorRoot, scanned, remoteByPath.keys)
+            downloadStandalone(accountKey, repository, mirrorRoot, remote)
+            val siblingFile = offline.resolveMirrorPath(mirrorRoot, siblingPath)
+            if (siblingFile.isFile) {
+                val sibSha = hashFileCached(siblingFile)
+                uploadStandalone(accountKey, repository, mirrorRoot, siblingPath, siblingFile, sibSha, null, quotaBox, pin = false)
+            }
+            conflicts++
+            downloaded++
+        }
+
+        suspend fun uploadOrKeepBoth(path: String, localFile: File, liveSha: String, remote: DriveItem?) {
+            try {
+                uploadStandalone(accountKey, repository, mirrorRoot, path, localFile, liveSha, remote, quotaBox)
+                uploaded++
+            } catch (failure: DriveFailure) {
+                if (!failure.isLostRace) throw failure
+                val winner = repository.find(path)
+                // Without a file to compare with, leave the local one for the next sync.
+                if (winner?.sha256 == null) throw failure
+                if (winner.sha256.equals(liveSha, ignoreCase = true)) {
+                    recordSyncedFile(accountKey, mirrorRoot, winner, localFile, liveSha)
+                } else {
+                    keepBoth(path, localFile, liveSha, winner)
+                }
+            }
+        }
 
         for (rawPath in paths) {
             ensureActive()
@@ -784,8 +823,7 @@ internal class OfflineSyncEngine(
                             }
                             deletedLocal++
                         } else {
-                            uploadStandalone(accountKey, repository, mirrorRoot, path, localFile, liveSha, null, quotaBox)
-                            uploaded++
+                            uploadOrKeepBoth(path, localFile, liveSha, remote = null)
                         }
                     }
                     localExists && remote != null -> {
@@ -794,39 +832,12 @@ internal class OfflineSyncEngine(
                         if (remoteSha != null && liveSha.equals(remoteSha, ignoreCase = true)) {
                             recordSyncedFile(accountKey, mirrorRoot, remote, localFile, liveSha)
                         } else if (baseline != null && remoteSha != null && baseline.sha256.equals(remoteSha, ignoreCase = true)) {
-                            try {
-                                uploadStandalone(accountKey, repository, mirrorRoot, path, localFile, liveSha, remote, quotaBox)
-                                uploaded++
-                            } catch (failure: DriveFailure) {
-                                if (failure.status == 409 && failure.code == "ERR_CONFLICT") {
-                                    val scanned = LocalScanned(path, SyncNodeKind.File, localFile, localFile.length(), liveSha)
-                                    val siblingPath = preserveLocalConflict(mirrorRoot, scanned, remoteByPath.keys)
-                                    downloadStandalone(accountKey, repository, mirrorRoot, remote)
-                                    val siblingFile = offline.resolveMirrorPath(mirrorRoot, siblingPath)
-                                    if (siblingFile.isFile) {
-                                        val sibSha = hashFileCached(siblingFile)
-                                        uploadStandalone(accountKey, repository, mirrorRoot, siblingPath, siblingFile, sibSha, null, quotaBox, pin = false)
-                                    }
-                                    conflicts++
-                                    downloaded++
-                                } else {
-                                    throw failure
-                                }
-                            }
+                            uploadOrKeepBoth(path, localFile, liveSha, remote)
                         } else if (baseline != null && liveSha.equals(baseline.sha256, ignoreCase = true)) {
                             downloadStandalone(accountKey, repository, mirrorRoot, remote)
                             downloaded++
                         } else {
-                            val scanned = LocalScanned(path, SyncNodeKind.File, localFile, localFile.length(), liveSha)
-                            val siblingPath = preserveLocalConflict(mirrorRoot, scanned, remoteByPath.keys)
-                            downloadStandalone(accountKey, repository, mirrorRoot, remote)
-                            val siblingFile = offline.resolveMirrorPath(mirrorRoot, siblingPath)
-                            if (siblingFile.isFile) {
-                                val sibSha = hashFileCached(siblingFile)
-                                uploadStandalone(accountKey, repository, mirrorRoot, siblingPath, siblingFile, sibSha, null, quotaBox, pin = false)
-                            }
-                            conflicts++
-                            downloaded++
+                            keepBoth(path, localFile, liveSha, remote)
                         }
                     }
                 }

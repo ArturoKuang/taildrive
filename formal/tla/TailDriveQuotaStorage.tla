@@ -1,7 +1,7 @@
 ------------------------- MODULE TailDriveQuotaStorage -------------------------
 (*
  * Formal TLA+ specification of TailDrive's concurrent quota reservation,
- * free-disk floor enforcement, resumable upload lifecycle, If-Match CAS,
+ * free-disk floor enforcement, resumable upload lifecycle, conditional writes,
  * BlobRollback, and asynchronous garbage collection.
  *
  * Implementation mapping (see formal/manifest.json for the reviewed revision):
@@ -10,11 +10,14 @@
  *       Drive::init_upload, Drive::put_part, Drive::complete,
  *       Drive::commit_file, Drive::publish, Drive::abort, Drive::delete,
  *       Drive::open_file (Drive::open), Drive::collect_garbage,
- *       Reserved::collect, BlobRollback
+ *   - drive/reads.rs, drive/rollback.rs and capacity.rs:
+ *       Lease, BlobRollback and Reserved::collect
  *   - crates/taildrive-server/src/db.rs:
  *       check_target, write_file, delete_tree, used_bytes, pending_bytes,
  *       insert_upload, record_part, remove_upload, enqueue_garbage,
  *       garbage, forget_garbage, and SQLite usage triggers
+ *   - crates/taildrive-server/src/precondition.rs:
+ *       Precondition::check (If-Match, If-None-Match)
  *   - crates/taildrive-server/src/storage/mod.rs:
  *       Spool::stage and assemble_parts (decrementing disk_remaining)
  *
@@ -24,7 +27,10 @@
  *   - Drive::upload_locks (RwLock per upload) allows concurrent put_part
  *     readers while giving complete and abort exclusive writer access.
  *   - SQLite transactions atomically update files, uploads, garbage, and
- *     usage.used_bytes (via AFTER INSERT/UPDATE/DELETE triggers).
+ *     usage.used_bytes and publication intents. DeleteFile represents a
+ *     successful in-transaction capability check. A refusal is a stutter.
+ *   - One pinned key models the lifetime of any selected overlapping GET.
+ *     Each key can be reclaimed independently once its final reader closes.
  *   - Drive::garbage_lock serializes collect_garbage independently of
  *     Drive::reservations.
  *)
@@ -59,6 +65,9 @@ SumOver(S, F) ==
     ELSE LET x == CHOOSE y \in S : TRUE
          IN F[x] + SumOver(S \ {x}, F)
 
+\* worker.condition for If-None-Match: *. File versions stay in 1..MaxBlobId.
+CreateOnly == MaxBlobId + 1
+
 \* Uniform sentinel records (avoids comparing records with non-records in TLC)
 NoFile == [present |-> FALSE, key |-> 0, size |-> 0, version |-> 0]
 NoUpload == [active |-> FALSE, size |-> 0, partKey |-> 0]
@@ -66,7 +75,7 @@ IdleWorker == [
     pc          |-> "idle",
     path        |-> "NONE",
     size        |-> 0,
-    ifMatch     |-> 0,      \* 0 means unconditional (no If-Match); >0 means expected version
+    condition   |-> 0,      \* 0: none, >0: If-Match version, CreateOnly: If-None-Match: *
     blobKey     |-> 0,      \* Freshly allocated unique key for this operation
     resQuota    |-> 0,      \* reservation.quota
     resDisk     |-> 0,      \* reservation.disk_remaining
@@ -96,11 +105,12 @@ VARIABLES
     garbage,        \* SUBSET BlobIds (SQLite `garbage` table)
     nextBlobId,     \* 1..(MaxBlobId + 1): unique blob key allocator (db::id("b"))
     worker,         \* [Workers -> WorkerRecord]
+    pinned,         \* Immutable key of an active response or 0
     openError       \* Ghost flag: TRUE iff open_file ever observed a missing/garbage live blob
 
 vars == <<
     files, usedBytes, uploads, uploadReaders, uploadWriter,
-    storage, garbage, nextBlobId, worker, openError
+    storage, garbage, nextBlobId, worker, openError, pinned
 >>
 
 (* ------------------------------------------------------------------------- *)
@@ -134,9 +144,19 @@ TotalStored(St) ==
 DiskUsed(St, W) == TotalStored(St) + TotalStaged(W)
 DiskFree(St, W) == DiskTotal - DiskUsed(St, W)
 
-\* db::check_target If-Match check (db.rs:197-213)
-IfMatchOk(fileRec, ifMatch) ==
-    ifMatch = 0 \/ (fileRec.present /\ fileRec.version = ifMatch)
+\* Precondition::check (precondition.rs), called by db::check_target
+PreconditionOk(fileRec, cond) ==
+    CASE cond = 0          -> TRUE
+      [] cond = CreateOnly -> ~fileRec.present
+      [] OTHER             -> fileRec.present /\ fileRec.version = cond
+
+\* The condition a client sends: none, If-Match with the version it saw, or
+\* If-None-Match: * for a file it believes is new.
+WriteKinds == {"overwrite", "match", "create"}
+ConditionFor(kind, fileRec) ==
+    CASE kind = "match" /\ fileRec.present -> fileRec.version
+      [] kind = "create"                   -> CreateOnly
+      [] OTHER                             -> 0
 
 \* drive::check_disk (drive.rs:153-166)
 CheckDisk(free, reserved, requested) ==
@@ -156,6 +176,7 @@ Init ==
     /\ garbage = {}
     /\ nextBlobId = 1
     /\ worker = [w \in Workers |-> IdleWorker]
+    /\ pinned = 0
     /\ openError = FALSE
 
 (* ------------------------------------------------------------------------- *)
@@ -164,10 +185,10 @@ Init ==
 (* ------------------------------------------------------------------------- *)
 
 \* Step 1: Drive::reserve_file (under reservations mutex + db check_target)
-PutReserve(w, p, sz, useIfMatch) ==
+PutReserve(w, p, sz, kind) ==
     /\ worker[w].pc = "idle"
     /\ nextBlobId <= MaxBlobId
-    /\ LET ifM == IF useIfMatch /\ files[p].present THEN files[p].version ELSE 0
+    /\ LET cond == ConditionFor(kind, files[p])
            prev == CurrentFileSize(files, p)
            growth == Max(0, sz - prev)
            pending == PendingBytes(files, uploads, "NONE")
@@ -175,7 +196,7 @@ PutReserve(w, p, sz, useIfMatch) ==
            resD == ReservedDisk(worker, "NONE")
            free == DiskFree(storage, worker)
        IN
-       /\ IfMatchOk(files[p], ifM)
+       /\ PreconditionOk(files[p], cond)
        /\ usedBytes + pending + resQ + growth <= QuotaLimit
        /\ CheckDisk(free, resD, sz)
        /\ nextBlobId' = nextBlobId + 1
@@ -183,7 +204,7 @@ PutReserve(w, p, sz, useIfMatch) ==
               pc          |-> "put_reserved",
               path        |-> p,
               size        |-> sz,
-              ifMatch     |-> ifM,
+              condition   |-> cond,
               blobKey     |-> nextBlobId,
               resQuota    |-> growth,
               resDisk     |-> sz,
@@ -232,7 +253,7 @@ PutCommit(w) ==
     /\ LET p == worker[w].path
            sz == worker[w].size
            k == worker[w].blobKey
-           ifM == worker[w].ifMatch
+           cond == worker[w].condition
            resQ == ReservedQuota(worker, w)
            resD == ReservedDisk(worker, w)
            free == DiskFree(storage, worker)
@@ -243,7 +264,7 @@ PutCommit(w) ==
            nextFiles == [files EXCEPT ![p] = newFile]
            pendingAfter == PendingBytes(nextFiles, uploads, "NONE")
            diskOk == CheckDisk(free, resD, 0)
-           casOk == IfMatchOk(cur, ifM)
+           casOk == PreconditionOk(cur, cond)
            quotaOk == (BUG_MODE = "skip_commit_quota_recheck")
                       \/ (projected <= QuotaLimit /\ projected + pendingAfter + resQ <= QuotaLimit)
        IN
@@ -307,7 +328,7 @@ PutPartStart(w, p) ==
               pc          |-> "part_staged",
               path        |-> p,
               size        |-> sz,
-              ifMatch     |-> 0,
+              condition   |-> 0,
               blobKey     |-> nextBlobId,
               resQuota    |-> 0,
               resDisk     |-> 0,
@@ -343,7 +364,7 @@ PutPartCommit(w) ==
               /\ UNCHANGED <<files, usedBytes, uploads, uploadWriter, garbage, nextBlobId, openError>>
 
 \* Drive::complete Step 1: acquire upload_lock write guard + reserve_file(Some(id)) + stage from parts
-CompleteStart(w, p, useIfMatch) ==
+CompleteStart(w, p, kind) ==
     /\ worker[w].pc = "idle"
     /\ nextBlobId <= MaxBlobId
     /\ uploads[p].active
@@ -351,7 +372,7 @@ CompleteStart(w, p, useIfMatch) ==
     /\ uploadReaders[p] = 0
     /\ uploadWriter[p] = "NONE"
     /\ LET sz == uploads[p].size
-           ifM == IF useIfMatch /\ files[p].present THEN files[p].version ELSE 0
+           cond == ConditionFor(kind, files[p])
            prev == CurrentFileSize(files, p)
            growth == Max(0, sz - prev)
            pendingOther == PendingBytes(files, uploads, p)
@@ -359,7 +380,7 @@ CompleteStart(w, p, useIfMatch) ==
            resD == ReservedDisk(worker, "NONE")
            free == DiskFree(storage, worker)
        IN
-       /\ IfMatchOk(files[p], ifM)
+       /\ PreconditionOk(files[p], cond)
        /\ usedBytes + pendingOther + resQ + growth <= QuotaLimit
        /\ CheckDisk(free, resD, sz)
        /\ uploadWriter' = [uploadWriter EXCEPT ![p] = w]
@@ -370,7 +391,7 @@ CompleteStart(w, p, useIfMatch) ==
               pc          |-> "complete_staged",
               path        |-> p,
               size        |-> sz,
-              ifMatch     |-> ifM,
+              condition   |-> cond,
               blobKey     |-> nextBlobId,
               resQuota    |-> 0,
               resDisk     |-> 0,
@@ -393,13 +414,13 @@ CompletePublish(w) ==
        /\ UNCHANGED <<files, usedBytes, uploads, uploadReaders, uploadWriter,
                       garbage, nextBlobId, openError>>
 
-\* Drive::complete Step 3: commit_file (remove_upload + write_file + quota/disk/If-Match re-checks)
+\* Drive::complete Step 3: commit_file (remove_upload + write_file + quota/disk/precondition re-checks)
 CompleteCommit(w) ==
     /\ worker[w].pc = "complete_published"
     /\ LET p == worker[w].path
            sz == worker[w].size
            k == worker[w].blobKey
-           ifM == worker[w].ifMatch
+           cond == worker[w].condition
            resQ == ReservedQuota(worker, w)
            resD == ReservedDisk(worker, w)
            free == DiskFree(storage, worker)
@@ -412,7 +433,7 @@ CompleteCommit(w) ==
            nextUploads == [uploads EXCEPT ![p] = NoUpload]
            pendingAfter == PendingBytes(nextFiles, nextUploads, "NONE")
            diskOk == CheckDisk(free, resD, 0)
-           casOk == IfMatchOk(cur, ifM)
+           casOk == PreconditionOk(cur, cond)
            quotaOk == (BUG_MODE = "skip_commit_quota_recheck")
                       \/ (projected <= QuotaLimit /\ projected + pendingAfter + resQ <= QuotaLimit)
        IN
@@ -450,7 +471,8 @@ AbortUpload(p) ==
 (* Delete, OpenFile, BlobRollback, and CollectGarbage                        *)
 (* ------------------------------------------------------------------------- *)
 
-\* Drive::delete (drive.rs:515-552): under reservations mutex + SQLite tx
+\* Drive::delete (drive.rs:515-552): under reservations mutex + SQLite tx.
+\* A refused If-Match changes nothing, so it needs no separate step.
 DeleteFile(p) ==
     /\ files[p].present
     /\ LET cur == files[p]
@@ -466,6 +488,7 @@ OpenFile(p) ==
     /\ files[p].present
     /\ LET k == files[p].key
        IN
+       /\ pinned' = IF pinned = 0 THEN k ELSE pinned
        /\ openError' = (openError \/ storage[k] = 0 \/ k \in garbage)
        /\ UNCHANGED <<files, usedBytes, uploads, uploadReaders, uploadWriter,
                       storage, garbage, nextBlobId, worker>>
@@ -494,6 +517,7 @@ BlobRollbackEnqueueGarbage(w) ==
 \* Drive::collect_garbage (drive.rs:595-613): under garbage_lock (independent of reservations)
 CollectGarbageKey(k) ==
     /\ k \in garbage
+    /\ k /= pinned
     /\ storage' = [storage EXCEPT ![k] = 0]
     /\ garbage' = garbage \ {k}
     /\ UNCHANGED <<files, usedBytes, uploads, uploadReaders, uploadWriter,
@@ -510,28 +534,56 @@ IdleDone ==
 (* ------------------------------------------------------------------------- *)
 
 RollbackProgress(w) ==
-    BlobRollbackDirectDelete(w) \/ BlobRollbackEnqueueGarbage(w)
+    /\ UNCHANGED pinned
+    /\ (BlobRollbackDirectDelete(w) \/ BlobRollbackEnqueueGarbage(w))
 
-Next ==
-    \/ \E w \in Workers, p \in Paths, sz \in Sizes, im \in BOOLEAN : PutReserve(w, p, sz, im)
+CloseResponse ==
+    /\ pinned /= 0
+    /\ pinned' = 0
+    /\ UNCHANGED <<files, usedBytes, uploads, uploadReaders, uploadWriter,
+                   storage, garbage, nextBlobId, worker, openError>>
+
+\* Restart after interruption. The exclusive spool sweep drops staged bytes.
+\* Published rollback keys remain durable until metadata commits. Recovery
+\* transfers these intents to garbage and retains committed multipart parts.
+Recover ==
+    /\ \E w \in Workers : worker[w].pc /= "idle"
+    /\ garbage' = garbage \cup ({worker[w].rollbackKey : w \in Workers} \ {0})
+    /\ worker' = [w \in Workers |-> IdleWorker]
+    /\ uploadReaders' = [p \in Paths |-> 0]
+    /\ uploadWriter' = [p \in Paths |-> "NONE"]
+    /\ pinned' = 0
+    /\ UNCHANGED <<files, usedBytes, uploads, storage, nextBlobId, openError>>
+
+StorageStep ==
+    \/ \E w \in Workers, p \in Paths, sz \in Sizes, kind \in WriteKinds : PutReserve(w, p, sz, kind)
     \/ \E w \in Workers : PutStageOk(w) \/ PutStageAbort(w) \/ PutPublish(w) \/ PutCommit(w)
     \/ \E w \in Workers, p \in Paths, sz \in Sizes : InitUpload(w, p, sz)
     \/ \E w \in Workers, p \in Paths : PutPartStart(w, p)
     \/ \E w \in Workers : PutPartCommit(w)
-    \/ \E w \in Workers, p \in Paths, im \in BOOLEAN : CompleteStart(w, p, im)
+    \/ \E w \in Workers, p \in Paths, kind \in WriteKinds : CompleteStart(w, p, kind)
     \/ \E w \in Workers : CompletePublish(w) \/ CompleteCommit(w)
-    \/ \E p \in Paths : AbortUpload(p) \/ DeleteFile(p) \/ OpenFile(p)
+    \/ \E p \in Paths : AbortUpload(p) \/ DeleteFile(p)
     \/ \E w \in Workers : RollbackProgress(w)
     \/ \E k \in BlobIds : CollectGarbageKey(k)
     \/ IdleDone
 
+Next ==
+    \/ /\ UNCHANGED pinned
+       /\ StorageStep
+    \/ \E p \in Paths : OpenFile(p)
+    \/ CloseResponse
+    \/ Recover
+
 \* Weak fairness on GC and BlobRollback guarantees all retired/rolled-back blobs are reclaimed.
 CollectGarbageStep ==
-    \E k \in BlobIds : CollectGarbageKey(k)
+    /\ UNCHANGED pinned
+    /\ \E k \in BlobIds : CollectGarbageKey(k)
 
 Spec ==
     /\ Init
     /\ [][Next]_vars
+    /\ WF_vars(CloseResponse)
     /\ WF_vars(CollectGarbageStep)
     /\ \A w \in Workers : WF_vars(RollbackProgress(w))
 
@@ -556,6 +608,7 @@ TypeOK ==
     /\ garbage \subseteq BlobIds
     /\ nextBlobId \in 1..(MaxBlobId + 1)
     /\ \A w \in Workers : worker[w].pc \in WorkerPCs
+    /\ pinned \in 0..MaxBlobId
     /\ openError \in BOOLEAN
 
 \* Committed file bytes never exceed the configured storage quota.
@@ -576,6 +629,7 @@ DiskFloorRespected ==
 \* never encounters a missing or retired blob.
 NoDanglingLiveBlob ==
     /\ ~openError
+    /\ (pinned /= 0 => storage[pinned] > 0)
     /\ \A p \in Paths :
            files[p].present =>
                /\ files[p].key \in BlobIds

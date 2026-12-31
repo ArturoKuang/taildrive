@@ -5,7 +5,7 @@ use futures_util::Stream;
 pub use reqwest::Response;
 use reqwest::{
     Body, Method, StatusCode, Url,
-    header::{CONTENT_LENGTH, CONTENT_TYPE, IF_MATCH, IF_RANGE, RANGE},
+    header::{CONTENT_LENGTH, CONTENT_TYPE, IF_MATCH, IF_NONE_MATCH, IF_RANGE, RANGE},
 };
 use serde::de::DeserializeOwned;
 
@@ -84,6 +84,24 @@ pub struct TailDriveClient {
     complete_http: reqwest::Client,
     base: Url,
     bearer: Option<String>,
+}
+
+/// What must be at the path for an upload to commit. A lost race is `409 ERR_CONFLICT` and
+/// leaves the stored version untouched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteCondition<'a> {
+    /// Replace whatever is there.
+    Overwrite,
+    /// Replace only the version with this ETag.
+    IfMatch(&'a str),
+    /// Create the file. Never replace one.
+    CreateOnly,
+}
+
+impl<'a> From<Option<&'a str>> for WriteCondition<'a> {
+    fn from(if_match: Option<&'a str>) -> Self {
+        if_match.map_or(Self::Overwrite, Self::IfMatch)
+    }
 }
 
 pub struct UploadBody {
@@ -284,7 +302,7 @@ impl TailDriveClient {
         path: &str,
         body: UploadBody,
         mime: Option<&str>,
-        if_match: Option<&str>,
+        condition: impl Into<WriteCondition<'_>>,
     ) -> Result<UploadResponse, ClientError> {
         let mut request = self
             .bulk_request(Method::PUT, &["v1", "files"])
@@ -292,7 +310,7 @@ impl TailDriveClient {
         if let Some(mime) = mime {
             request = request.header(CONTENT_TYPE, mime);
         }
-        json(body.apply(conditional(request, if_match))).await
+        json(body.apply(conditional(request, condition.into()))).await
     }
 
     /// Returns response headers and a streaming body, including for a partial download.
@@ -345,6 +363,24 @@ impl TailDriveClient {
         .await
     }
 
+    /// Deletes a file or empty folder only while it is still the item the caller saw, given its
+    /// `id` and `etag` from a listing. Folders have no `etag`, so their `id` is the tag.
+    pub async fn delete_unchanged(
+        &self,
+        path: &str,
+        id: &str,
+        etag: Option<&str>,
+    ) -> Result<DeleteResponse, ClientError> {
+        let tag = etag.map_or_else(|| format!("\"{id}\""), str::to_owned);
+        json(
+            self.request(Method::DELETE, &["v1", "files"])
+                .header(CLIENT_CAPABILITIES_HEADER, SYNC_MODE_CAPABILITY)
+                .header(IF_MATCH, tag)
+                .query(&[("path", path), ("recursive", "false")]),
+        )
+        .await
+    }
+
     pub async fn create_folder(&self, path: &str) -> Result<FileItem, ClientError> {
         json(
             self.request(Method::POST, &["v1", "folders"])
@@ -389,7 +425,7 @@ impl TailDriveClient {
         &self,
         id: &str,
         sha256: &str,
-        if_match: Option<&str>,
+        condition: impl Into<WriteCondition<'_>>,
     ) -> Result<UploadResponse, ClientError> {
         let request = self
             .request_with(
@@ -398,7 +434,7 @@ impl TailDriveClient {
                 &["v1", "uploads", id, "complete"],
             )
             .header("x-content-sha256", sha256);
-        json(conditional(request, if_match)).await
+        json(conditional(request, condition.into())).await
     }
 
     pub async fn abort_upload(&self, id: &str) -> Result<(), ClientError> {
@@ -448,11 +484,12 @@ impl TailDriveClient {
 
 fn conditional(
     request: reqwest::RequestBuilder,
-    if_match: Option<&str>,
+    condition: WriteCondition<'_>,
 ) -> reqwest::RequestBuilder {
-    match if_match {
-        Some(etag) => request.header(IF_MATCH, etag),
-        None => request,
+    match condition {
+        WriteCondition::Overwrite => request,
+        WriteCondition::IfMatch(etag) => request.header(IF_MATCH, etag),
+        WriteCondition::CreateOnly => request.header(IF_NONE_MATCH, "*"),
     }
 }
 

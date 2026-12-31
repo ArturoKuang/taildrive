@@ -4,7 +4,10 @@ use taildrive_core::{
     path::DrivePath,
 };
 
-use crate::{db, error::ApiResult};
+use crate::{
+    db,
+    error::{ApiError, ApiResult},
+};
 
 pub(crate) fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
     let mut stmt = conn.prepare("PRAGMA table_info(files)")?;
@@ -92,9 +95,26 @@ pub(crate) fn populate_folder_stats(
     Ok(())
 }
 
+/// Check the current tree in the same transaction that removes it.
+pub(crate) fn check_delete(
+    tx: &rusqlite::Transaction<'_>,
+    path: &DrivePath,
+    recursive: bool,
+    sync_mode_aware: bool,
+) -> ApiResult<()> {
+    if !sync_mode_aware && touches_online_only(tx, path, recursive)? {
+        return Err(ApiError::new(
+            axum::http::StatusCode::CONFLICT,
+            "ERR_CLIENT_OUTDATED",
+            "this file or folder is online-only; update TailDrive before deleting it",
+        ));
+    }
+    Ok(())
+}
+
 /// Returns `true` if `path` itself is effectively `online_only` or (when `recursive`)
 /// any descendant inside `path` is explicitly marked `online_only`.
-pub(crate) fn touches_online_only(
+fn touches_online_only(
     conn: &Connection,
     path: &DrivePath,
     recursive: bool,

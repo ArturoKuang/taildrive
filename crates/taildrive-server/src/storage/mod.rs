@@ -92,6 +92,7 @@ pub trait StorageBackend: Send + Sync + 'static {
 }
 
 pub(crate) struct Spool {
+    _lock: std::fs::File,
     dir: PathBuf,
     tasks: TaskTracker,
 }
@@ -102,8 +103,34 @@ pub(crate) struct StagedFile {
 }
 
 impl Spool {
-    pub(crate) fn new(dir: PathBuf, tasks: TaskTracker) -> Self {
-        Self { dir, tasks }
+    pub(crate) async fn open(data_dir: PathBuf, tasks: TaskTracker) -> io::Result<Self> {
+        tokio::task::spawn_blocking(move || {
+            let dir = data_dir.join("tmp");
+            std::fs::create_dir_all(&dir)?;
+            // An overlapping startup must never remove another server's active writes.
+            let lock = std::fs::File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(data_dir.join("spool.lock"))?;
+            lock.try_lock().map_err(io::Error::from)?;
+            for entry in std::fs::read_dir(&dir)? {
+                let entry = entry?;
+                // NamedTempFile's default names. Committed parts live in blob
+                // storage and Reader has a separate resumable upload directory.
+                let name = entry.file_name();
+                if let Some(suffix) = name.to_str().and_then(|s| s.strip_prefix(".tmp"))
+                    && suffix.len() == 6
+                    && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+                    && entry.file_type()?.is_file()
+                {
+                    std::fs::remove_file(entry.path())?;
+                }
+            }
+            Ok(Self { dir, tasks, _lock: lock })
+        })
+        .await?
     }
 
     pub(crate) async fn stage(

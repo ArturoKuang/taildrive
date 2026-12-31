@@ -944,3 +944,106 @@ async fn word_id_fixture_ids_push_over_http_including_internal_tab() {
     }
     srv.stop().await;
 }
+
+#[tokio::test]
+async fn distinct_large_numbers_advance_reader_version() {
+    let srv = fresh().await;
+    let cred = srv.pair("reader", "macos").await;
+    let book = fp(b"sample");
+    srv.register(&cred, b"sample", None, "pdf").await;
+    let initial = json!({"extras": {"index": 9_007_199_254_740_993_u64}});
+    let updated = json!({"extras": {"index": 9_007_199_254_740_992.0}});
+    let first = srv.one(&cred, "batch1", change("c1", &book, "note", "n", 0, initial)).await;
+    assert_eq!(first["version"], 1);
+    let second = srv.one(&cred, "batch2", change("c2", &book, "note", "n", 1, updated)).await;
+    assert_eq!(second["status"], "applied");
+    assert_eq!(second["version"], 2);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn stale_range_from_zero_preserves_reader_progress() {
+    let srv = fresh().await;
+    let cred = srv.pair("reader", "macos").await;
+    let book = b"abcdef";
+    let hex = sha(book);
+    let first = put(&srv, &cred, &hex, book[..4].to_vec(), Some("bytes 0-3/6".into())).await;
+    assert_eq!(first.status(), StatusCode::ACCEPTED);
+    let stale = put(&srv, &cred, &hex, vec![b'a'], Some("bytes 0-0/6".into())).await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert_eq!(stale.headers()["upload-offset"], "4");
+    let done = put(&srv, &cred, &hex, book[4..].to_vec(), Some("bytes 4-5/6".into())).await;
+    assert_eq!(done.status(), StatusCode::CREATED);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn reader_recovery_retries_valid_bytes_after_publish_error() {
+    let srv = fresh().await;
+    let cred = srv.pair("reader", "macos").await;
+    let data = b"book";
+    let hex = sha(data);
+    let dest = srv.dir.path().join("blobs/reader/sha256").join(&hex);
+    // A directory occupying the destination simulates a backend failure.
+    std::fs::create_dir_all(&dest).unwrap();
+    assert_eq!(put(&srv, &cred, &hex, data.to_vec(), None).await.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let srv = start(srv.stop().await, |_| {}).await;
+    assert!(srv.app.state.reader.blobs.part_exists(&hex).await);
+    std::fs::remove_dir(&dest).unwrap();
+    let srv = start(srv.stop().await, |_| {}).await;
+    assert_eq!(head(&srv, &cred, &hex).await.0, StatusCode::OK);
+    assert_eq!(std::fs::read(dest).unwrap(), data);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn reader_recovers_local_publication_before_metadata_commit() {
+    let srv = fresh().await;
+    let cred = srv.pair("reader", "macos").await;
+    let data = b"book";
+    let hex = sha(data);
+    let conn = rusqlite::Connection::open(srv.dir.path().join("reader.db")).unwrap();
+    conn.execute_batch("CREATE TRIGGER fail BEFORE INSERT ON blobs BEGIN SELECT RAISE(ABORT,'injected'); END").unwrap();
+    assert_eq!(put(&srv, &cred, &hex, data.to_vec(), None).await.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!srv.app.state.reader.blobs.part_exists(&hex).await);
+    assert_eq!(std::fs::read(srv.dir.path().join("blobs/reader/sha256").join(&hex)).unwrap(), data);
+    conn.execute_batch("DROP TRIGGER fail").unwrap();
+    drop(conn);
+    let srv = start(srv.stop().await, |_| {}).await;
+    assert_eq!(head(&srv, &cred, &hex).await.0, StatusCode::OK);
+    let conn = rusqlite::Connection::open(srv.dir.path().join("reader.db")).unwrap();
+    assert_eq!(super::store::blob_bytes_total(&conn).unwrap(), 4);
+    assert!(super::store::uploads(&conn).unwrap().is_empty());
+    // A legacy commit could leave the upload row behind. Even an expired
+    // duplicate must never cause the already committed bytes to be removed.
+    super::store::start_upload(&conn, &hex, 4, time::OffsetDateTime::UNIX_EPOCH).unwrap();
+    drop(conn);
+    let srv = start(srv.stop().await, |_| {}).await;
+    assert_eq!(std::fs::read(srv.dir.path().join("blobs/reader/sha256").join(&hex)).unwrap(), data);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn concurrent_reader_books_reserve_capacity_until_commit() {
+    let srv = start(tempfile::tempdir().unwrap(), |c| c.reader_book_quota_bytes = Some(10)).await;
+    let cred = srv.pair("reader", "macos").await;
+    let first = sha(b"123456");
+    let mut stream = tokio::net::TcpStream::connect(srv.addr).await.unwrap();
+    let request = format!(
+        "PUT /v1/reader/v1/blobs/{first} HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer {cred}\r\nContent-Length: 6\r\n\r\n12345"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    wait_offset(&srv, &cred, &first, 5).await;
+    let second = put(&srv, &cred, &sha(b"abcdef"), b"abcdef".to_vec(), None).await;
+    assert_eq!(second.status(), StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(second.json::<Value>().await.unwrap()["error"]["code"], "quota_exceeded");
+    assert_eq!(srv.push(&cred, "still-syncing", vec![]).await.0, StatusCode::OK);
+    stream.write_all(b"6").await.unwrap();
+    use tokio::io::AsyncReadExt;
+    let mut status = [0; 12];
+    stream.read_exact(&mut status).await.unwrap();
+    assert_eq!(&status, b"HTTP/1.1 201");
+    drop(stream);
+    assert_eq!(put(&srv, &cred, &sha(b"abcd"), b"abcd".to_vec(), None).await.status(), StatusCode::CREATED);
+    srv.stop().await;
+}

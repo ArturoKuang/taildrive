@@ -243,12 +243,7 @@ async fn authentication_uses_the_real_tcp_peer() {
     }
     let (remote, forged) = connected.expect("no reachable non-loopback IPv4 interface");
     assert_error(forged, StatusCode::UNAUTHORIZED, "ERR_UNAUTHORIZED").await;
-    let authorized = remote
-        .get(&url)
-        .bearer_auth(TOKEN)
-        .send()
-        .await
-        .unwrap();
+    let authorized = remote.get(&url).bearer_auth(TOKEN).send().await.unwrap();
     assert_eq!(authorized.status(), StatusCode::OK);
     server.stop().await;
 }
@@ -624,6 +619,9 @@ struct DelayedStorage {
     measured_free: AtomicU64,
     publishes: AtomicUsize,
     disk_calls: AtomicUsize,
+    pause_disk: std::sync::atomic::AtomicBool,
+    disk_entered: Notify,
+    release_disk: Notify,
     publish_entered: Notify,
     block_publish: bool,
     release_publish: Notify,
@@ -637,6 +635,9 @@ impl DelayedStorage {
             measured_free: AtomicU64::new(free),
             publishes: AtomicUsize::new(0),
             disk_calls: AtomicUsize::new(0),
+            pause_disk: std::sync::atomic::AtomicBool::new(false),
+            disk_entered: Notify::new(),
+            release_disk: Notify::new(),
             publish_entered: Notify::new(),
             block_publish,
             release_publish: Notify::new(),
@@ -673,6 +674,10 @@ impl StorageBackend for DelayedStorage {
 
     async fn disk_free_bytes(&self) -> Result<Option<u64>, StorageError> {
         self.disk_calls.fetch_add(1, Ordering::SeqCst);
+        if self.pause_disk.swap(false, Ordering::SeqCst) {
+            self.disk_entered.notify_one();
+            self.release_disk.notified().await;
+        }
         sleep(Duration::from_millis(25)).await;
         Ok(Some(self.measured_free.load(Ordering::SeqCst)))
     }
@@ -1765,6 +1770,7 @@ async fn thumbnail_endpoint_generates_caches_and_rejects_non_media() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["cache-control"], "private, no-cache");
     assert_eq!(
         resp.headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -1788,6 +1794,7 @@ async fn thumbnail_endpoint_generates_caches_and_rejects_non_media() {
         .await
         .unwrap();
     assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(cached.headers()["cache-control"], "private, no-cache");
 
     let unsupported = server
         .http
@@ -2257,5 +2264,340 @@ async fn health_change_seq_and_tree_endpoint_track_mutations_and_pagination() {
     let h2 = client.health().await.unwrap();
     assert!(h2.change_seq.unwrap() > seq1);
 
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn legacy_delete_rechecks_online_only_after_storage_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = DelayedStorage::new(&dir, 10000, false).await;
+    let server = Server::start(config(&dir, 10000), Some(storage.clone())).await;
+    let client = server.typed();
+    put(&client, "album/image", b"photo").await;
+    storage.pause_disk.store(true, Ordering::SeqCst);
+    let delete = server
+        .http
+        .delete(server.url("/v1/files?path=album&recursive=true"))
+        .bearer_auth(TOKEN);
+    let task = tokio::spawn(delete.send());
+    timeout(Duration::from_secs(5), storage.disk_entered.notified())
+        .await
+        .unwrap();
+    client
+        .set_sync_mode("album/image", SyncMode::OnlineOnly)
+        .await
+        .unwrap();
+    storage.release_disk.notify_one();
+    let result = task.await.unwrap().unwrap();
+    assert_error(result, StatusCode::CONFLICT, "ERR_CLIENT_OUTDATED").await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn restart_reclaims_abandoned_spool_files_only() {
+    let dir = TempDir::new().unwrap();
+    let spool = dir.path().join("tmp");
+    std::fs::create_dir(&spool).unwrap();
+    let abandoned = tempfile::NamedTempFile::new_in(&spool)
+        .unwrap()
+        .into_temp_path()
+        .keep()
+        .unwrap();
+    std::fs::write(&abandoned, b"interrupted upload").unwrap();
+    let unrelated = spool.join("unrelated");
+    std::fs::write(&unrelated, b"keep").unwrap();
+    let server = Server::start(config(&dir, 1000), None).await;
+    assert!(!abandoned.exists());
+    assert!(unrelated.exists());
+    assert!(
+        App::new(config(&dir, 1000)).await.is_err(),
+        "must not sweep an active spool"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn restart_reclaims_objects_published_before_metadata_commit() {
+    let dir = TempDir::new().unwrap();
+    let storage = DelayedStorage::new(&dir, 10000, true).await;
+    let server = Server::start(config(&dir, 10000), Some(storage.clone())).await;
+    let client = server.typed();
+    let upload = tokio::spawn(async move { put(&client, "sample", b"xyz").await });
+    timeout(Duration::from_secs(5), storage.publish_entered.notified())
+        .await
+        .unwrap();
+
+    // Snapshot persistent state while publish is blocked. The restarted copy has
+    // no in-memory rollback guard, as after abrupt process termination.
+    let snapshot = TempDir::new().unwrap();
+    let conn = rusqlite::Connection::open(dir.path().join("taildrive.db")).unwrap();
+    conn.execute(
+        "VACUUM INTO ?1",
+        [snapshot.path().join("taildrive.db").to_str().unwrap()],
+    )
+    .unwrap();
+    for blob in files(&dir.path().join("blobs")) {
+        let dest = snapshot.path().join(blob.strip_prefix(dir.path()).unwrap());
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::copy(blob, dest).unwrap();
+    }
+    storage.release_publish.notify_one();
+    upload.await.unwrap();
+    server.stop().await;
+    let committed = Server::start(config(&dir, 10000), None).await;
+    assert_eq!(files(&dir.path().join("blobs")).len(), 1);
+    committed.stop().await;
+    let recovered = Server::start(config(&snapshot, 10000), None).await;
+    assert!(files(&snapshot.path().join("blobs")).is_empty());
+    recovered.stop().await;
+}
+
+#[tokio::test]
+async fn active_media_stream_survives_overwrite_and_releases_blob() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = config(&dir, 40 * 1024 * 1024);
+    cfg.stream_cache_bytes = 4 * 1024 * 1024;
+    let server = Server::start(cfg, None).await;
+    let client = server.typed();
+    let video = Bytes::from(vec![7; 32 * 1024 * 1024]);
+    client
+        .put_file(
+            "video.mp4",
+            UploadBody::from_bytes(video.clone()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let url = server.url("/v1/files/content?path=video.mp4");
+    let mut response = server
+        .http
+        .get(&url)
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    let first = response.chunk().await.unwrap().unwrap();
+    let share = client
+        .create_share(&CreateShareRequest {
+            path: "video.mp4".to_owned(),
+            expires_in_seconds: 60,
+        })
+        .await
+        .unwrap();
+    let shared = server.http.get(server.url(&share.url)).send().await.unwrap();
+    assert_eq!(shared.status(), StatusCode::OK);
+    put(&client, "video.mp4", b"replacement").await;
+    let current = server
+        .http
+        .get(&url)
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(current.bytes().await.unwrap(), &b"replacement"[..]);
+    assert_eq!(first, video.slice(..first.len()));
+    assert_eq!(response.bytes().await.unwrap(), video.slice(first.len()..));
+    assert_eq!(files(&dir.path().join("blobs")).len(), 2);
+    drop(shared); // A cancelled public GET must release the remaining lease too.
+    until(|| files(&dir.path().join("blobs")).len() == 1).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn reader_book_admission_observes_inflight_drive_disk_reservations() {
+    let dir = TempDir::new().unwrap();
+    let storage = DelayedStorage::new(&dir, 10, false).await;
+    let server = Server::start(config(&dir, 100), Some(storage)).await;
+    let pair = server
+        .http
+        .post(server.url("/v1/reader/v1/pairing/tokens"))
+        .bearer_auth(TOKEN)
+        .json(&serde_json::json!({"kind": "mac"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    let device = server.http.post(server.url("/v1/reader/v1/pairing/redeem"))
+        .json(&serde_json::json!({"token":pair["token"],"deviceId":"reader","platform":"macos","name":"test"}))
+        .send().await.unwrap().json::<serde_json::Value>().await.unwrap();
+    let mut socket = TcpStream::connect(server.addr).await.unwrap();
+    let headers = format!(
+        "PUT /v1/files?path=pending HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: 8\r\nX-Content-SHA256: {}\r\n\r\nx",
+        sha256_hex(b"xxxxxxxx")
+    );
+    socket.write_all(headers.as_bytes()).await.unwrap();
+    until(|| !files(&dir.path().join("tmp")).is_empty()).await;
+    let book = server
+        .http
+        .put(server.url(&format!("/v1/reader/v1/blobs/{}", sha256_hex(b"book"))))
+        .bearer_auth(device["credential"].as_str().unwrap())
+        .body("book")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(book.status(), StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(
+        book.json::<serde_json::Value>().await.unwrap()["error"]["code"],
+        "disk_full"
+    );
+    drop(socket);
+    server.stop().await;
+}
+
+async fn read(client: &TailDriveClient, path: &str) -> Bytes {
+    let response = client.download(path, None).await.unwrap();
+    response.bytes().await.unwrap()
+}
+
+fn delete_if_match(server: &Server, path: &str, tag: &str) -> reqwest::RequestBuilder {
+    server
+        .http
+        .delete(server.url("/v1/files"))
+        .bearer_auth(TOKEN)
+        .query(&[("path", path)])
+        .header("if-match", tag)
+}
+
+fn create_only(server: &Server, path: &str, body: Bytes) -> reqwest::RequestBuilder {
+    server
+        .http
+        .put(server.url("/v1/files"))
+        .bearer_auth(TOKEN)
+        .query(&[("path", path)])
+        .header("if-none-match", "*")
+        .header("x-content-sha256", sha256_hex(&body))
+        .body(body)
+}
+
+/// One device deletes the version it last saw while another uploads a new one.
+#[tokio::test]
+async fn conditional_delete_keeps_a_version_the_deleter_never_saw() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(config(&dir, 1000), None).await;
+    let client = server.typed();
+    let seen = put(&client, "note.md", b"v1").await.item.etag.unwrap();
+    let newer = put(&client, "note.md", b"v2 from another device").await;
+
+    let lost = delete_if_match(&server, "note.md", &seen)
+        .send()
+        .await
+        .unwrap();
+    let error = assert_error(lost, StatusCode::CONFLICT, "ERR_CONFLICT").await;
+    assert_eq!(
+        error.error.details["current_etag"].as_str(),
+        newer.item.etag.as_deref()
+    );
+    assert!(!error.error.retryable);
+    assert_eq!(read(&client, "note.md").await, "v2 from another device");
+
+    let current = newer.item.etag.unwrap();
+    let done = delete_if_match(&server, "note.md", &current)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(done.status(), StatusCode::OK);
+    let gone = delete_if_match(&server, "note.md", &current)
+        .send()
+        .await
+        .unwrap();
+    assert_error(gone, StatusCode::NOT_FOUND, "ERR_NOT_FOUND").await;
+
+    // Clients that predate the header keep their unconditional delete.
+    put(&client, "legacy.md", b"v1").await;
+    client.delete_file("legacy.md", false).await.unwrap();
+    server.stop().await;
+}
+
+/// `recursive=false` protects a folder's children, not a file that took the folder's place.
+#[tokio::test]
+async fn conditional_folder_delete_keeps_the_file_that_replaced_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(config(&dir, 1000), None).await;
+    let client = server.typed();
+    let seen = client.create_folder("Notes").await.unwrap();
+    client.delete_file("Notes", false).await.unwrap();
+    put(&client, "Notes", b"now a file").await;
+
+    let lost = delete_if_match(&server, "Notes", &seen.id)
+        .send()
+        .await
+        .unwrap();
+    assert_error(lost, StatusCode::CONFLICT, "ERR_CONFLICT").await;
+    assert_eq!(read(&client, "Notes").await, "now a file");
+
+    let folder = client.create_folder("Empty").await.unwrap();
+    let done = delete_if_match(&server, "Empty", &folder.id)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(done.status(), StatusCode::OK);
+    server.stop().await;
+}
+
+/// Every device believes the path is free. Exactly one may create it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_only_uploads_have_one_winner_and_never_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(config(&dir, 100_000), None).await;
+    let client = server.typed();
+    let barrier = Barrier::new(8);
+    let results = join_all((0..8).map(|index| {
+        let (server, barrier) = (&server, &barrier);
+        async move {
+            let body = Bytes::from(format!("device {index}"));
+            barrier.wait().await;
+            let response = create_only(server, "new.md", body.clone())
+                .send()
+                .await
+                .unwrap();
+            (response, body)
+        }
+    }))
+    .await;
+    let mut winners = Vec::new();
+    for (response, body) in results {
+        if response.status() == StatusCode::CREATED {
+            winners.push(body);
+        } else {
+            assert_error(response, StatusCode::CONFLICT, "ERR_CONFLICT").await;
+        }
+    }
+    assert_eq!(winners.len(), 1);
+    assert_eq!(read(&client, "new.md").await, winners[0]);
+    let stored = client.list_files("", None, None).await.unwrap().items;
+    assert_eq!(stored[0].version, 1);
+
+    // A multipart upload finds out when it completes.
+    let body = Bytes::from_static(b"multipart loser");
+    let session = client
+        .init_upload(&InitUploadRequest {
+            path: "new.md".to_owned(),
+            size_bytes: body.len() as u64,
+            mime: None,
+            part_size: None,
+        })
+        .await
+        .unwrap();
+    client
+        .put_part(&session.upload_id, 1, UploadBody::from_bytes(body.clone()))
+        .await
+        .unwrap();
+    let complete = server
+        .http
+        .post(server.url(&format!("/v1/uploads/{}/complete", session.upload_id)))
+        .bearer_auth(TOKEN)
+        .header("if-none-match", "*")
+        .header("x-content-sha256", sha256_hex(&body))
+        .send()
+        .await
+        .unwrap();
+    assert_error(complete, StatusCode::CONFLICT, "ERR_CONFLICT").await;
+    assert_eq!(read(&client, "new.md").await, winners[0]);
+    client.abort_upload(&session.upload_id).await.unwrap();
+    until(|| files(&dir.path().join("blobs")).len() == 1).await;
+    assert!(files(&dir.path().join("tmp")).is_empty());
     server.stop().await;
 }
