@@ -46,6 +46,55 @@ extension TailDriveSyncKitTests {
         } }
     }
 
+    func testEvictedFilesGetTheirPermissionsBack() throws {
+        try withUmasks { _ in try withRig { rig in
+            try rig.seed("cam/a.txt", "photo a", onlineOnly: "cam")
+            let worker = try rig.worker()
+            try worker.sync { _ in }
+            let expected = ["private.txt": 0o600, "run.sh": 0o755, "moved.txt": 0o600, "updated.txt": 0o600]
+            for (name, permissions) in expected {
+                let file = rig.folder.appendingPathComponent("cam/\(name)")
+                try Data(name.utf8).write(to: file)
+                try chmod(permissions, file)
+            }
+            try cycles(worker)
+            for name in expected.keys {
+                let stub = rig.stub("cam/\(name)")
+                XCTAssertNotNil(PlaceholderStub.read(from: stub), name)
+                // The placeholder can carry a preview of the content.
+                if name != "run.sh" { XCTAssertEqual(try mode(stub), 0o600, name) }
+            }
+            try FileManager.default.moveItem(at: rig.stub("cam/moved.txt"), to: rig.stub("cam/new name.txt"))
+            try rig.put("cam/updated.txt", "v2", replacing: rig.etag("cam/updated.txt"))
+            try cycles(worker)
+            for (name, permissions) in expected {
+                let path = name == "moved.txt" ? "cam/new name.txt" : "cam/\(name)"
+                XCTAssertEqual(try mode(worker.hydrate(path: path) { _ in }), permissions, name)
+            }
+        } }
+    }
+
+    func testOldPlaceholdersWithoutPermissionsOpenAsPrivateFiles() throws {
+        try withUmasks { _ in try withRig { rig in
+            try rig.seed("cam/a.txt", "photo a", onlineOnly: "cam")
+            let worker = try rig.worker()
+            try worker.sync { _ in }
+            let stub = rig.stub("cam/a.txt")
+            let data = try XCTUnwrap(FinderDecoration.readDataXattr(PlaceholderStub.xattrName, at: stub))
+            var json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            json["permissions"] = nil
+            try FinderDecoration.writeDataXattr(
+                JSONSerialization.data(withJSONObject: json), name: PlaceholderStub.xattrName, at: stub
+            )
+            // Rewriting the placeholder must not turn "unknown" into "public".
+            try rig.put("cam/a.txt", "v2", replacing: rig.etag("cam/a.txt"))
+            try cycles(worker)
+            let file = try worker.hydrate(path: "cam/a.txt") { _ in }
+            XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "v2")
+            XCTAssertEqual(try mode(file), 0o600)
+        } }
+    }
+
     func testSwappedPlaceholdersGetTheDefaultPermissions() throws {
         try withUmasks { expected in try withRig { rig in
             let files = FileManager.default

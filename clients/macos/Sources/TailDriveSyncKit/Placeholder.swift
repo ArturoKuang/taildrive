@@ -29,6 +29,12 @@ public struct PlaceholderStub: Codable, Equatable, Sendable {
     public let server: String
     public let downloadURL: String
     public let webURL: String
+    /// The octal mode of the file this stands for, or `newFilePermissions`. Nil if unknown, because
+    /// an older version wrote the placeholder.
+    public let permissions: String?
+
+    /// For a file that has only existed in the cloud: whatever a new file gets when it is opened.
+    static let newFilePermissions = "default"
 
     enum CodingKeys: String, CodingKey {
         case version
@@ -43,9 +49,10 @@ public struct PlaceholderStub: Codable, Equatable, Sendable {
         case server
         case downloadURL = "download_url"
         case webURL = "web_url"
+        case permissions
     }
 
-    public init?(item: FileItem, server: URL) {
+    public init?(item: FileItem, server: URL, permissions: String? = nil) {
         guard item.kind == .file, let sha256 = item.sha256, Self.isValidSha256(sha256) else {
             return nil
         }
@@ -65,6 +72,7 @@ public struct PlaceholderStub: Codable, Equatable, Sendable {
         self.server = server.absoluteString
         self.downloadURL = components?.url?.absoluteString ?? server.absoluteString
         self.webURL = server.absoluteString
+        self.permissions = permissions
     }
 
     public static func isPlaceholderName(_ name: String) -> Bool {
@@ -164,6 +172,10 @@ public struct PlaceholderStub: Codable, Equatable, Sendable {
         // and store the stub payload inside the extended attribute.
         try Data().write(to: staged, options: .atomic)
         try FinderDecoration.writeDataXattr(data, name: xattrName, at: staged)
+        if let mode = stub.permissions.flatMap({ mode_t($0, radix: 8) }) {
+            // The preview must not be readable by more people than the file. The app must be able to add it.
+            _ = chmod(staged.path, mode & 0o666 | 0o600)
+        }
         var rv = URLResourceValues()
         rv.hasHiddenExtension = true
         var mutableStaged = staged

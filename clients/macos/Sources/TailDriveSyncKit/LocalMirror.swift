@@ -576,14 +576,16 @@ struct LocalMirror {
     /// Rewrites a moved placeholder in place once its content is stored under `item.path`.
     func adopt(_ moved: MovedPlaceholder, as item: FileItem, server: URL) throws {
         let url = try confirmedURL(of: moved, at: item.path)
-        guard let stub = PlaceholderStub(item: item, server: server) else { throw SyncError.changed(item.path) }
+        guard let stub = PlaceholderStub(
+            item: item, server: server, permissions: moved.stub.permissions
+        ) else { throw SyncError.changed(item.path) }
         try PlaceholderStub.write(stub, to: url)
     }
 
     /// Replaces a moved placeholder with its downloaded content.
     func materialize(_ moved: MovedPlaceholder, from staged: URL, at path: String) throws {
         let stubURL = try confirmedURL(of: moved, at: path)
-        Self.setPermissions(of: staged, replacing: nil)
+        Self.setPermissions(moved.stub.permissions, of: staged)
         try files.moveItem(at: staged, to: destination(for: path))
         try files.removeItem(at: stubURL)
     }
@@ -628,23 +630,39 @@ struct LocalMirror {
         throw SyncError.message("Could not find an available conflict name for \(path).")
     }
 
-    /// Downloads arrive with mode 0600. Gives one the permissions of the file it replaces, or those of
-    /// any new file. Best effort, because some volumes have no permissions.
-    private static func setPermissions(of staged: URL, replacing existing: URL?) {
-        var status = stat()
-        if let existing {
-            guard lstat(existing.path, &status) == 0 else { return }
-        } else {
-            // Creating a file is the only way to learn the umask without changing it for every thread.
-            let probe = staged.path + ".mode"
-            let descriptor = open(probe, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o666)
-            guard descriptor >= 0 else { return }
-            defer {
-                close(descriptor)
-                unlink(probe)
-            }
-            guard fstat(descriptor, &status) == 0 else { return }
+    /// The permissions to keep for the item at `url`, in the form a placeholder records them.
+    private func permissions(at url: URL, expected: LocalEntry?, path: String) -> String? {
+        switch expected?.materialization {
+        case nil:
+            return PlaceholderStub.newFilePermissions
+        case .full:
+            return (try? Self.status(url.path)).map { String($0.st_mode & 0o777, radix: 8) }
+        case .placeholder:
+            return PlaceholderStub.read(
+                from: PlaceholderStub.placeholderURL(for: url), expectedPath: path
+            )?.permissions
         }
+    }
+
+    /// Downloads arrive with mode 0600, and stay that way if the right permissions are unknown: the
+    /// file may have been private before an older version replaced it with a placeholder.
+    /// Best effort, because some volumes have no permissions.
+    private static func setPermissions(_ permissions: String?, of staged: URL) {
+        guard let permissions else { return }
+        if permissions != PlaceholderStub.newFilePermissions {
+            if let mode = mode_t(permissions, radix: 8) { _ = chmod(staged.path, mode & 0o777) }
+            return
+        }
+        // Creating a file is the only way to learn the umask without changing it for every thread.
+        let probe = staged.path + ".mode"
+        let descriptor = open(probe, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o666)
+        guard descriptor >= 0 else { return }
+        defer {
+            close(descriptor)
+            unlink(probe)
+        }
+        var status = stat()
+        guard fstat(descriptor, &status) == 0 else { return }
         _ = chmod(staged.path, status.st_mode & 0o777)
     }
 
@@ -652,7 +670,7 @@ struct LocalMirror {
         let destination = try destination(for: path)
         try validate(destination, expected: expected, path: path)
         let hadRealFile = expected?.materialization == .full
-        Self.setPermissions(of: staged, replacing: hadRealFile ? destination : nil)
+        Self.setPermissions(permissions(at: destination, expected: expected, path: path), of: staged)
         if !hadRealFile {
             try files.moveItem(at: staged, to: destination)
         } else if rename(staged.path, destination.path) != 0 {
@@ -669,11 +687,13 @@ struct LocalMirror {
     /// SHA-256 against `item.sha256` right before removing the offline copy so
     /// unbacked-up local edits are NEVER lost.
     func writePlaceholder(for item: FileItem, server: URL, expected: LocalEntry?) throws {
-        guard let stub = PlaceholderStub(item: item, server: server) else {
-            throw SyncError.changed(item.path)
-        }
         let target = try destination(for: item.path)
         try validate(target, expected: expected, path: item.path)
+        guard let stub = PlaceholderStub(
+            item: item, server: server, permissions: permissions(at: target, expected: expected, path: item.path)
+        ) else {
+            throw SyncError.changed(item.path)
+        }
         let stubURL = try placeholderDestination(for: item.path)
         // On a case-insensitive volume this may be the placeholder of `A.txt` when writing `a.txt`.
         // Replacing it would look like a local deletion of the other file.
