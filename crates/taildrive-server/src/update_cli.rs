@@ -289,7 +289,7 @@ async fn run_update(options: UpdateOptions) -> Result<(), BoxError> {
     }
     let smoke_version = String::from_utf8_lossy(&smoke.stdout).trim().to_owned();
 
-    atomic_replace_binary(&staged_binary, &target_exe)?;
+    install_server_binaries(&staged_binary, &target_exe)?;
     println!("Installed {} -> {}", smoke_version, target_exe.display());
 
     let staged_web = extract_dir.join("web-dist");
@@ -329,6 +329,14 @@ fn set_executable_permissions(path: &Path) -> io::Result<()> {
 #[cfg(not(unix))]
 fn set_executable_permissions(_path: &Path) -> io::Result<()> {
     Ok(())
+}
+
+fn install_server_binaries(staged_binary: &Path, target_exe: &Path) -> io::Result<()> {
+    let helper = staged_binary.with_file_name("taildrive-media-thumb");
+    if helper.is_file() {
+        atomic_replace_binary(&helper, &target_exe.with_file_name("taildrive-media-thumb"))?;
+    }
+    atomic_replace_binary(staged_binary, target_exe)
 }
 
 pub(crate) fn atomic_replace_binary(staged_binary: &Path, target_exe: &Path) -> io::Result<()> {
@@ -449,6 +457,24 @@ mod tests {
         assert_eq!(parsed.tag.as_deref(), Some("main-12"));
         assert_eq!(parsed.web_dir, Some(PathBuf::from("/tmp/web")));
         assert_eq!(parsed.launchd_label, "com.example.td");
+    }
+
+    #[test]
+    fn update_installs_optional_media_helper() {
+        let root = TempDir::new().unwrap();
+        let staged = root.path().join("extracted");
+        fs::create_dir(&staged).unwrap();
+        let binary = staged.join("taildrive-server");
+        let target = root.path().join("taildrive-server");
+        let helper = root.path().join("taildrive-media-thumb");
+        fs::write(&binary, b"server").unwrap();
+        install_server_binaries(&binary, &target).unwrap();
+        assert!(!helper.exists());
+
+        fs::write(&helper, b"old").unwrap();
+        fs::write(staged.join("taildrive-media-thumb"), b"new").unwrap();
+        install_server_binaries(&binary, &target).unwrap();
+        assert_eq!(fs::read(helper).unwrap(), b"new");
     }
 
     #[test]
