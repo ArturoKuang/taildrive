@@ -29,7 +29,7 @@ use axum::{
 };
 use serde::Deserialize;
 
-use crate::{App, auth, config::Config, db::StartupResult, storage::StorageBackend};
+use crate::{App, auth, config::Config, db::StartupResult, storage::StorageBackend, upload_body::UploadBody};
 use blobs::Blobs;
 use error::{SyncError, SyncResult};
 use store::{Device, Store};
@@ -325,5 +325,6 @@ async fn get_blob(State(app): State<App>, headers: HeaderMap, Path(sha): Path<St
 async fn put_blob(State(app): State<App>, headers: HeaderMap, Path(sha): Path<String>, body: Body) -> SyncResult<Response> {
     let reader = reader(&app);
     device(&reader, &headers).await?;
+    let body = Body::from_stream(UploadBody::new(body));
     reader.blobs.put(&reader.store, blob_sha(sha)?, &headers, body).await
 }

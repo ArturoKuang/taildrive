@@ -678,6 +678,25 @@ async fn startup_finishes_a_complete_part_and_drops_a_corrupt_one() {
 }
 
 #[tokio::test]
+async fn a_client_still_sending_a_book_can_read_the_507() {
+    use std::io::{Read, Write};
+    let srv = start(tempfile::tempdir().unwrap(), |c| c.reader_book_quota_bytes = Some(5)).await;
+    let a = srv.pair("dev_a", "macos").await;
+    let (addr, hex) = (srv.addr, sha(b"never hashed"));
+    let status = tokio::task::spawn_blocking(move || {
+        let mut socket = std::net::TcpStream::connect(addr)?;
+        write!(socket, "PUT /v1/reader/v1/blobs/{hex} HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer {a}\r\nContent-Length: {}\r\n\r\n", 16 << 20)?;
+        socket.write_all(&vec![b'x'; 16 << 20])?;
+        let mut status = [0; 12];
+        socket.read_exact(&mut status)?;
+        Ok::<_, std::io::Error>(status)
+    });
+    let status = status.await.unwrap().expect("connection reset before the 507 could be read");
+    assert_eq!(&status, b"HTTP/1.1 507");
+    srv.stop().await;
+}
+
+#[tokio::test]
 async fn disk_floor_blocks_book_uploads_with_507_but_records_still_push() {
     let srv = start(tempfile::tempdir().unwrap(), |c| c.free_floor_bytes = u64::MAX / 4).await;
     let a = srv.pair("dev_a", "macos").await;

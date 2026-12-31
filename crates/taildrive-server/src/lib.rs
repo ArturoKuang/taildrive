@@ -13,6 +13,7 @@ mod stream_engine;
 mod sync_mode;
 mod thumbnails;
 mod tree;
+mod upload_body;
 
 use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 

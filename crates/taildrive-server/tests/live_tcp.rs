@@ -976,6 +976,35 @@ async fn silent_client_does_not_block_its_upload_from_completing() {
 }
 
 #[tokio::test]
+async fn rejected_upload_reports_its_error_instead_of_a_connection_reset() {
+    use std::io::{Read, Write};
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(config(&dir, 1000), None).await;
+    let addr = server.addr;
+    let answer = tokio::task::spawn_blocking(move || {
+        let body = vec![b'x'; 16 * 1024 * 1024];
+        let mut socket = std::net::TcpStream::connect(addr).unwrap();
+        write!(
+            socket,
+            "PUT /v1/files?path=big.bin HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: {}\r\nX-Content-SHA256: {}\r\n\r\n",
+            body.len(),
+            sha256_hex(&body),
+        )
+        .unwrap();
+        socket.write_all(&body)?;
+        let mut status = [0; 12];
+        socket.read_exact(&mut status)?;
+        Ok::<_, std::io::Error>(status)
+    })
+    .await
+    .unwrap()
+    .expect("the server reset the connection before the client read the 507");
+    assert_eq!(&answer, b"HTTP/1.1 507");
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn public_shares_are_read_only_expire_and_can_be_revoked() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(config(&dir, 200), None).await;

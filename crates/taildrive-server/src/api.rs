@@ -31,6 +31,7 @@ use crate::{
     db::{self, WriteFile},
     error::{ApiError, ApiResult},
     storage::{ByteStream, StorageError},
+    upload_body::UploadBody,
 };
 
 pub(crate) fn router(app: App) -> Router {
@@ -293,6 +294,7 @@ async fn put_file(
     headers: HeaderMap,
     body: Body,
 ) -> ApiResult<Response> {
+    let body = byte_stream(body);
     let (path, _) = file_query(query)?;
     let size = content_length(&headers)?.ok_or_else(|| {
         ApiError::new(
@@ -315,7 +317,7 @@ async fn put_file(
                 mime,
                 if_match,
             },
-            byte_stream(body),
+            body,
         )
         .await?;
     Ok((write_status(created), Json(upload)).into_response())
@@ -409,11 +411,12 @@ async fn put_part(
     headers: HeaderMap,
     body: Body,
 ) -> ApiResult<StatusCode> {
+    let body = byte_stream(body);
     let Path((id, part_num)) = path.map_err(|error| ApiError::bad(error.body_text()))?;
     let length = content_length(&headers)?;
     app.state
         .drive
-        .put_part(id, part_num, length, checksum(&headers)?, byte_stream(body))
+        .put_part(id, part_num, length, checksum(&headers)?, body)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -548,10 +551,7 @@ fn mime(path: &DrivePath, provided: Option<&str>) -> ApiResult<String> {
 }
 
 fn byte_stream(body: Body) -> ByteStream {
-    Box::pin(
-        body.into_data_stream()
-            .map_err(|_| StorageError::BodyInterrupted),
-    )
+    Box::pin(UploadBody::new(body).map_err(|_| StorageError::BodyInterrupted))
 }
 
 fn write_status(created: bool) -> StatusCode {
