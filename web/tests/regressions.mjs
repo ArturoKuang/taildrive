@@ -405,6 +405,84 @@ try {
     passed++;
   }
 
+  // Regression #49: Toggling sync_mode inside MediaViewer preserves zoom and avoids minting a new media ticket.
+  {
+    let syncMode = 'offline';
+    let ticketCalls = 0;
+    const { context, page, pageErrors } = await newMockPage(browser, origin, async (route, req, url) => {
+      if (url.pathname === '/v1/health') {
+        if (req.headers()['authorization'] === 'Bearer test-tok') {
+          await route.fulfill({ json: { ...BASE_HEALTH, tailnet_user: null } });
+        } else {
+          await route.fulfill({ status: 401, json: { error: { code: 'ERR_UNAUTHORIZED', message: 'auth required', retryable: false, details: {} } } });
+        }
+        return true;
+      }
+      if (url.pathname === '/v1/shares') {
+        await route.fulfill({ json: { items: [] } });
+        return true;
+      }
+      if (url.pathname === '/v1/files' && req.method() === 'GET') {
+        await route.fulfill({
+          json: {
+            path: '',
+            items: [makeItem({ id: 'f_pic', name: 'photo.png', path: 'photo.png', size_bytes: 120, mime: 'image/png', sync_mode: syncMode, sync_mode_inherited: true })],
+            next_cursor: null,
+          },
+        });
+        return true;
+      }
+      if (url.pathname === '/v1/files/thumbnail') {
+        await route.fulfill({ status: 200, contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>' });
+        return true;
+      }
+      if (url.pathname === '/v1/files/media-ticket' && req.method() === 'POST') {
+        ticketCalls++;
+        await route.fulfill({
+          status: 201,
+          json: {
+            ticket: `tk_${ticketCalls}`,
+            content_url: `/v1/files/content?path=photo.png&disposition=inline&ticket=tk_${ticketCalls}`,
+            preview_url: `/v1/files/thumbnail?path=photo.png&size=1600&ticket=tk_${ticketCalls}`,
+            expires_at: '2099-01-01T00:00:00Z',
+          },
+        });
+        return true;
+      }
+      if (url.pathname === '/v1/files/content') {
+        await route.fulfill({ status: 200, contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"/>' });
+        return true;
+      }
+      if (url.pathname === '/v1/files/sync-mode' && req.method() === 'PUT') {
+        syncMode = req.postDataJSON().sync_mode;
+        await route.fulfill({
+          json: {
+            item: makeItem({ id: 'f_pic', name: 'photo.png', path: 'photo.png', size_bytes: 120, mime: 'image/png', sync_mode: syncMode, sync_mode_inherited: false }),
+            affected_count: 1,
+          },
+        });
+        return true;
+      }
+      return false;
+    });
+
+    await page.addInitScript(() => localStorage.setItem('taildrive_bearer_token', 'test-tok'));
+    await page.goto(origin + '/');
+    await page.locator('.file-name-text:has-text("photo.png")').click();
+    await page.locator('.viewer-img').waitFor();
+    await page.getByRole('button', { name: 'Zoom in' }).click();
+    await page.locator('.viewer-pill-btn:has-text("100%")').waitFor();
+    const ticketsBefore = ticketCalls;
+    await page.getByRole('button', { name: 'Toggle file details' }).click();
+    await page.locator('.viewer-sync-opt:has-text("Online-only")').click();
+    await page.locator('.toast:has-text("Online-only")').waitFor();
+    assert.equal((await page.locator('.viewer-pill-btn').textContent())?.trim(), '100%', 'zoom must be preserved on sync-mode toggle');
+    assert.equal(ticketCalls, ticketsBefore, 'must not mint a new media ticket when content is unchanged');
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+    passed++;
+  }
+
   console.log('UI cases passed: ' + passed);
 } finally {
   await browser?.close();

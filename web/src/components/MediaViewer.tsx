@@ -95,15 +95,24 @@ export function MediaViewer({
   const filmstripActiveRef = useRef<HTMLButtonElement>(null);
   const touchStartX = useRef<number | null>(null);
 
+  const {
+    path: itemPath,
+    name: itemName,
+    mime: itemMime,
+    size_bytes: itemSize,
+    sha256: itemSha256,
+    version: itemVersion,
+  } = item;
+
   useEffect(() => {
     setZoomScale(null);
     setImgFallback(false);
-    const kind = getPreviewKind(item.name, item.mime);
+    const kind = getPreviewKind(itemName, itemMime);
     if (!online) {
       setContent({ kind: 'message', text: 'Reconnect to TailDrive to view this file.' });
       return;
     }
-    if (item.size_bytes === 0) {
+    if (itemSize === 0) {
       setContent({ kind: 'message', text: 'This file is empty.' });
       return;
     }
@@ -118,8 +127,8 @@ export function MediaViewer({
     void (async () => {
       try {
         if (kind === 'text') {
-          const truncated = item.size_bytes > TEXT_VIEWER_BYTES;
-          const { blob } = await fetchFileContent(item.path, {
+          const truncated = itemSize > TEXT_VIEWER_BYTES;
+          const { blob } = await fetchFileContent(itemPath, {
             signal: controller.signal,
             range: truncated ? `bytes=0-${TEXT_VIEWER_BYTES - 1}` : undefined,
           });
@@ -134,22 +143,22 @@ export function MediaViewer({
         let previewUrl: string;
         let posterUrl: string | null = null;
 
-        const thumbVersion = item.sha256 || String(item.version);
+        const thumbVersion = itemSha256 || String(itemVersion);
         if (usesToken) {
-          const ticket = await createMediaTicket(item.path, 900, controller.signal);
+          const ticket = await createMediaTicket(itemPath, 900, controller.signal);
           if (controller.signal.aborted) return;
           contentUrl = ticket.content_url;
           previewUrl = ticket.preview_url;
-          posterUrl = getThumbnailUrl(item.path, 512, ticket.ticket, thumbVersion);
+          posterUrl = getThumbnailUrl(itemPath, 512, ticket.ticket, thumbVersion);
         } else {
-          contentUrl = getContentUrl(item.path, { version: item.sha256, disposition: 'inline' });
-          previewUrl = getThumbnailUrl(item.path, 1600, null, thumbVersion);
-          posterUrl = getThumbnailUrl(item.path, 512, null, thumbVersion);
+          contentUrl = getContentUrl(itemPath, { version: itemSha256, disposition: 'inline' });
+          previewUrl = getThumbnailUrl(itemPath, 1600, null, thumbVersion);
+          posterUrl = getThumbnailUrl(itemPath, 512, null, thumbVersion);
         }
 
         if (kind === 'image') {
-          const serverOnly = needsServerImagePreview(item.name, item.mime);
-          const preferPreview = serverOnly || item.size_bytes > DIRECT_ORIGINAL_IMAGE_LIMIT;
+          const serverOnly = needsServerImagePreview(itemName, itemMime);
+          const preferPreview = serverOnly || itemSize > DIRECT_ORIGINAL_IMAGE_LIMIT;
           setContent({
             kind: 'image',
             previewUrl: preferPreview ? previewUrl : contentUrl,
@@ -171,7 +180,7 @@ export function MediaViewer({
     })();
 
     return () => controller.abort();
-  }, [item, online, onApiError]);
+  }, [itemPath, itemName, itemMime, itemSize, itemSha256, itemVersion, online, onApiError]);
 
   // Preload immediate adjacent image siblings (+/- 1) into browser cache for instant arrow navigation.
   useEffect(() => {
