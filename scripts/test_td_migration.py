@@ -137,7 +137,7 @@ class StorageMigration(unittest.TestCase):
         result = subprocess.run(
             ["/bin/bash", str(ROOT / "deploy/switch-storage-root.sh"),
              "--target", str(target or self.new), "--quota-gb", "2", *options],
-            env=self.env(**stubs), capture_output=True, text=True, check=False)
+            cwd=self.temp, env=self.env(**stubs), capture_output=True, text=True, check=False)
         self.assertEqual(tree(self.old), old, "the old storage must not change")
         self.assertEqual(result.returncode == 0, "migration complete" in result.stdout or "--dry-run" in options, result.stderr)
         result.calls = self.calls()[len(before):]
@@ -249,6 +249,114 @@ class StorageMigration(unittest.TestCase):
         self.configure(f'metadata_dir = "{self.old}/meta"\ndata_dir = "{self.old}/data"')
         self.load(GARAGE, SERVER)
         self.assert_refused()
+
+    def test_waits_until_the_services_are_gone(self):
+        for fail in ("", "slow bootout"):
+            with self.subTest(fail):
+                self.load(GARAGE, SERVER)
+                result = self.migrate(FAIL=fail)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.calls, [
+                    f"bootout {SERVER}", f"bootout {GARAGE}", "copy 0", "copy 0",
+                    f"bootstrap {GARAGE}", f"bootstrap {SERVER}", "health"])
+                self.configure(f'metadata_dir = "{self.old}/meta"\ndata_dir = "{self.old}/data"')
+                shutil.rmtree(self.new)
+
+    def test_stops_if_a_service_does_not_exit(self):
+        for label, others in ((SERVER, {GARAGE}), (GARAGE, {SERVER})):
+            with self.subTest(label):
+                self.load(GARAGE, SERVER)
+                result = self.migrate(FAIL=f"hang {label}")
+                self.assertNotIn("copy", "".join(result.calls))
+                # A second process on the same storage would do harm, so this one stays off.
+                self.assert_on_old_storage(others)
+                self.assertIn(f"Could not restart {label}", result.stderr)
+                self.load(GARAGE, SERVER)
+                result = self.migrate(FAIL=f"bootout {label}")
+                self.assertNotIn("copy", "".join(result.calls))
+                self.assert_on_old_storage()
+
+    def test_stops_if_garage_was_started_by_hand(self):
+        self.load(SERVER)
+        result = self.migrate(USERS="4711")
+        self.assertIn("4711", result.stderr)
+        self.assertNotIn("copy", "".join(result.calls))
+        self.assert_on_old_storage([SERVER])
+
+    def test_stops_if_garage_starts_during_the_copy(self):
+        self.assertNotEqual(self.migrate(FAIL="login").returncode, 0)
+        self.assert_on_old_storage()
+
+    def test_leaves_services_off_that_were_off(self):
+        for services in ([], [GARAGE], [SERVER]):
+            for fail in ("copy", ""):
+                with self.subTest(services=services, fail=fail):
+                    self.load(*services)
+                    result = self.migrate(FAIL=fail)
+                    self.assertEqual({call.split()[1] for call in result.calls if "boot" in call}, set(services))
+                    self.assertNotIn("health", result.calls)
+                    if fail:
+                        self.assert_on_old_storage(services)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(self.loaded(), set(services))
+            self.configure(f'metadata_dir = "{self.old}/meta"\ndata_dir = "{self.old}/data"')
+            self.settings.write_text("TAILDRIVE_QUOTA_BYTES=1\n")
+            shutil.rmtree(self.new)
+
+    def test_changes_nothing_if_the_state_of_a_service_is_unknown(self):
+        for fail in (f"print {GARAGE}", f"print {SERVER}", "no domain"):
+            with self.subTest(fail):
+                self.assertIn("Cannot tell", self.assert_refused(FAIL=fail).stderr)
+        for state in ("running", "stopping", ""):
+            with self.subTest(state):
+                self.assertIn("Cannot tell", self.assert_refused(FAIL="no pid", PIDLESS=state).stderr)
+        self.assertEqual(self.migrate(FAIL="no pid", PIDLESS="spawn scheduled").returncode, 0)
+
+    def test_does_not_copy_if_it_cannot_tell_whether_the_services_are_gone(self):
+        for fail, off in (("empty ps", {SERVER}), ("partial ps", {SERVER}), ("lsof", set())):
+            with self.subTest(fail):
+                self.load(GARAGE, SERVER)
+                result = self.migrate(FAIL=fail)
+                self.assertNotIn("copy", "".join(result.calls))
+                self.assert_on_old_storage({GARAGE, SERVER} - off)
+
+    def test_does_not_start_a_service_of_unknown_state(self):
+        result = self.migrate(FAIL="copy,unknown")
+        self.assertNotIn("bootstrap", "".join(result.calls))
+        self.assert_on_old_storage([])
+        for label in (GARAGE, SERVER):
+            self.assertIn(f"Could not restart {label}. Start it by hand.", result.stderr)
+
+    def test_an_interrupted_copy_restarts_the_services_on_the_old_storage(self):
+        self.assertEqual(self.migrate(FAIL="signal").returncode, 143)
+        self.assert_on_old_storage()
+
+    def test_goes_back_if_garage_never_ran_on_the_new_storage(self):
+        result = self.migrate(FAIL=f"bootstrap {GARAGE}")
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_on_old_storage([SERVER])
+        self.assertIn(f"Could not restart {GARAGE}", result.stderr)
+        # The copy is still unused, so the next attempt may replace it.
+        self.load(GARAGE, SERVER)
+        self.assertEqual(self.migrate().returncode, 0)
+
+    def test_does_not_go_back_once_garage_may_have_written(self):
+        for fail in (f"late bootstrap {GARAGE}", f"bootstrap {GARAGE},unknown", f"bootstrap {SERVER}", "health"):
+            with self.subTest(fail):
+                self.load(GARAGE, SERVER)
+                result = self.migrate(FAIL=fail)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{self.new}/garage/data", self.config.read_text())
+                backup, = self.home.glob(".taildrive/migration-backup.*")
+                self.assertIn(str(backup), result.stderr)
+                self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o700)
+                shutil.copy(backup / "config.toml", self.config)
+                shutil.rmtree(backup)
+                # Neither may a later run take it for an unfinished copy.
+                self.load(GARAGE, SERVER)
+                self.assert_refused()
+                shutil.rmtree(self.new)
 
     def test_sets_the_quota_when_the_env_file_has_none(self):
         for before in ("TAILDRIVE_API_TOKENS=a\n", "TAILDRIVE_API_TOKENS=a", "TAILDRIVE_QUOTA_BYTES=1\n"):

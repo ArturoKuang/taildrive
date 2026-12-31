@@ -25,10 +25,13 @@ if [[ -z "$TARGET" || ! "$QUOTA_GB" =~ ^[1-9][0-9]*$ ]]; then
 fi
 
 GARAGE=com.local.garage
+SERVER=com.local.taildrive-server
 AGENTS="$HOME/Library/LaunchAgents"
+DOMAIN="gui/$(id -u)"
 GARAGE_CFG="$HOME/.taildrive/garage/config.toml"
 ENV_FILE="$HOME/.taildrive/taildrive.env"
 QUOTA_BYTES=$(( QUOTA_GB * 1024 * 1024 * 1024 ))
+STOP_SECONDS=${STOP_SECONDS:-60}
 
 die() {
   echo "$*" >&2
@@ -37,10 +40,11 @@ die() {
 
 # storage plan CONFIG AGENT TARGET          checks both sides and prints the current folders
 # storage mark TARGET META DATA             marks the target as an unfinished copy of them
+# storage users META                        prints the processes that have the metadata open
 # storage switch CONFIG ENV TARGET QUOTA    configures the copy
 storage() {
   python3 - "$@" <<'PY'
-import os, pathlib, plistlib, re, sys
+import os, pathlib, plistlib, re, subprocess, sys
 
 KEYS = ("metadata_dir", "data_dir")
 FOLDERS = ("meta", "data")
@@ -116,6 +120,15 @@ def mark(target, *sources):
             pathlib.Path(target, "garage", MARKER).write_text(origin(sources), encoding="utf-8")
 
 
+def users(meta):
+    # lsof reports success and failure alike. It works if it finds the folder this process holds open.
+    os.open(meta, os.O_RDONLY)
+    found = subprocess.run(["lsof", "-w", "-t", "+D", meta], stdout=subprocess.PIPE, text=True).stdout.split()
+    if str(os.getpid()) not in found:
+        sys.exit(f"Cannot tell whether {meta} is in use.")
+    print(*(pid for pid in found if pid != str(os.getpid())))
+
+
 def switch(config, env, target, quota):
     # From here on, the target may become the live storage. No later run may take it for a copy.
     pathlib.Path(target, "garage", MARKER).unlink()
@@ -132,7 +145,7 @@ def switch(config, env, target, quota):
 
 command, *values = sys.argv[1:]
 try:
-    {"plan": plan, "mark": mark, "switch": switch}[command](*values)
+    {"plan": plan, "mark": mark, "users": users, "switch": switch}[command](*values)
 except (OSError, ValueError) as error:
     sys.exit(f"Migration step '{command}' failed: {error}")
 PY
@@ -146,57 +159,183 @@ echo "Target storage root: $TARGET"
 echo "New quota: ${QUOTA_GB} GB (${QUOTA_BYTES} bytes)"
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
-  echo "[DRY RUN] Would stop com.local.taildrive-server & com.local.garage"
+  echo "[DRY RUN] Would stop $SERVER & $GARAGE if they are running, and wait until they are gone"
   echo "[DRY RUN] Would rsync $META -> $TARGET/garage/meta"
   echo "[DRY RUN] Would rsync $DATA -> $TARGET/garage/data"
   echo "[DRY RUN] Would update $GARAGE_CFG and TAILDRIVE_QUOTA_BYTES in $ENV_FILE"
-  echo "[DRY RUN] Would restart LaunchAgents and verify /v1/health"
+  echo "[DRY RUN] Would restart the services that were running and verify /v1/health"
   exit 0
 fi
 
-BACKUP=$(mktemp -d)
-cp "$GARAGE_CFG" "$BACKUP/config.toml"
-cp "$ENV_FILE" "$BACKUP/taildrive.env"
-SWITCHED=0
-start_services() {
-  launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.local.garage.plist"
-  sleep 2
-  launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.local.taildrive-server.plist"
+# Every check below stops the migration if its answer is not clear.
+
+# Prints loaded or absent.
+state() {
+  local answer status=0
+  answer=$(launchctl print "$DOMAIN/$1" 2>&1) || status=$?
+  if [[ "$status" -eq 0 ]]; then
+    echo loaded
+  elif [[ "$status" -eq 113 && "$answer" == *"Could not find service"* ]]; then
+    echo absent
+  else
+    die "Cannot tell whether $1 is running: $answer"
+  fi
 }
-# The old storage is only copied, so it stays usable until a service runs on the new one. After
-# that, going back could hide files that were written in between.
+
+# Prints the process of a loaded service and everything it started.
+processes() {
+  local answer pid
+  answer=$(launchctl print "$DOMAIN/$1") || die "Cannot tell which process $1 has."
+  pid=$(awk '$1 == "pid" && $2 == "=" { print $3; exit }' <<<"$answer")
+  if [[ -z "$pid" ]]; then
+    case "$(awk -F ' = ' '$1 ~ /^[ \t]*state$/ { print $2; exit }' <<<"$answer")" in
+      "not running" | "spawn scheduled" | waiting) return 0 ;;
+      *) die "Cannot tell which process $1 has." ;;
+    esac
+  fi
+  ps -axo pid=,ppid= | awk -v first="$pid" '
+    { parent[$1] = $2 }
+    END {
+      if (!(first in parent)) exit 1
+      family[first] = 1
+      do {
+        grew = 0
+        for (p in parent) if (!(p in family) && (parent[p] in family)) { family[p] = 1; grew = 1 }
+      } while (grew)
+      for (p in family) printf "%s ", p
+    }' || die "Cannot tell which processes $1 has. Try again."
+}
+
+# Succeeds only if a process list that shows this script shows none of the given processes.
+gone() {
+  ps -axo pid=,ppid= | awk -v self="$$" -v pids="$1" '
+    BEGIN { split(pids, list, " "); for (i in list) wanted[list[i]] = 1 }
+    $1 == self { complete = 1 }
+    $1 in wanted { found = 1 }
+    END { exit !(complete && !found) }'
+}
+
+# launchctl can return before the processes are gone, and can fail although they are stopping.
+stop_service() {
+  local label=$1 pids=$2 answer waited
+  answer=$(launchctl bootout "$DOMAIN/$label" 2>&1) || true
+  for (( waited = 0; waited < STOP_SECONDS; waited++ )); do
+    if [[ "$(state "$label" 2>/dev/null)" == absent ]] && gone "$pids"; then return 0; fi
+    sleep 1
+  done
+  die "$label did not certainly stop within $STOP_SECONDS seconds. Check it by hand. $answer"
+}
+
+# Also finds a Garage that was started by hand.
+require_unused_storage() {
+  local users
+  users=$(storage users "$META") || exit 1
+  if [[ "$(state "$GARAGE")" != absent || -n "$users" ]]; then
+    die "Garage's metadata is still in use, or may be. Processes: ${users:-$GARAGE}"
+  fi
+}
+
+# Puts a service back unless it never stopped. A second process on the same storage would do harm.
+start_again() {
+  local label=$1 pids=$2
+  case "$(state "$label")" in
+    loaded) return 0 ;;
+    absent) ;;
+    *) return 1 ;;
+  esac
+  if ! gone "$pids"; then
+    echo "$label may still be shutting down." >&2
+    return 1
+  fi
+  launchctl bootstrap "$DOMAIN" "$AGENTS/$label.plist"
+}
+
+# The old storage is only copied, so it stays usable until Garage runs on the new one. After that,
+# going back could hide files that were written in between.
 finish() {
-  status=$?
+  local status=$?
   trap - EXIT
-  if [[ "$status" -ne 0 && "$SWITCHED" -eq 0 ]]; then
-    echo "Migration failed. Restarting the services on the old storage." >&2
-    cat "$BACKUP/config.toml" > "$GARAGE_CFG"
-    cat "$BACKUP/taildrive.env" > "$ENV_FILE"
-    storage mark "$TARGET" "$META" "$DATA"
-    start_services || echo "Could not restart the services. Start them by hand." >&2
-  elif [[ "$status" -ne 0 ]]; then
-    echo "The new storage is configured, but the services are not healthy. Check them by hand." >&2
+  trap '' HUP INT TERM
+  set +e
+  if [[ "$NEW_STORAGE_USED" -eq 1 && "$COMPLETE" -eq 0 ]]; then
+    echo "Garage was started on the new storage and may have written to it, so it stays configured." >&2
+    echo "Check the services by hand. The previous settings are in $BACKUP. The old storage is unchanged." >&2
+    exit "$(( status ? status : 1 ))"
+  fi
+  if [[ "$COMPLETE" -eq 0 ]]; then
+    echo "Migration failed. Going back to the old storage." >&2
+    status=$(( status ? status : 1 ))
+    if [[ "$SWITCHED" -eq 1 ]]; then
+      if ! cat "$BACKUP/config.toml" > "$GARAGE_CFG" || ! cat "$BACKUP/taildrive.env" > "$ENV_FILE"; then
+        echo "Could not restore the settings. Copy them from $BACKUP before you start the services." >&2
+        exit "$status"
+      fi
+      storage mark "$TARGET" "$META" "$DATA"
+    fi
+    if [[ "$GARAGE_WAS" == loaded ]]; then
+      start_again "$GARAGE" "$GARAGE_PIDS" || echo "Could not restart $GARAGE. Start it by hand." >&2
+      sleep 2
+    fi
+    if [[ "$SERVER_WAS" == loaded ]]; then
+      start_again "$SERVER" "$SERVER_PIDS" || echo "Could not restart $SERVER. Start it by hand." >&2
+    fi
   fi
   rm -rf "$BACKUP"
   exit "$status"
 }
+
+command -v lsof >/dev/null || die "lsof is needed to check that the storage is not in use."
+GARAGE_WAS=$(state "$GARAGE")
+SERVER_WAS=$(state "$SERVER")
+GARAGE_PIDS=""
+SERVER_PIDS=""
+if [[ "$GARAGE_WAS" == loaded ]]; then GARAGE_PIDS=$(processes "$GARAGE"); fi
+if [[ "$SERVER_WAS" == loaded ]]; then SERVER_PIDS=$(processes "$SERVER"); fi
+
+SWITCHED=0
+NEW_STORAGE_USED=0
+COMPLETE=0
+BACKUP=$(mktemp -d "$HOME/.taildrive/migration-backup.XXXXXX")
 trap finish EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+cp "$GARAGE_CFG" "$BACKUP/config.toml"
+cp "$ENV_FILE" "$BACKUP/taildrive.env"
 storage mark "$TARGET" "$META" "$DATA"
 
-launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.local.taildrive-server.plist"
-launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.local.garage.plist"
+if [[ "$SERVER_WAS" == loaded ]]; then stop_service "$SERVER" "$SERVER_PIDS"; fi
+if [[ "$GARAGE_WAS" == loaded ]]; then stop_service "$GARAGE" "$GARAGE_PIDS"; fi
+require_unused_storage
 
 # The target only holds an earlier, unfinished copy, which may be older than the source.
 rsync -aH --delete --ignore-times "$META/" "$TARGET/garage/meta/"
 rsync -aH --delete "$DATA/" "$TARGET/garage/data/"
-
-storage switch "$GARAGE_CFG" "$ENV_FILE" "$TARGET" "$QUOTA_BYTES"
+# A login during a long copy starts the services again.
+require_unused_storage
 
 SWITCHED=1
-start_services
-sleep 2
+storage switch "$GARAGE_CFG" "$ENV_FILE" "$TARGET" "$QUOTA_BYTES"
 
-curl -sf -H "Tailscale-User-Login: verify@ts.net" http://127.0.0.1:8787/v1/health
-echo ""
+if [[ "$GARAGE_WAS" == loaded ]]; then
+  NEW_STORAGE_USED=1
+  if ! launchctl bootstrap "$DOMAIN" "$AGENTS/$GARAGE.plist"; then
+    # If launchd does not know the service, Garage has certainly not run.
+    if [[ "$(state "$GARAGE")" == absent ]]; then NEW_STORAGE_USED=0; fi
+    die "Could not start $GARAGE on the new storage."
+  fi
+  sleep 2
+fi
+if [[ "$SERVER_WAS" == loaded ]]; then
+  launchctl bootstrap "$DOMAIN" "$AGENTS/$SERVER.plist"
+  sleep 2
+fi
+if [[ "$GARAGE_WAS" == loaded && "$SERVER_WAS" == loaded ]]; then
+  curl -sf -H "Tailscale-User-Login: verify@ts.net" http://127.0.0.1:8787/v1/health
+  echo ""
+else
+  echo "Not all services were running before, so the ones that were off are still off and /v1/health was not checked."
+fi
+COMPLETE=1
 echo "Storage root migration complete. The old storage is still in $META and $DATA."
 echo "Update Garage node capacity via: garage -c $GARAGE_CFG layout assign -z dc1 -c ${QUOTA_GB}G <NODE_ID> && garage -c $GARAGE_CFG layout apply --version <NEXT>"
