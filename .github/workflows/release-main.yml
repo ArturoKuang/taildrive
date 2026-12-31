@@ -212,6 +212,8 @@ jobs:
           SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
+          # This log is public: keep tracing off so private paths are never echoed.
+          set +x
           set -eu
           env_file="$HOME/.taildrive/taildrive.env"
           releases_dir="$HOME/.taildrive/releases"
@@ -236,12 +238,16 @@ jobs:
           mkdir -p "$bin_dir"
           install -m 755 "$stage/taildrive-server" "$bin_dir/.taildrive-server.new.$$"
           mv "$bin_dir/.taildrive-server.new.$$" "$bin_dir/taildrive-server"
+          thumb_replaced=no
+          web_replaced=no
           if [ -f "$stage/taildrive-media-thumb" ]; then
+            thumb_replaced=yes
             install -m 755 "$stage/taildrive-media-thumb" "$bin_dir/.taildrive-media-thumb.new.$$"
             mv "$bin_dir/.taildrive-media-thumb.new.$$" "$bin_dir/taildrive-media-thumb"
           fi
 
           if [ -n "$web_dir" ] && [ -d "$stage/web-dist" ]; then
+            web_replaced=yes
             parent_web=$(dirname "$web_dir")
             mkdir -p "$parent_web"
             rm -rf "${web_dir}.new.$$" "${web_dir}.bak.$$"
@@ -269,10 +275,11 @@ jobs:
 
           # Restart server BEFORE publishing the new manifest pointer so clients never
           # pull a newer client release before the matching server is running.
-          # A failure here (no healthy server on this version) stops the step, so neither
-          # the server manifest below nor the GitHub release in the next step is published.
+          # A failure here (server not restarted, or not healthy on this version) stops the
+          # step, so neither the server manifest below nor the GitHub release is published.
           /usr/bin/python3 scripts/release-restart-server.py \
-            --version "$VERSION" --env-file "$env_file" --releases-dir "$releases_dir"
+            --version "$VERSION" --env-file "$env_file" --releases-dir "$releases_dir" \
+            --thumb-replaced "$thumb_replaced" --web-replaced "$web_replaced"
 
           # Atomically publish the signed server manifest pointer.
           cp "$RELEASE_DIR/server-manifest.json.sig" "$releases_dir/.manifest.json.sig.new.$$"
