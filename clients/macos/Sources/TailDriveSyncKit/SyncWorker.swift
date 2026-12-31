@@ -552,6 +552,10 @@ final class SyncWorker: @unchecked Sendable {
                 continue
             }
             switch action {
+            case .conflict(let path) where state.local[path]?.materialization == .placeholder
+                && state.remote[path]?.kind == .file:
+                // A placeholder holds no user edit, so an outdated one is refreshed, not preserved.
+                downloadActions.append(.download(path: path))
             case .createLocalFolder, .conflict:
                 localStructural.append(action)
             case .createRemoteFolder(let path):

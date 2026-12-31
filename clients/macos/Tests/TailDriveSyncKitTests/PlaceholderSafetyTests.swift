@@ -292,6 +292,24 @@ extension TailDriveSyncKitTests {
         }
     }
 
+    func testStalePlaceholderWithoutCheckpointIsRefreshedNotUploadedAsAConflict() throws {
+        try withRig { rig in
+            try rig.seed("cam/a.txt", "v1", onlineOnly: "cam")
+            try rig.worker().sync { _ in }
+            try FileManager.default.removeItem(at: rig.root.appendingPathComponent("state"))
+            let etag = try XCTUnwrap(rig.client.listFiles(path: "cam", cursor: nil, limit: nil).items.first?.etag)
+            let staged = rig.root.appendingPathComponent("v2")
+            try Data("v2".utf8).write(to: staged)
+            let v2 = try rig.client.uploadFile(remotePath: "cam/a.txt", localFilePath: staged.path, ifMatch: etag)
+
+            let worker = try rig.worker()
+            for _ in 0..<2 { try worker.sync { _ in } }
+
+            XCTAssertEqual(try rig.remotePaths(), ["cam", "cam/a.txt"])
+            XCTAssertEqual(PlaceholderStub.read(from: rig.stub("cam/a.txt"))?.sha256, v2.item.sha256)
+        }
+    }
+
     func testSwappingTwoPlaceholdersSwapsTheirCloudContent() throws {
         try withRig { rig in
             let files = FileManager.default
