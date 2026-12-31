@@ -120,6 +120,11 @@ internal data class UnpinResult(
 )
 
 internal fun isIgnoredMirrorName(name: String): Boolean =
+    name.startsWith(".trashed-") || name == ".nomedia" || name == ".thumbnails" ||
+        isDisposableMirrorName(name)
+
+// Android owns its trash and media metadata. Ignoring them must not purge them.
+internal fun isDisposableMirrorName(name: String): Boolean =
     name == ".DS_Store" ||
         name == "Icon\r" ||
         name == "Thumbs.db" ||
@@ -725,9 +730,9 @@ internal class OfflineStore(
         if (!dir.isDirectory) return
         val children = dir.listFiles().orEmpty()
         for (child in children) {
-            if (child.isDirectory && !Files.isSymbolicLink(child.toPath())) {
+            if (child.isDirectory && !isIgnoredMirrorName(child.name) && !Files.isSymbolicLink(child.toPath())) {
                 pruneEmptySubtree(child, deleteRoot = true)
-            } else if (child.isFile && isIgnoredMirrorName(child.name)) {
+            } else if (child.isFile && isDisposableMirrorName(child.name)) {
                 child.delete()
             }
         }
@@ -818,7 +823,12 @@ internal class OfflineStore(
         raw.lowercase().filter { it in 'a'..'z' || it in '0'..'9' }.ifEmpty { "default" }
 }
 
-internal fun installFileAtomically(source: File, target: File, replace: Boolean = true) {
+internal fun installFileAtomically(
+    source: File,
+    target: File,
+    replace: Boolean = true,
+    beforeInstall: () -> Unit = {},
+) {
     val parent = target.absoluteFile.parentFile
         ?: throw IllegalArgumentException("Target has no parent: ${target.path}")
     parent.mkdirs()
@@ -830,6 +840,7 @@ internal fun installFileAtomically(source: File, target: File, replace: Boolean 
             copyFileContents(source, staged)
             source.delete()
         }
+        beforeInstall()
         if (replace) {
             Files.move(staged.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
         } else {
