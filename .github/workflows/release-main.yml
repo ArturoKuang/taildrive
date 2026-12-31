@@ -270,6 +270,7 @@ jobs:
         env:
           RELEASE_DIR: ${{ runner.temp }}/release-dist
           SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -eu
           env_file="$HOME/.taildrive/taildrive.env"
@@ -328,10 +329,10 @@ jobs:
 
           # Restart server BEFORE publishing the new manifest pointer so clients never
           # pull a newer client release before the matching server is running.
-          uid=$(id -u)
-          if launchctl print "gui/${uid}/com.local.taildrive-server" >/dev/null 2>&1; then
-            launchctl kickstart -k "gui/${uid}/com.local.taildrive-server"
-          fi
+          # A failure here (no healthy server on this version) stops the step, so the
+          # server manifest below is not published.
+          /usr/bin/python3 scripts/release-restart-server.py \
+            --version "$VERSION" --env-file "$env_file" --releases-dir "$releases_dir"
 
           # Atomically publish the signed server manifest pointer.
           cp "$RELEASE_DIR/server-manifest.json.sig" "$releases_dir/.manifest.json.sig.new.$$"

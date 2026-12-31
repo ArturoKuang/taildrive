@@ -301,6 +301,12 @@ else
   step_fail "agent routing or task map failed"
 fi
 
+if python3 -B -m unittest discover -s scripts -p 'test_release*.py'; then
+  step_ok "release server restart and health check"
+else
+  step_fail "release server restart and health check tests failed"
+fi
+
 if [[ "$FAILURES" -gt 0 ]]; then
   echo "G0 static analysis FAILED with $FAILURES error(s)." >&2
   exit 1
