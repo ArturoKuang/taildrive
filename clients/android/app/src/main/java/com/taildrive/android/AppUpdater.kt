@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
@@ -101,7 +102,12 @@ internal data class UpdateState(
     val autoCheckEnabled: Boolean = true,
     val phase: UpdatePhase = UpdatePhase.Idle,
     val dismissedBuildNumber: Long? = null,
+    val newestSeen: AppUpdateRelease? = null,
 ) {
+    /** Set while [availableRelease] is older than a release that can't be reached right now. */
+    val unreachableNewer: AppUpdateRelease?
+        get() = newestSeen?.takeIf { it.buildNumber > (availableRelease?.buildNumber ?: Long.MAX_VALUE) }
+
     val isBusy: Boolean
         get() = phase is UpdatePhase.Checking || phase is UpdatePhase.Downloading
 
@@ -143,6 +149,9 @@ internal interface UpdatePreferences {
     var lastCheckedAtMs: Long
     var dismissedBuildNumber: Long?
     var pendingInstall: PendingInstall?
+
+    /** After a restart this is looked up again rather than shown from memory. */
+    var newestSeen: AppUpdateRelease?
 }
 
 internal class SharedPrefsUpdateStore(context: Context) : UpdatePreferences {
@@ -176,7 +185,16 @@ internal class SharedPrefsUpdateStore(context: Context) : UpdatePreferences {
             prefs.edit().putString(KEY_PENDING_INSTALL, value?.let { driveJson.encodeToString(it) }).apply()
         }
 
+    override var newestSeen: AppUpdateRelease?
+        get() = prefs.getString(KEY_NEWEST_SEEN, null)?.let { json ->
+            runCatching { driveJson.decodeFromString<AppUpdateRelease>(json) }.getOrNull()
+        }
+        set(value) {
+            prefs.edit().putString(KEY_NEWEST_SEEN, value?.let { driveJson.encodeToString(it) }).apply()
+        }
+
     private companion object {
+        const val KEY_NEWEST_SEEN = "newest_seen"
         const val KEY_AUTO_CHECK = "auto_check_enabled"
         const val KEY_LAST_CHECKED_AT = "last_checked_at_ms"
         const val KEY_PENDING_INSTALL = "pending_install"
@@ -490,6 +508,31 @@ internal class AppUpdateController(
         networkChanges.collect { maybeAutoCheck(connection(), it) }
     }
 
+    /** The only way to change the phase, so what is saved can never disagree with what is shown. */
+    private fun transition(change: (UpdateState) -> UpdateState) {
+        val next = mutable.updateAndGet { change(it).withNewestSeen() }
+        prefs.newestSeen = next.newestSeen
+        savePhase(next.phase)
+    }
+
+    private fun UpdateState.withNewestSeen() = copy(
+        newestSeen = when (phase) {
+            UpdatePhase.Idle, UpdatePhase.UpToDate -> null
+            else -> listOfNotNull(newestSeen, availableRelease).maxByOrNull { it.buildNumber }
+        },
+    )
+
+    private fun savePhase(phase: UpdatePhase) {
+        when (phase) {
+            is UpdatePhase.ReadyToInstall -> prefs.pendingInstall = PendingInstall(phase.release, awaitingPermission = false)
+            is UpdatePhase.NeedsInstallPermission -> prefs.pendingInstall = PendingInstall(phase.release, permissionPromptOpen)
+            // An older download is outdated from here on. Only its successor may be offered.
+            is UpdatePhase.Available, UpdatePhase.Idle, UpdatePhase.UpToDate -> prefs.pendingInstall = null
+            // Passing states: whatever was saved before is still right.
+            UpdatePhase.Checking, is UpdatePhase.Downloading, is UpdatePhase.Error -> Unit
+        }
+    }
+
     fun initialize(connectionProvider: () -> Connection?, networkProvider: () -> NetworkState) {
         scope.launch {
             val build = withContext(ioDispatcher) {
@@ -501,7 +544,14 @@ internal class AppUpdateController(
             withContext(ioDispatcher) {
                 cleanupStaleUpdateApks(cacheRoot, currentShortSha = build?.shortSha, nowMs = clockMs())
             }
-            if (build != null) restorePendingInstall(build)
+            if (build != null) {
+                val newest = prefs.newestSeen?.takeIf { it.buildNumber > build.buildNumber }
+                mutable.update { it.copy(newestSeen = it.newestSeen ?: newest) }
+                restorePendingInstall(build)
+                val restored = mutable.value
+                val isShown = restored.phase != UpdatePhase.Idle && restored.unreachableNewer == null
+                if (restored.newestSeen != null && !isShown) prefs.lastCheckedAtMs = 0L
+            }
             // The build info set until now is a guess that can mistake a local build for a release.
             initialized = true
             maybeAutoCheck(connectionProvider(), networkProvider())
@@ -517,12 +567,12 @@ internal class AppUpdateController(
         if (staged !is StagedApk.Ready) prefs.pendingInstall = null
         when {
             !isNewer -> Unit
-            staged !is StagedApk.Ready -> mutable.update { it.copy(phase = UpdatePhase.Available(release)) }
+            staged !is StagedApk.Ready -> transition { it.copy(phase = UpdatePhase.Available(release)) }
             !pending.awaitingPermission ->
-                mutable.update { it.copy(phase = UpdatePhase.ReadyToInstall(release, staged.file)) }
+                transition { it.copy(phase = UpdatePhase.ReadyToInstall(release, staged.file)) }
             // The app was stopped while the user was granting the permission: carry on.
             canInstallPackages() -> installStaged(release, staged)
-            else -> mutable.update { it.copy(phase = UpdatePhase.NeedsInstallPermission(release, staged.file)) }
+            else -> transition { it.copy(phase = UpdatePhase.NeedsInstallPermission(release, staged.file)) }
         }
     }
 
@@ -556,8 +606,12 @@ internal class AppUpdateController(
         // A downloaded APK stays installable, but a release that still has to be downloaded can move.
         val downloaded = current.phase is UpdatePhase.ReadyToInstall ||
             current.phase is UpdatePhase.NeedsInstallPermission
-        val scheduled = !downloaded &&
-            shouldRunScheduledAutoCheck(current.autoCheckEnabled, current.currentBuild, prefs.lastCheckedAtMs, clockMs())
+        // A newer release that was out of reach is worth another look sooner, downloaded or not.
+        val newerIsOut = current.unreachableNewer != null
+        val interval = if (newerIsOut) FAILED_CHECK_BACKOFF_MS else UPDATE_CHECK_INTERVAL_MS
+        val scheduled = (!downloaded || newerIsOut) && shouldRunScheduledAutoCheck(
+            current.autoCheckEnabled, current.currentBuild, prefs.lastCheckedAtMs, clockMs(), interval,
+        )
         if (!scheduled && !isServerBuildDue(current)) return
         checkForUpdates(manual = false, connection = connection, network = network)
     }
@@ -580,7 +634,7 @@ internal class AppUpdateController(
         }
         if (network == NetworkState.Offline) {
             if (manual) {
-                mutable.update {
+                transition {
                     it.copy(phase = UpdatePhase.Error("No network connection.", it.availableRelease))
                 }
             }
@@ -590,7 +644,7 @@ internal class AppUpdateController(
         val knownRelease = current.availableRelease
         checkJob = scope.launch {
             if (manual) {
-                mutable.update { it.copy(phase = UpdatePhase.Checking) }
+                transition { it.copy(phase = UpdatePhase.Checking) }
             }
             // A download may start while a silent check runs; never overwrite it.
             val startPhase = mutable.value.phase
@@ -612,9 +666,8 @@ internal class AppUpdateController(
                 lastObservedServerBuild = maxOf(lastObservedServerBuild, serverBuild)
                 when (outcome) {
                     is UpdateCheckOutcome.UpToDate -> {
-                        if (mutable.value.phase == startPhase) prefs.pendingInstall = null
-                        mutable.update {
-                            if (it.phase != startPhase) return@update it
+                        transition {
+                            if (it.phase != startPhase) return@transition it
                             it.copy(
                                 currentBuild = outcome.current,
                                 phase = if (manual) UpdatePhase.UpToDate else UpdatePhase.Idle,
@@ -625,14 +678,19 @@ internal class AppUpdateController(
                         val staged = withContext(ioDispatcher) {
                             (checkStagedApk(outcome.release) as? StagedApk.Ready)?.file
                         }
-                        mutable.update { existing ->
-                            if (existing.phase != startPhase) return@update existing
+                        // With the server away GitHub may only have an older release. Keep a newer download.
+                        val newerDownload = knownRelease?.takeIf { it.buildNumber > outcome.release.buildNumber }
+                            ?.let { (checkStagedApk(it) as? StagedApk.Ready)?.file }
+                        val release = if (newerDownload != null) knownRelease else outcome.release
+                        val apkFile = newerDownload ?: staged
+                        transition { existing ->
+                            if (existing.phase != startPhase) return@transition existing
                             val nextPhase = when {
-                                staged == null -> UpdatePhase.Available(outcome.release)
+                                apkFile == null -> UpdatePhase.Available(release)
                                 // Granting the permission must still open the installer.
-                                startPhase is UpdatePhase.NeedsInstallPermission && startPhase.apkFile == staged ->
-                                    UpdatePhase.NeedsInstallPermission(outcome.release, staged)
-                                else -> UpdatePhase.ReadyToInstall(outcome.release, staged)
+                                startPhase is UpdatePhase.NeedsInstallPermission && startPhase.apkFile == apkFile ->
+                                    UpdatePhase.NeedsInstallPermission(release, apkFile)
+                                else -> UpdatePhase.ReadyToInstall(release, apkFile)
                             }
                             existing.copy(
                                 currentBuild = outcome.current,
@@ -649,8 +707,8 @@ internal class AppUpdateController(
                 throw cancelled
             } catch (failure: Exception) {
                 if (manual) {
-                    mutable.update {
-                        if (it.phase != startPhase) return@update it
+                    transition {
+                        if (it.phase != startPhase) return@transition it
                         it.copy(phase = UpdatePhase.Error(formatUpdateError(failure), knownRelease))
                     }
                 } else {
@@ -674,12 +732,12 @@ internal class AppUpdateController(
                 val cached = checkStagedApk(release)
                 if (cached is StagedApk.Ready && permissionPending) {
                     permissionPromptOpen = true
-                    prefs.pendingInstall = PendingInstall(release, awaitingPermission = true)
+                    savePhase(mutable.value.phase)
                     actions.trySend(UpdateInstallAction.OpenInstallPermissionSettings(release, cached.file))
                     return@launch
                 }
                 if (cached == StagedApk.Missing && network == NetworkState.Offline) {
-                    mutable.update { it.copy(phase = UpdatePhase.Error("No network connection.", release)) }
+                    transition { it.copy(phase = UpdatePhase.Error("No network connection.", release)) }
                     return@launch
                 }
                 val serverConnection = connection?.takeIf { network == NetworkState.Connected }
@@ -694,7 +752,7 @@ internal class AppUpdateController(
                 // cancelDownload() already set the state. The blocking native call can return
                 // much later, when a retry may own the phase.
                 ensureActive()
-                mutable.update {
+                transition {
                     it.copy(phase = UpdatePhase.Error(formatUpdateError(failure), it.availableRelease ?: release))
                 }
             }
@@ -706,7 +764,7 @@ internal class AppUpdateController(
      * If that server then fails to deliver, use GitHub, which never receives the server's token.
      */
     private suspend fun downloadLatest(known: AppUpdateRelease, server: Connection?, job: Job) {
-        mutable.update { it.copy(phase = UpdatePhase.Downloading(known, 0L, known.sizeBytes)) }
+        transition { it.copy(phase = UpdatePhase.Downloading(known, 0L, known.sizeBytes)) }
         val release = resolveRelease(server)
         val staged = try {
             download(release, server, job)
@@ -744,13 +802,12 @@ internal class AppUpdateController(
     private fun installStaged(release: AppUpdateRelease, staged: StagedApk) {
         when (staged) {
             is StagedApk.Ready -> {
-                prefs.pendingInstall = PendingInstall(release, awaitingPermission = false)
-                mutable.update { it.copy(phase = UpdatePhase.ReadyToInstall(release, staged.file)) }
+                transition { it.copy(phase = UpdatePhase.ReadyToInstall(release, staged.file)) }
                 actions.trySend(UpdateInstallAction.InstallApk(release, staged.file))
             }
             is StagedApk.Rejected ->
-                mutable.update { it.copy(phase = UpdatePhase.Error(staged.message, release)) }
-            StagedApk.Missing -> mutable.update { it.copy(phase = UpdatePhase.Available(release)) }
+                transition { it.copy(phase = UpdatePhase.Error(staged.message, release)) }
+            StagedApk.Missing -> transition { it.copy(phase = UpdatePhase.Available(release)) }
         }
     }
 
@@ -773,7 +830,7 @@ internal class AppUpdateController(
         // The release found just now may differ from the one checked before, and be downloaded already.
         checkStagedApk(release).let { if (it != StagedApk.Missing) return it }
         val targetFile = stagedApkFile(cacheRoot, release)
-        mutable.update { it.copy(phase = UpdatePhase.Downloading(release, 0L, release.sizeBytes)) }
+        transition { it.copy(phase = UpdatePhase.Downloading(release, 0L, release.sizeBytes)) }
         var lastReportMs = 0L
         withContext(ioDispatcher) {
             updatesCacheDir(cacheRoot).mkdirs()
@@ -810,23 +867,22 @@ internal class AppUpdateController(
         val currentPhase = mutable.value.phase as? UpdatePhase.Downloading ?: return
         downloadJob?.cancel()
         downloadJob = null
-        mutable.update { it.copy(phase = UpdatePhase.Available(currentPhase.release)) }
+        transition { it.copy(phase = UpdatePhase.Available(currentPhase.release)) }
     }
 
     fun markInstallPermissionRequired(release: AppUpdateRelease, apkFile: File) {
         permissionPromptOpen = true
-        prefs.pendingInstall = PendingInstall(release, awaitingPermission = true)
-        mutable.update { it.copy(phase = UpdatePhase.NeedsInstallPermission(release, apkFile)) }
+        transition { it.copy(phase = UpdatePhase.NeedsInstallPermission(release, apkFile)) }
     }
 
     fun onInstallPermissionResult(granted: Boolean) {
         permissionPromptOpen = false
         val pending = mutable.value.phase as? UpdatePhase.NeedsInstallPermission ?: return
         if (!granted) {
-            prefs.pendingInstall = PendingInstall(pending.release, awaitingPermission = false)
+            savePhase(pending)
             return
         }
-        mutable.update { it.copy(phase = UpdatePhase.ReadyToInstall(pending.release, pending.apkFile)) }
+        transition { it.copy(phase = UpdatePhase.ReadyToInstall(pending.release, pending.apkFile)) }
         checkJob?.cancel()
         downloadJob?.cancel()
         downloadJob = scope.launch { installStaged(pending.release, checkStagedApk(pending.release)) }
@@ -834,7 +890,7 @@ internal class AppUpdateController(
 
     fun markInstallError(release: AppUpdateRelease, message: String) {
         permissionPromptOpen = false
-        mutable.update { it.copy(phase = UpdatePhase.Error(message, release)) }
+        transition { it.copy(phase = UpdatePhase.Error(message, release)) }
     }
 
     fun dismissBanner() {

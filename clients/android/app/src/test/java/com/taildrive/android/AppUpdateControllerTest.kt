@@ -298,6 +298,42 @@ class AppUpdateControllerTest {
         assertEquals(before, phase)
     }
 
+    // An older downloaded update never wins over a newer release.
+
+    @Test fun olderDownloadDoesNotReplaceANewerReleaseAfterARestart() = harness {
+        find(fromGithub)
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        nextAction()
+        find(newer)
+        assertEquals(UpdatePhase.Available(newer), phase)
+        assertNull(prefs.pendingInstall)
+        restartApp()
+        assertEquals(UpdatePhase.Available(newer), phase)
+        now += UPDATE_CHECK_INTERVAL_MS
+        val before = checks
+        controller.maybeAutoCheck(null, NetworkState.Disconnected)
+        assertEquals("scheduled checks are not paused", before + 1, checks)
+    }
+
+    @Test fun silentCheckFindingANewerReleaseAlsoDropsTheOlderDownload() = harness {
+        find(fromGithub)
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        checkHandler = { available(newer) }
+        controller.checkForUpdates(manual = false, connection = null, network = NetworkState.Disconnected)
+        checkHandler = { throw IOException("unreachable") }
+        restartApp()
+        assertEquals(UpdatePhase.Idle, phase)
+    }
+
+    @Test fun newerDownloadIsKeptWhenACheckOnlyFindsAnOlderRelease() = harness {
+        find(newer)
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        find(fromGithub)
+        assertEquals(UpdatePhase.ReadyToInstall(newer, staged(newer)), phase)
+        restartApp()
+        assertEquals(UpdatePhase.ReadyToInstall(newer, staged(newer)), phase)
+    }
+
     // A check never disturbs a running install or download.
 
     @Test fun manualCheckDoesNotStartWhileTheCachedApkIsVerified() = harness {
@@ -458,5 +494,6 @@ class AppUpdateControllerTest {
         override var lastCheckedAtMs = 0L
         override var dismissedBuildNumber: Long? = null
         override var pendingInstall: PendingInstall? = null
+        override var newestSeen: AppUpdateRelease? = null
     }
 }
