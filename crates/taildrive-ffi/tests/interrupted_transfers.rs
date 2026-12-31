@@ -375,6 +375,8 @@ fn cancelling_a_small_upload_does_not_wait_for_a_stalled_body() {
 /// What the server does once it has the whole file, which is also when the upload is cancelled.
 #[derive(Clone, Copy)]
 enum Saving {
+    /// Starts to read the file only a second after the upload is cancelled, and then saves it.
+    Late,
     /// Saves the file and replies a second later.
     Slowly,
     /// Saves the file, but the reply is lost.
@@ -402,9 +404,14 @@ fn cancel_while_saving_to(
         if !request.is("PUT /v1/files?") && !request.is("POST /v1/uploads/u1/complete ") {
             return Reply::Send(server.answer(request));
         }
+        if matches!(saving, Saving::Late) {
+            cancel.now();
+            thread::sleep(Duration::from_secs(1));
+        }
         request.read_body();
         cancel.now();
         match saving {
+            Saving::Late => Reply::Send(server.save(request)),
             Saving::Slowly => {
                 let _busy = server.busy.lock().expect("busy");
                 thread::sleep(Duration::from_secs(1));
@@ -437,6 +444,16 @@ fn an_upload_that_the_server_saved_is_not_reported_as_cancelled() {
             assert_eq!(item.path, "file.bin");
             assert!(item.sha256.is_some() && item.sha256 == store.saved());
         }
+    }
+}
+
+/// By then the system has taken the whole body, and nothing can call it back.
+#[test]
+fn a_small_upload_may_be_saved_by_a_server_that_had_read_nothing_when_it_was_cancelled() {
+    for size in [0, 100 * 1024] {
+        let (result, store) = cancel_while_saving(size, Saving::Late);
+        let item = result.expect("the server has the file").item;
+        assert!(item.sha256.is_some() && item.sha256 == store.saved());
     }
 }
 

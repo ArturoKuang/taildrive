@@ -28,7 +28,10 @@ use tokio::time::{sleep, timeout};
 
 use crate::{FfiError, control::StopSignal, leftovers::Session};
 
-/// How long to look for the result of an upload that the server may be saving.
+/// How long to look for the result of an upload that the server may be saving. A server that has
+/// not read anything yet gets this time too. The system takes a small file at once and delivers it
+/// even after the client hangs up, so such an upload may still be saved, and to call it cancelled
+/// would be worse than the wait.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long one look at the remote file may take.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);

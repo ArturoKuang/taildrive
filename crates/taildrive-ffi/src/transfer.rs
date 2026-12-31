@@ -131,6 +131,8 @@ impl UploadTracker {
                 let done = sent_global.fetch_add(len, Ordering::Relaxed) + len;
                 let mut go_on = report(observer.as_deref(), done.min(total), total)
                     .inspect_err(|_| stop.cancel());
+                // Not once the socket has taken the chunk: that is known only afterwards, and by
+                // then the server may have saved the file.
                 if commits && remaining.is_empty() {
                     go_on = go_on.and_then(|()| stop.begin_commit());
                 }
