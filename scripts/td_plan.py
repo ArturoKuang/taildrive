@@ -49,6 +49,11 @@ def client_checks():
             *UI, android()]
 
 
+def formal_inputs(model):
+    return [*(model[k] for k in ("spec", "config", "deep_config", "canary_config")),
+            *(canary["config"] for canary in model.get("extra_canaries", []))]
+
+
 def verification(files, *, all_checks=False, staged=False):
     files = set(files)
     def touched(*prefixes):
@@ -94,8 +99,7 @@ def verification(files, *, all_checks=False, staged=False):
 
     models = []
     for model in MANIFEST["models"]:
-        paths = set(model["covered_files"])
-        paths.update(model[k] for k in ("spec", "config", "deep_config", "canary_config"))
+        paths = {*model["covered_files"], *formal_inputs(model)}
         if manifest or paths & files or (sync and model["name"] == "TailDriveSync3Way"):
             models.append(model)
     proofs = [p for p in MANIFEST["kani_proofs"] if manifest or

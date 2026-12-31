@@ -617,6 +617,13 @@ public protocol TailDriveFfiClientProtocol: AnyObject, Sendable {
 
     func deletePath(path: String, recursive: Bool) throws  -> DeleteResponse
 
+    /**
+     * Deletes a file or empty folder that is still the item from the caller's listing. Sync
+     * uses this so it never removes a version it has not seen. Fails with `409 ERR_CONFLICT`
+     * when the item changed and `409 ERR_NOT_EMPTY` when the folder gained children.
+     */
+    func deleteUnchanged(path: String, id: String, etag: String?) throws  -> DeleteResponse
+
     func downloadFile(remotePath: String, destLocalPath: String) throws
 
     func downloadWithProgress(remotePath: String, destLocalPath: String, observer: TransferObserver?) throws
@@ -635,8 +642,16 @@ public protocol TailDriveFfiClientProtocol: AnyObject, Sendable {
 
     func setSyncMode(path: String, syncMode: SyncMode) throws  -> SetSyncModeResponse
 
+    /**
+     * See `upload_with_progress` for `if_match`.
+     */
     func uploadFile(remotePath: String, localFilePath: String, ifMatch: String?) throws  -> UploadResult
 
+    /**
+     * `if_match` is the ETag of the version to replace. `None` creates the file. When another
+     * device changed or created the path first, the server keeps its version and this fails with
+     * `409 ERR_CONFLICT`. There is no unconditional overwrite.
+     */
     func uploadWithProgress(remotePath: String, localFilePath: String, ifMatch: String?, observer: TransferObserver?) throws  -> UploadResult
 
 }
@@ -746,6 +761,23 @@ open func deletePath(path: String, recursive: Bool)throws  -> DeleteResponse  {
 })
 }
 
+    /**
+     * Deletes a file or empty folder that is still the item from the caller's listing. Sync
+     * uses this so it never removes a version it has not seen. Fails with `409 ERR_CONFLICT`
+     * when the item changed and `409 ERR_NOT_EMPTY` when the folder gained children.
+     */
+open func deleteUnchanged(path: String, id: String, etag: String?)throws  -> DeleteResponse  {
+    return try  FfiConverterTypeDeleteResponse_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_taildrive_ffi_fn_method_taildrivefficlient_delete_unchanged(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(path),
+        FfiConverterString.lower(id),
+        FfiConverterOptionString.lower(etag),uniffiCallStatus
+    )
+})
+}
+
 open func downloadFile(remotePath: String, destLocalPath: String)throws   {try rustCallWithError(FfiConverterTypeFfiError_lift) {
         uniffiCallStatus in
     uniffi_taildrive_ffi_fn_method_taildrivefficlient_download_file(
@@ -839,6 +871,9 @@ open func setSyncMode(path: String, syncMode: SyncMode)throws  -> SetSyncModeRes
 })
 }
 
+    /**
+     * See `upload_with_progress` for `if_match`.
+     */
 open func uploadFile(remotePath: String, localFilePath: String, ifMatch: String?)throws  -> UploadResult  {
     return try  FfiConverterTypeUploadResult_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
         uniffiCallStatus in
@@ -851,6 +886,11 @@ open func uploadFile(remotePath: String, localFilePath: String, ifMatch: String?
 })
 }
 
+    /**
+     * `if_match` is the ETag of the version to replace. `None` creates the file. When another
+     * device changed or created the path first, the server keeps its version and this fails with
+     * `409 ERR_CONFLICT`. There is no unconditional overwrite.
+     */
 open func uploadWithProgress(remotePath: String, localFilePath: String, ifMatch: String?, observer: TransferObserver?)throws  -> UploadResult  {
     return try  FfiConverterTypeUploadResult_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
         uniffiCallStatus in
@@ -2829,6 +2869,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_taildrive_ffi_checksum_method_taildrivefficlient_delete_path() != 1429) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_taildrive_ffi_checksum_method_taildrivefficlient_delete_unchanged() != 38520) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_taildrive_ffi_checksum_method_taildrivefficlient_download_file() != 54620) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -2856,10 +2899,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_taildrive_ffi_checksum_method_taildrivefficlient_set_sync_mode() != 46344) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_taildrive_ffi_checksum_method_taildrivefficlient_upload_file() != 16826) {
+    if (uniffi_taildrive_ffi_checksum_method_taildrivefficlient_upload_file() != 21335) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_taildrive_ffi_checksum_method_taildrivefficlient_upload_with_progress() != 52830) {
+    if (uniffi_taildrive_ffi_checksum_method_taildrivefficlient_upload_with_progress() != 8442) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_taildrive_ffi_checksum_constructor_taildrivefficlient_new() != 42139) {

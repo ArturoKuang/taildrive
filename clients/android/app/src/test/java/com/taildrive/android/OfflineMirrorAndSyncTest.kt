@@ -452,6 +452,159 @@ class OfflineMirrorAndSyncTest {
         assertEquals("android-racing-edit", repo.readText("SecondBrain/${conflictFiles.first().name}"))
     }
 
+    private fun conflictCopies(folder: String, prefix: String): List<File> =
+        File(sharedMirrorDir, folder).listFiles().orEmpty().filter { it.name.startsWith("$prefix (conflict android-") }
+
+    @Test
+    fun remoteDeleteKeepsVersionUploadedAfterTheSnapshot() = runBlocking {
+        val repo = InMemoryTailDriveRepository()
+        repo.putFolder("Vault")
+        repo.putFolder("Vault/Daily")
+        repo.putFile("Vault/Daily/note.md", "v1")
+        val now = AtomicLong(1_700_000_000_000L)
+        val store = OfflineStore(metadataDir) { sharedMirrorDir }
+        val engine = OfflineSyncEngine(store, cacheDir, clockMs = { now.get() })
+        store.markFolderPinned("acct", "Vault")
+        engine.syncAccount("acct", repo)
+
+        now.addAndGet(10_000L)
+        assertTrue(File(sharedMirrorDir, "Vault/Daily").deleteRecursively())
+        var raced = false
+        repo.onBeforeDelete = { path ->
+            if (path == "Vault/Daily/note.md" && !raced) {
+                raced = true
+                repo.putFile(path, "edited on the Mac")
+            }
+        }
+
+        val summary = engine.syncAccount("acct", repo)
+        assertTrue(raced)
+        assertEquals("edited on the Mac", repo.readText("Vault/Daily/note.md"))
+        // The follow-up pass restores the edit on this device.
+        assertEquals(0, summary.deletedRemote)
+        assertEquals(1, summary.downloaded)
+        assertEquals("edited on the Mac", File(sharedMirrorDir, "Vault/Daily/note.md").readText())
+    }
+
+    @Test
+    fun remoteFolderDeleteKeepsFileThatReplacedTheFolder() = runBlocking {
+        val repo = InMemoryTailDriveRepository()
+        repo.putFolder("Vault")
+        repo.putFolder("Vault/Ideas")
+        val now = AtomicLong(1_700_000_000_000L)
+        val store = OfflineStore(metadataDir) { sharedMirrorDir }
+        val engine = OfflineSyncEngine(store, cacheDir, clockMs = { now.get() })
+        store.markFolderPinned("acct", "Vault")
+        engine.syncAccount("acct", repo)
+
+        now.addAndGet(10_000L)
+        assertTrue(File(sharedMirrorDir, "Vault/Ideas").delete())
+        var raced = false
+        repo.onBeforeDelete = { path ->
+            if (path == "Vault/Ideas" && !raced) {
+                raced = true
+                repo.remove(path)
+                repo.putFile(path, "now a file")
+            }
+        }
+
+        engine.syncAccount("acct", repo)
+        assertTrue(raced)
+        assertEquals("now a file", repo.readText("Vault/Ideas"))
+        assertEquals("now a file", File(sharedMirrorDir, "Vault/Ideas").readText())
+    }
+
+    @Test
+    fun newFileUploadKeepsBothVersionsWhenAnotherDeviceCreatesThePathFirst() = runBlocking {
+        val repo = InMemoryTailDriveRepository()
+        repo.putFolder("Vault")
+        val now = AtomicLong(1_700_000_000_000L)
+        val store = OfflineStore(metadataDir) { sharedMirrorDir }
+        val engine = OfflineSyncEngine(store, cacheDir, clockMs = { now.get() })
+        store.markFolderPinned("acct", "Vault")
+        engine.syncAccount("acct", repo)
+
+        now.addAndGet(10_000L)
+        File(sharedMirrorDir, "Vault/new.md").writeText("from android")
+        repo.onBeforeUpload = { path -> repo.putFile(path, "from the Mac") }
+
+        val summary = engine.syncAccount("acct", repo)
+        assertEquals("from the Mac", repo.readText("Vault/new.md"))
+        assertEquals("from the Mac", File(sharedMirrorDir, "Vault/new.md").readText())
+        assertEquals(1, summary.conflicts)
+        val copy = conflictCopies("Vault", "new").single()
+        assertEquals("from android", copy.readText())
+        assertEquals("from android", repo.readText("Vault/${copy.name}"))
+    }
+
+    @Test
+    fun sameContentCreatedOnTwoDevicesMakesNoConflictCopy() = runBlocking {
+        val repo = InMemoryTailDriveRepository()
+        repo.putFolder("Vault")
+        val now = AtomicLong(1_700_000_000_000L)
+        val store = OfflineStore(metadataDir) { sharedMirrorDir }
+        val engine = OfflineSyncEngine(store, cacheDir, clockMs = { now.get() })
+        store.markFolderPinned("acct", "Vault")
+        engine.syncAccount("acct", repo)
+
+        now.addAndGet(10_000L)
+        File(sharedMirrorDir, "Vault/same.md").writeText("same bytes")
+        var winner: String? = null
+        repo.onBeforeUpload = { path ->
+            repo.putFile(path, "same bytes")
+            winner = repo.etag(path)
+        }
+
+        val summary = engine.syncAccount("acct", repo)
+        assertEquals(0, summary.conflicts)
+        assertEquals(0, summary.uploaded)
+        assertEquals(winner, repo.etag("Vault/same.md"))
+        assertTrue(conflictCopies("Vault", "same").isEmpty())
+        assertEquals(0, engine.syncAccount("acct", repo).totalChanges)
+    }
+
+    @Test
+    fun standaloneFileRecreatedOnTwoDevicesKeepsBothVersions() = runBlocking {
+        val repo = InMemoryTailDriveRepository()
+        repo.putFolder("Docs")
+        repo.putFile("Docs/todo.md", "item 1")
+        val now = AtomicLong(1_700_000_000_000L)
+        val store = OfflineStore(metadataDir) { sharedMirrorDir }
+        val engine = OfflineSyncEngine(store, cacheDir, clockMs = { now.get() })
+        val staged = File(cacheDir, "todo.tmp").apply { writeText("item 1") }
+        val remote = repo.listAll("Docs").single()
+        val localFile = store.installPinnedFile("acct", remote, staged, explicitPin = true)
+
+        now.addAndGet(10_000L)
+        localFile.writeText("edited on android")
+        repo.remove("Docs/todo.md")
+        repo.onBeforeUpload = { path -> repo.putFile(path, "recreated on the Mac") }
+
+        val summary = engine.syncAccount("acct", repo)
+        assertEquals("recreated on the Mac", repo.readText("Docs/todo.md"))
+        assertEquals("recreated on the Mac", localFile.readText())
+        assertEquals(1, summary.conflicts)
+        val copy = conflictCopies("Docs", "todo").single()
+        assertEquals("edited on android", copy.readText())
+        assertEquals("edited on android", repo.readText("Docs/${copy.name}"))
+    }
+
+    @Test
+    fun manualUploadPicksAnotherNameWhenThePathIsTakenDuringTheUpload() = runBlocking {
+        val repo = InMemoryTailDriveRepository()
+        repo.putFolder("Camera Uploads")
+        val file = File(cacheDir, "photo.jpg").apply { writeText("android photo") }
+        val source = UploadSource(file, sha256(file.inputStream()), "image/jpeg")
+        repo.onBeforeUpload = { path -> repo.putFile(path, "photo from another phone") }
+
+        val item = uploadToDrive(
+            repo, "Camera Uploads/photo.jpg", source, "tag", {}, coordinator = TransferCoordinator(),
+        )
+        assertEquals("photo from another phone", repo.readText("Camera Uploads/photo.jpg"))
+        assertEquals(DrivePaths.conflict("Camera Uploads/photo.jpg", "android", "tag"), item.path)
+        assertEquals("android photo", repo.readText(item.path))
+    }
+
     @Test
     fun standalonePinnedFileSyncsTwoWayAndNeverDeletesRemoteIfRemovedLocally() = runBlocking {
         val repo = InMemoryTailDriveRepository()
@@ -669,6 +822,7 @@ class OfflineMirrorAndSyncTest {
         private val nodes = ConcurrentHashMap<String, Node>()
         private val seq = AtomicInteger(1)
         var onBeforeUpload: ((String) -> Unit)? = null
+        var onBeforeDelete: ((String) -> Unit)? = null
 
         fun putFolder(path: String) {
             val normalized = DrivePaths.normalize(path)
@@ -692,6 +846,8 @@ class OfflineMirrorAndSyncTest {
             nodes.remove(DrivePaths.normalize(path))
         }
 
+        fun etag(path: String): String? = nodes[DrivePaths.normalize(path)]?.etag
+
         fun exists(path: String): Boolean = nodes.containsKey(DrivePaths.normalize(path))
 
         fun readText(path: String): String = checkNotNull(nodes[DrivePaths.normalize(path)]).bytes.decodeToString()
@@ -713,7 +869,7 @@ class OfflineMirrorAndSyncTest {
                 val parent = p.substringBeforeLast('/', "")
                 if (parent != normalized) return@mapNotNull null
                 DriveItem(
-                    id = "item:$p",
+                    id = if (node.isFolder) "folder:$p" else "item:$p",
                     name = p.substringAfterLast('/'),
                     path = p,
                     type = if (node.isFolder) "folder" else "file",
@@ -736,9 +892,17 @@ class OfflineMirrorAndSyncTest {
             return DriveItem("folder:$normalized", normalized.substringAfterLast('/'), normalized, "folder", 0L, updatedAt = "2026-12-14T00:00:00Z")
         }
 
-        override suspend fun delete(path: String, recursive: Boolean): Quota {
+        override suspend fun delete(path: String, recursive: Boolean): Quota = remove(path, recursive) { true }
+
+        override suspend fun deleteUnchanged(item: DriveItem): Quota = remove(item.path, recursive = false) { node ->
+            if (node.isFolder) item.id == "folder:${item.path}" else node.etag == item.etag
+        }
+
+        private fun remove(path: String, recursive: Boolean, matches: (Node) -> Boolean): Quota {
             val normalized = DrivePaths.normalize(path)
+            onBeforeDelete?.invoke(normalized)
             val node = nodes[normalized] ?: throw DriveFailure("ERR_NOT_FOUND", "Not found", 404)
+            if (!matches(node)) throw DriveFailure("ERR_CONFLICT", "ETag mismatch", 409)
             if (node.isFolder && !recursive) {
                 val prefix = "$normalized/"
                 if (nodes.keys.any { it.startsWith(prefix) }) {
@@ -762,7 +926,7 @@ class OfflineMirrorAndSyncTest {
             onBeforeUpload = null
             hook?.invoke(normalized)
             val existing = nodes[normalized]
-            if (ifMatch != null && existing?.etag != ifMatch) {
+            if (existing?.etag != ifMatch || existing?.isFolder == true) {
                 throw DriveFailure("ERR_CONFLICT", "ETag mismatch", 409)
             }
             val bytes = source.file.readBytes()

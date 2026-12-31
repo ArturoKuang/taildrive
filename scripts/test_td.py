@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import td
-from td_plan import MANIFEST, ROOT, SYNC, verification
+from td_plan import MANIFEST, ROOT, SYNC, formal_inputs, verification
 from td_topics import TOPICS
 
 
@@ -63,7 +63,7 @@ class RoutingTests(unittest.TestCase):
         for model in MANIFEST["models"]:
             gate = "TLC + canary " + model["name"]
             self.assertIn(gate, everything)
-            for path in [*model["covered_files"], *(model[k] for k in ("spec", "config", "deep_config", "canary_config"))]:
+            for path in [*model["covered_files"], *formal_inputs(model)]:
                 self.assertIn(gate, names(path))
                 self.assertIn("Formal drift", names(path))
             self.assertIn("deep", verification([model["deep_config"]])[-1].argv)
