@@ -727,6 +727,43 @@ class OfflineMirrorAndSyncTest {
     }
 
     @Test
+    fun folderSetAsideForgetsEverythingInIt() = runBlocking {
+        val repo = InMemoryTailDriveRepository()
+        repo.putFolder("Vault")
+        repo.putFolder("Vault/docs")
+        repo.putFile("Vault/docs/child.md", "v1")
+        repo.putFolder("Vault/docs-other")
+        repo.putFile("Vault/docs-other/keep.md", "keep")
+        val now = AtomicLong(1_700_000_000_000L)
+        val store = OfflineStore(metadataDir) { sharedMirrorDir }
+        val engine = OfflineSyncEngine(store, cacheDir, clockMs = { now.get() })
+        store.markFolderPinned("acct", "Vault")
+        engine.syncAccount("acct", repo)
+
+        now.addAndGet(10_000L)
+        val child = File(sharedMirrorDir, "Vault/docs/child.md")
+        child.writeText("v2")
+        repo.remove("Vault/docs/child.md")
+        repo.putFile("Vault/docs", "a file now")
+        // The other device puts the folder back before this one lists the files again.
+        var listed = 0
+        repo.onBeforeList = { path ->
+            if (path == "Vault" && ++listed == 2) {
+                repo.remove("Vault/docs")
+                repo.putFolder("Vault/docs")
+                repo.putFile("Vault/docs/child.md", "v1")
+            }
+        }
+        val summary = engine.syncAccount("acct", repo)
+
+        assertTrue(listed >= 2)
+        assertEquals(0, summary.deletedRemote)
+        assertEquals("v1", repo.readText("Vault/docs/child.md"))
+        assertEquals("v1", child.readText())
+        assertEquals("v2", repo.readText("Vault/${conflictCopies("Vault", "docs").single().name}/child.md"))
+    }
+
+    @Test
     fun standaloneConflictCopyIsUploadedLaterWhenItsFirstUploadFails() = runBlocking {
         val repo = InMemoryTailDriveRepository()
         repo.putFolder("Docs")
@@ -1000,6 +1037,7 @@ class OfflineMirrorAndSyncTest {
         private val seq = AtomicInteger(1)
         var onBeforeUpload: ((String) -> Unit)? = null
         var onBeforeDelete: ((String) -> Unit)? = null
+        var onBeforeList: ((String) -> Unit)? = null
 
         fun putFolder(path: String) {
             val normalized = DrivePaths.normalize(path)
@@ -1039,6 +1077,7 @@ class OfflineMirrorAndSyncTest {
 
         override suspend fun list(path: String, cursor: String?): FilePage {
             val normalized = DrivePaths.normalize(path, allowRoot = true)
+            onBeforeList?.invoke(normalized)
             if (normalized.isNotEmpty() && nodes[normalized]?.isFolder != true) {
                 throw DriveFailure("ERR_NOT_FOUND", "Not found", 404)
             }

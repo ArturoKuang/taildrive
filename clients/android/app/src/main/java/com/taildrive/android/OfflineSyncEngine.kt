@@ -1409,7 +1409,8 @@ internal class OfflineSyncEngine(
 
     /**
      * Moves [local] to a free conflict name. The index forgets its path first, because after a crash
-     * a path that is indexed but missing looks like one the user deleted. [pinCopy] syncs a copy
+     * a path that is indexed but missing looks like one the user deleted. A folder takes everything
+     * in it along. Below a file that took the place of a folder, the user did delete it. [pinCopy] syncs a copy
      * outside pinned folders like any offline file, so a failed upload is retried.
      */
     private fun preserveLocalConflict(
@@ -1419,6 +1420,9 @@ internal class OfflineSyncEngine(
         occupiedRemotePaths: Set<String>,
         pinCopy: Boolean = false,
     ): String {
+        val contents = "${local.path}/"
+        fun isMoved(path: String) =
+            path == local.path || (local.kind == SyncNodeKind.Folder && path.startsWith(contents))
         val ts = SYNC_CONFLICT_TIME.format(Instant.ofEpochMilli(clockMs()))
         for (attempt in 0 until 100) {
             val tag = if (attempt == 0) ts else "$ts-$attempt"
@@ -1429,10 +1433,10 @@ internal class OfflineSyncEngine(
             siblingFile.parentFile?.mkdirs()
             offline.updateIndex(accountKey, mirrorRoot) { current ->
                 current.copy(
-                    entries = current.entries - local.path,
+                    entries = current.entries.filterKeys { !isMoved(it) },
                     pinnedFiles = if (pinCopy) current.pinnedFiles + siblingPath else current.pinnedFiles,
-                    syncedFiles = current.syncedFiles - local.path,
-                    syncedFolders = current.syncedFolders - local.path,
+                    syncedFiles = current.syncedFiles.filterKeys { !isMoved(it) },
+                    syncedFolders = current.syncedFolders.filterNot(::isMoved).toSet(),
                     // The next scan has to recognise the copy, even if this phone needs a safe name for it.
                     localNames = current.localNames + siblingPath,
                 )
