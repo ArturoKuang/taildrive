@@ -331,23 +331,7 @@ async fn delete_file(
         raw.split(',')
             .any(|cap| cap.trim().eq_ignore_ascii_case(SYNC_MODE_CAPABILITY))
     });
-    if !sync_mode_aware {
-        let check_path = path.clone();
-        let blocked = app
-            .state
-            .drive
-            .db
-            .run(move |conn| crate::sync_mode::touches_online_only(conn, &check_path, recursive))
-            .await?;
-        if blocked {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "ERR_CLIENT_OUTDATED",
-                "this file or folder is online-only; update TailDrive before deleting it",
-            ));
-        }
-    }
-    Ok(Json(app.state.drive.delete(path, recursive).await?))
+    Ok(Json(app.state.drive.delete(path, recursive, sync_mode_aware).await?))
 }
 
 #[derive(Deserialize)]

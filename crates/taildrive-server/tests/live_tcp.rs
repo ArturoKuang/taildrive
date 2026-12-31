@@ -624,6 +624,9 @@ struct DelayedStorage {
     measured_free: AtomicU64,
     publishes: AtomicUsize,
     disk_calls: AtomicUsize,
+    pause_disk: std::sync::atomic::AtomicBool,
+    disk_entered: Notify,
+    release_disk: Notify,
     publish_entered: Notify,
     block_publish: bool,
     release_publish: Notify,
@@ -637,6 +640,9 @@ impl DelayedStorage {
             measured_free: AtomicU64::new(free),
             publishes: AtomicUsize::new(0),
             disk_calls: AtomicUsize::new(0),
+            pause_disk: std::sync::atomic::AtomicBool::new(false),
+            disk_entered: Notify::new(),
+            release_disk: Notify::new(),
             publish_entered: Notify::new(),
             block_publish,
             release_publish: Notify::new(),
@@ -673,6 +679,10 @@ impl StorageBackend for DelayedStorage {
 
     async fn disk_free_bytes(&self) -> Result<Option<u64>, StorageError> {
         self.disk_calls.fetch_add(1, Ordering::SeqCst);
+        if self.pause_disk.swap(false, Ordering::SeqCst) {
+            self.disk_entered.notify_one();
+            self.release_disk.notified().await;
+        }
         sleep(Duration::from_millis(25)).await;
         Ok(Some(self.measured_free.load(Ordering::SeqCst)))
     }
@@ -1961,5 +1971,31 @@ async fn health_change_seq_and_tree_endpoint_track_mutations_and_pagination() {
     let h2 = client.health().await.unwrap();
     assert!(h2.change_seq.unwrap() > seq1);
 
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn legacy_delete_rechecks_online_only_after_storage_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = DelayedStorage::new(&dir, 10000, false).await;
+    let server = Server::start(config(&dir, 10000), Some(storage.clone())).await;
+    let client = server.typed();
+    put(&client, "album/image", b"photo").await;
+    storage.pause_disk.store(true, Ordering::SeqCst);
+    let delete = server
+        .http
+        .delete(server.url("/v1/files?path=album&recursive=true"))
+        .bearer_auth(TOKEN);
+    let task = tokio::spawn(delete.send());
+    timeout(Duration::from_secs(5), storage.disk_entered.notified())
+        .await
+        .unwrap();
+    client
+        .set_sync_mode("album/image", SyncMode::OnlineOnly)
+        .await
+        .unwrap();
+    storage.release_disk.notify_one();
+    let result = task.await.unwrap().unwrap();
+    assert_error(result, StatusCode::CONFLICT, "ERR_CLIENT_OUTDATED").await;
     server.stop().await;
 }

@@ -526,6 +526,7 @@ impl Drive {
         self: &Arc<Self>,
         path: DrivePath,
         recursive: bool,
+        sync_mode_aware: bool,
     ) -> ApiResult<DeleteResponse> {
         let drive = self.clone();
         self.tasks
@@ -541,6 +542,7 @@ impl Drive {
                         .db
                         .run(move |conn| {
                             let tx = conn.transaction()?;
+                            crate::sync_mode::check_delete(&tx, &path, recursive, sync_mode_aware)?;
                             let freed = db::delete_tree(&tx, &path, recursive)?;
                             let used = db::used_bytes(&tx)?;
                             tx.commit()?;
