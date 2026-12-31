@@ -81,7 +81,7 @@ internal fun UpdateBanner(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            val subtitle = buildString {
+                            val subtitle = updateState.unreachableNewer?.let(::olderReleaseNote) ?: buildString {
                                 if (phase.release.sizeBytes > 0L) append(formatSize(phase.release.sizeBytes))
                                 val noteLine = phase.release.notes.lineSequence().firstOrNull { it.isNotBlank() }?.trim()
                                 if (!noteLine.isNullOrBlank()) {
@@ -94,7 +94,7 @@ internal fun UpdateBanner(
                                     subtitle,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = contentColor.copy(alpha = 0.85f),
-                                    maxLines = 1,
+                                    maxLines = 3,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
@@ -285,6 +285,13 @@ internal fun UpdatesSettingsCard(
                             "New release available: ${phase.release.version}$sizePart",
                             style = MaterialTheme.typography.bodyMedium,
                         )
+                        updateState.unreachableNewer?.let { newer ->
+                            Text(
+                                olderReleaseNote(newer),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = LocalDriveColors.current.warning,
+                            )
+                        }
                         if (phase.release.notes.isNotBlank()) {
                             Text(
                                 phase.release.notes,
@@ -317,6 +324,13 @@ internal fun UpdatesSettingsCard(
                             "Update ${phase.release.version} downloaded and SHA-256 verified.",
                             style = MaterialTheme.typography.bodyMedium,
                         )
+                        updateState.unreachableNewer?.let { newer ->
+                            Text(
+                                olderReleaseNote(newer),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = LocalDriveColors.current.warning,
+                            )
+                        }
                         if (phase.release.notes.isNotBlank()) {
                             Text(
                                 phase.release.notes,
@@ -376,6 +390,9 @@ internal fun UpdatesSettingsCard(
         }
     }
 }
+
+internal fun olderReleaseNote(newer: AppUpdateRelease): String =
+    "The newer build ${newer.buildNumber} can't be reached right now. This is an older update."
 
 /** Updates are only accepted over HTTPS, so a server reached over plain HTTP is never used for them. */
 internal fun updateSourceText(serverUrl: String?): String =

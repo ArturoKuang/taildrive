@@ -346,6 +346,61 @@ class AppUpdateControllerTest {
         assertEquals(UpdatePhase.ReadyToInstall(newer, staged(newer)), phase)
     }
 
+    // Update never switches to an older release without asking.
+
+    @Test fun olderFallbackIsOfferedInsteadOfInstalled() = harness {
+        find(newer)
+        stage(fromGithub)
+        checkHandler = { server -> if (server != null) available(newer) else available(fromGithub) }
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        assertEquals(UpdatePhase.Available(fromGithub), phase)
+        assertEquals(newer, controller.state.value.unreachableNewer)
+        assertTrue(olderReleaseNote(newer).contains("build 50 can't be reached"))
+        assertNull(nextAction())
+        assertEquals(emptyList<Download>(), downloads)
+        check()
+        assertEquals("the note survives another check", newer, controller.state.value.unreachableNewer)
+        // The older file is downloaded already, so that check offers it as ready, still with a tap to go.
+        assertEquals(UpdatePhase.ReadyToInstall(fromGithub, staged(fromGithub)), phase)
+        assertNull(nextAction())
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        assertEquals(UpdateInstallAction.InstallApk(fromGithub, staged(fromGithub)), nextAction())
+    }
+
+    @Test fun olderFallbackAfterAFailedServerDownloadIsOfferedInsteadOfDownloaded() = harness {
+        find(newer)
+        checkHandler = { server -> available(if (server != null) newer else fromGithub) }
+        downloadHandler = { url, dest -> if (url == newer.downloadUrl) throw IOException("HTTP 404") else dest.writeBytes(payload) }
+        controller.downloadAndInstall(home, NetworkState.Connected)
+        assertEquals(UpdatePhase.Available(fromGithub), phase)
+        assertEquals(listOf(newer.downloadUrl), downloads.map { it.url })
+    }
+
+    @Test fun acceptedOlderReleaseDoesNotPauseChecksForTheNewerOneAfterARestart() = harness {
+        find(newer)
+        checkHandler = { server -> available(if (server != null) newer else fromGithub) }
+        repeat(2) { controller.downloadAndInstall(null, NetworkState.Disconnected) }
+        assertEquals(UpdatePhase.ReadyToInstall(fromGithub, staged(fromGithub)), phase)
+        restartApp()
+        assertEquals(newer, controller.state.value.unreachableNewer)
+        now += FAILED_CHECK_BACKOFF_MS
+        controller.maybeAutoCheck(home, NetworkState.Connected)
+        // The server answers again.
+        assertEquals(UpdatePhase.Available(newer), phase)
+    }
+
+    @Test fun newerReleaseIsOfferedAgainOnceTheServerAnswers() = harness {
+        find(newer)
+        checkHandler = { server -> available(if (server != null) newer else fromGithub) }
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        assertEquals(UpdatePhase.Available(fromGithub), phase)
+        start()
+        now += FAILED_CHECK_BACKOFF_MS
+        controller.maybeAutoCheck(home, NetworkState.Connected)
+        assertEquals(UpdatePhase.Available(newer), phase)
+        assertNull(controller.state.value.unreachableNewer)
+    }
+
     // A saved download that can no longer be installed is not offered unchecked.
 
     @Test fun expiredDownloadIsNotOfferedUntilACheckFindsItAgain() = harness {

@@ -805,6 +805,7 @@ internal class AppUpdateController(
     private suspend fun downloadLatest(known: AppUpdateRelease, server: Connection?, job: Job) {
         transition { it.copy(phase = UpdatePhase.Downloading(known, 0L, known.sizeBytes)) }
         val release = resolveRelease(server)
+        if (offerOlderInstead(known, release)) return
         val staged = try {
             download(release, server, job)
         } catch (cancelled: CancellationException) {
@@ -820,9 +821,24 @@ internal class AppUpdateController(
                 throw failure
             }
             if (fromGithub.downloadUrl == release.downloadUrl) throw failure
+            if (offerOlderInstead(known, fromGithub)) return
             return installStaged(fromGithub, download(fromGithub, null, job))
         }
         installStaged(release, staged)
+    }
+
+    /** The user agreed to [known], so an older release is only shown. Installing it takes another tap. */
+    private suspend fun offerOlderInstead(known: AppUpdateRelease, found: AppUpdateRelease): Boolean {
+        if (found.buildNumber >= known.buildNumber) return false
+        (checkStagedApk(found) as? StagedApk.Rejected)?.let { throw IOException(it.message) }
+        prefs.dismissedBuildNumber = null
+        transition {
+            it.copy(
+                phase = UpdatePhase.Available(found),
+                dismissedBuildNumber = null,
+            )
+        }
+        return true
     }
 
     private suspend fun resolveRelease(server: Connection?): AppUpdateRelease {
