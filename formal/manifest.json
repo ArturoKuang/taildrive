@@ -118,6 +118,10 @@
         {
           "config": "formal/tla/TailDriveSync3Way_CanaryCreateRace.cfg",
           "expected_invariant": "NoSilentEditLoss"
+        },
+        {
+          "config": "formal/tla/TailDriveSync3Way_CanaryConflictOrder.cfg",
+          "expected_invariant": "ConflictMoveIsNotADelete"
         }
       ],
       "covered_files": [
@@ -134,6 +138,7 @@
         "SyncWorker::sync",
         "ThreeWaySyncPlanner::plan",
         "OfflineSyncEngine::runFolderSyncPass",
+        "OfflineSyncEngine::preserveLocalConflict",
         "SyncWorker::runSingleSerialAction",
         "SyncWorker::runParallelRemoteFolderWave",
         "SyncWorker::runFullDuplexTransferWave",
@@ -170,6 +175,11 @@
           "name": "NonEmptyFolderProtected",
           "summary": "plan_folder_sync never plans DeleteRemote or DeleteLocal on a folder when any descendant on that side is being kept, uploaded, or downloaded (keep_remote_folders / keep_local_folders guard).",
           "harm": "Deleting a folder that still holds newly added or modified files on the other side, causing data loss or repeated 409 ERR_NOT_EMPTY sync failures."
+        },
+        {
+          "name": "ConflictMoveIsNotADelete",
+          "summary": "A path that is empty only because the client moved its file to a conflict copy is never planned for DeleteRemote, even when the client stopped between the two steps of the move.",
+          "harm": "The next sync takes an interrupted conflict move for a deletion by the user and deletes the other device's version from the server."
         },
         {
           "name": "EventualConvergence",
