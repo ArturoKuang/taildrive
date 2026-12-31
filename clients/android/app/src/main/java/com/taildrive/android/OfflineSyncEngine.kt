@@ -615,14 +615,14 @@ internal class OfflineSyncEngine(
                         }
                         if (local.kind == SyncNodeKind.Folder) {
                             val remaining = local.file.listFiles().orEmpty()
-                                .filterNot { isIgnoredMirrorName(it.name) }
+                                .filterNot { isDisposableMirrorName(it.name) }
                             if (remaining.isNotEmpty()) {
                                 unavailable += path
                                 needsFollowUp.set(true)
                                 continue
                             }
                             local.file.listFiles().orEmpty()
-                                .filter { isIgnoredMirrorName(it.name) }
+                                .filter { isDisposableMirrorName(it.name) }
                                 .forEach { it.delete() }
                         }
                         if (!local.file.exists() || local.file.delete()) {

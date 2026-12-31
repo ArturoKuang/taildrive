@@ -120,6 +120,11 @@ internal data class UnpinResult(
 )
 
 internal fun isIgnoredMirrorName(name: String): Boolean =
+    name.startsWith(".trashed-") || name == ".nomedia" || name == ".thumbnails" ||
+        isDisposableMirrorName(name)
+
+// Android owns its trash and media metadata. Ignoring them must not purge them.
+internal fun isDisposableMirrorName(name: String): Boolean =
     name == ".DS_Store" ||
         name == "Icon\r" ||
         name == "Thumbs.db" ||
@@ -725,9 +730,9 @@ internal class OfflineStore(
         if (!dir.isDirectory) return
         val children = dir.listFiles().orEmpty()
         for (child in children) {
-            if (child.isDirectory && !Files.isSymbolicLink(child.toPath())) {
+            if (child.isDirectory && !isIgnoredMirrorName(child.name) && !Files.isSymbolicLink(child.toPath())) {
                 pruneEmptySubtree(child, deleteRoot = true)
-            } else if (child.isFile && isIgnoredMirrorName(child.name)) {
+            } else if (child.isFile && isDisposableMirrorName(child.name)) {
                 child.delete()
             }
         }

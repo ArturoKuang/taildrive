@@ -575,6 +575,30 @@ class OfflineMirrorAndSyncTest {
     }
 
     @Test
+    fun trashRenamePropagatesDeletionWithoutUploadingAndroidMetadata() = runBlocking {
+        val repo = InMemoryTailDriveRepository()
+        repo.putFolder("Docs")
+        repo.putFile("Docs/note.md", "original")
+        val store = OfflineStore(metadataDir) { sharedMirrorDir }
+        val engine = OfflineSyncEngine(store, cacheDir)
+        store.markFolderPinned("acct", "Docs")
+        engine.syncAccount("acct", repo)
+        val dir = File(sharedMirrorDir, "Docs")
+        val trash = File(dir, ".trashed-1800000000-note.md")
+        assertTrue(File(dir, "note.md").renameTo(trash))
+        File(dir, ".nomedia").createNewFile()
+        File(dir, ".thumbnails").mkdir()
+        File(dir, ".thumbnails/preview.jpg").writeText("preview")
+        val result = engine.syncAccount("acct", repo)
+        assertFalse(repo.exists("Docs/note.md"))
+        assertEquals(1, result.deletedRemote)
+        assertEquals(emptyList<String>(), repo.listAll("Docs").map { it.name })
+        assertTrue(trash.exists())
+        store.unpinFolder("acct", "Docs")
+        assertEquals("original", trash.readText())
+    }
+
+    @Test
     fun standalonePinKeepsConcurrentEditDuringDownload() = runBlocking {
         val repo = InMemoryTailDriveRepository()
         repo.putFolder("Docs")
