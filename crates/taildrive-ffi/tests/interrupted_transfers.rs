@@ -5,7 +5,7 @@ use std::{
     net::{TcpListener, TcpStream},
     path::Path,
     sync::{
-        Arc,
+        Arc, Once,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -169,4 +169,76 @@ fn cancelling_an_upload_does_not_wait_for_stalled_replies() {
         aborted.load(Ordering::SeqCst),
         "the server must be told to drop the parts"
     );
+}
+
+/// Applies `change` to the source when the first part arrives. Every reply waits for it, so the
+/// rest of the file is read afterwards.
+fn upload_while_changing(change: impl Fn(&Path) + Send + Sync + 'static) {
+    const PART: usize = 64 * 1024;
+    let dir = tempfile::tempdir().expect("directory");
+    let source = dir.path().join("file");
+    std::fs::write(&source, vec![b'A'; 100 * PART]).expect("source");
+
+    let (completed, aborted) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (saw_complete, saw_abort) = (completed.clone(), aborted.clone());
+    let changed = Once::new();
+    let changing = source.clone();
+    let client = serve(move |head| {
+        if head.starts_with("POST /v1/uploads ") {
+            let session = format!(r#"{{"upload_id":"u1","part_size":{PART}}}"#);
+            let json = "Content-Type: application/json\r\n";
+            return Reply::Send(response("201 Created", json, session.as_bytes()));
+        }
+        if head.starts_with("PUT /v1/uploads/u1/parts/") {
+            changed.call_once(|| change(&changing));
+        } else if head.starts_with("POST /v1/uploads/u1/complete ") {
+            saw_complete.store(true, Ordering::SeqCst);
+        } else if head.starts_with("DELETE /v1/uploads/u1 ") {
+            saw_abort.store(true, Ordering::SeqCst);
+        }
+        Reply::Send(response("204 No Content", "", b""))
+    });
+
+    let error = client
+        .upload_file("file.bin".into(), text(&source), None)
+        .err();
+    assert!(
+        matches!(&error, Some(FfiError::Http { code, retryable: true, .. }) if code == "ERR_SOURCE_CHANGED"),
+        "{error:?}"
+    );
+    assert!(
+        !completed.load(Ordering::SeqCst),
+        "nothing may be committed"
+    );
+    assert!(aborted.load(Ordering::SeqCst), "the parts must be dropped");
+}
+
+fn open_for_writing(path: &Path) -> std::fs::File {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).open(path).expect("open source")
+}
+
+#[test]
+fn a_file_overwritten_during_its_upload_is_not_committed() {
+    upload_while_changing(|path| {
+        let mut file = open_for_writing(path);
+        file.write_all(&vec![b'B'; 100 * 64 * 1024]).expect("write");
+    });
+}
+
+#[test]
+fn a_file_that_grows_during_its_upload_is_not_committed() {
+    upload_while_changing(|path| {
+        let mut options = std::fs::OpenOptions::new();
+        let mut file = options.append(true).open(path).expect("open source");
+        file.write_all(b"more").expect("append");
+    });
+}
+
+#[test]
+fn a_file_that_shrinks_during_its_upload_is_retried() {
+    upload_while_changing(|path| open_for_writing(path).set_len(1).expect("truncate"));
 }

@@ -1,5 +1,5 @@
 use std::{
-    io::{self, Read},
+    io,
     path::Path,
     sync::{
         Arc,
@@ -20,7 +20,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{FfiError, UploadResult, control::StopSignal};
+use crate::{FfiError, UploadResult, control::StopSignal, source::UploadSource};
 
 /// Files at or below 4 MiB upload in a single `PUT /v1/files` (1 RTT, zero session overhead).
 const SINGLE_UPLOAD_LIMIT: u64 = 4 * 1024 * 1024;
@@ -153,27 +153,19 @@ pub(crate) async fn upload(
     permits: &Arc<Semaphore>,
 ) -> Result<UploadResult, FfiError> {
     let path_buf = local.to_path_buf();
-    let (std_file, size) = tokio::task::spawn_blocking(move || -> Result<(std::fs::File, u64), FfiError> {
-        let file = std::fs::File::open(&path_buf)?;
-        let meta = file.metadata()?;
-        if !meta.is_file() {
-            return Err(FfiError::Io {
-                message: "upload source must be a regular file".into(),
-            });
-        }
-        Ok((file, meta.len()))
-    })
-    .await
-    .map_err(|e| FfiError::Io {
-        message: e.to_string(),
-    })??;
+    let source = tokio::task::spawn_blocking(move || UploadSource::open(&path_buf))
+        .await
+        .map_err(|e| FfiError::Io {
+            message: e.to_string(),
+        })??;
+    let size = source.len();
 
     let tracker = Arc::new(UploadTracker::new(observer, size));
     let mime = mime_guess::from_path(remote).first_raw();
     tracker.report_exact(0)?;
 
     let sent = || (tracker.sent.load(Ordering::Relaxed).min(size), size);
-    let sending = send_file(client, remote, std_file, if_match, mime, &tracker, permits);
+    let sending = send_file(client, remote, source, if_match, mime, &tracker, permits);
     let response = tracker
         .stop
         .watch(tracker.observer.as_deref(), sent, sending)
@@ -188,7 +180,7 @@ pub(crate) async fn upload(
 async fn send_file(
     client: &TailDriveClient,
     remote: &str,
-    std_file: std::fs::File,
+    mut source: UploadSource,
     if_match: Option<&str>,
     mime: Option<&str>,
     tracker: &Arc<UploadTracker>,
@@ -198,12 +190,10 @@ async fn send_file(
     if size <= SINGLE_UPLOAD_LIMIT {
         let _permit = tracker.stop.acquire(permits).await?;
         let (bytes, digest) =
-            tokio::task::spawn_blocking(move || -> io::Result<(Bytes, String)> {
-                let mut file = std_file;
-                let mut buf = vec![0_u8; size as usize];
-                file.read_exact(&mut buf)?;
-                let digest = sha256_hex(&buf);
-                Ok((Bytes::from(buf), digest))
+            tokio::task::spawn_blocking(move || -> Result<(Bytes, String), FfiError> {
+                let bytes = source.read(size as usize)?;
+                let digest = sha256_hex(&bytes);
+                Ok((bytes, digest))
             })
             .await
             .map_err(|e| FfiError::Io {
@@ -223,7 +213,7 @@ async fn send_file(
             })
             .await?;
         let result =
-            upload_parts_parallel(client, &session, std_file, if_match, tracker, permits).await;
+            upload_parts_parallel(client, &session, source, if_match, tracker, permits).await;
         if result.is_err() {
             let abort = client.abort_upload(&session.upload_id);
             if tracker.stop.is_cancelled() {
@@ -245,7 +235,7 @@ async fn send_file(
 async fn upload_parts_parallel(
     client: &TailDriveClient,
     session: &InitUploadResponse,
-    std_file: std::fs::File,
+    mut source: UploadSource,
     if_match: Option<&str>,
     tracker: &Arc<UploadTracker>,
     permits: &Arc<Semaphore>,
@@ -296,17 +286,14 @@ async fn upload_parts_parallel(
     // Sequential disk reader producer (single sequential SSD pass).
     let reader_stop = tracker.stop.clone();
     let reader_handle = tokio::task::spawn_blocking(move || -> Result<(), FfiError> {
-        let mut file = std_file;
         let mut offset = 0_u64;
         while let Some((part_num, permit)) = permit_rx.blocking_recv() {
             if reader_stop.should_stop()? {
                 return Ok(());
             }
             let len = (total - offset).min(part_size) as usize;
-            let mut buf = vec![0_u8; len];
-            file.read_exact(&mut buf)?;
+            let bytes = source.read(len).inspect_err(|_| reader_stop.abort())?;
             offset += len as u64;
-            let bytes = Bytes::from(buf);
             if tx.blocking_send((part_num, bytes.clone(), permit)).is_err() {
                 return Ok(());
             }

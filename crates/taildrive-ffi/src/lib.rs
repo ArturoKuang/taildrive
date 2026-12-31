@@ -1,6 +1,7 @@
 mod control;
 mod download;
 mod models;
+mod source;
 mod sync;
 mod transfer;
 mod update;
