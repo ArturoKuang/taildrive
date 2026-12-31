@@ -91,8 +91,8 @@ internal data class OfflineIndex(
     val localNames: Set<String> = emptySet(),
     /** Folders that lost their files on the phone and got them back. Listed until the user has seen it. */
     val restoredFolders: Set<String> = emptySet(),
-    /** Uploads by path and SHA-256 that may have arrived without this phone knowing, see [recentUploads]. */
-    val unconfirmedUploads: Map<String, Map<String, Long>> = emptyMap(),
+    /** Uploads by path and SHA-256 that may arrive without this phone knowing, see [recentUploads]. */
+    val unconfirmedUploads: Map<String, Map<String, SentUpload>> = emptyMap(),
 ) {
     val totalBytes: Long get() = entries.values.sumOf { it.item.sizeBytes.coerceAtLeast(0L) }
     val hasPinnedTargets: Boolean get() = pinnedFolders.isNotEmpty() || pinnedFiles.isNotEmpty()
@@ -292,7 +292,7 @@ internal class OfflineStore(
     fun updateIndex(accountKey: String, transform: (OfflineIndex) -> OfflineIndex): OfflineIndex {
         synchronized(lock) {
             val current = load(accountKey)
-            val next = transform(current).withoutSettledUploads(current)
+            val next = transform(current).withSettledUploads(current)
             if (next != current) {
                 writeManifest(accountKey, next)
                 mutable.value = mutable.value + (accountKey to next)
@@ -448,7 +448,7 @@ internal class OfflineStore(
             it.copy(
                 entries = it.entries - path,
                 syncedFiles = it.syncedFiles - path,
-                unconfirmedUploads = it.unconfirmedUploads - path,
+                unconfirmedUploads = it.revertedUploads { sent -> sent == path },
                 localNames = it.localNames + copyPath,
             )
         }
@@ -529,7 +529,7 @@ internal class OfflineStore(
                     !it.startsWith(prefix) ||
                         !replaced && runCatching { resolveMirrorPath(root, it).isFile }.getOrDefault(false)
                 },
-                unconfirmedUploads = current.unconfirmedUploads.filterKeys { !it.startsWith(prefix) },
+                unconfirmedUploads = current.revertedUploads { it.startsWith(prefix) },
             )
         }
     }
@@ -677,7 +677,7 @@ internal class OfflineStore(
                 mirrorMarks = emptyMap(),
                 localNames = nextLocalNames,
                 pinnedFiles = nextPinnedFiles,
-                unconfirmedUploads = emptyMap(),
+                unconfirmedUploads = current.revertedUploads { true },
             )
             writeManifest(accountKey, next)
             mutable.value = mutable.value + (accountKey to next)
@@ -710,7 +710,7 @@ internal class OfflineStore(
                 entries = remaining,
                 pinnedFiles = current.pinnedFiles - path,
                 syncedFiles = current.syncedFiles - path,
-                unconfirmedUploads = current.unconfirmedUploads - path,
+                unconfirmedUploads = current.revertedUploads { it == path },
             )
             writeManifest(accountKey, next)
             mutable.value = mutable.value + (accountKey to next)
@@ -748,7 +748,7 @@ internal class OfflineStore(
                 unsyncable = current.unsyncable.filterNot { it.startsWith(prefix) }.toSet(),
                 localNames = current.localNames.filterNot { it.startsWith(prefix) }.toSet(),
                 restoredFolders = current.restoredFolders - folderPath,
-                unconfirmedUploads = current.unconfirmedUploads.filterKeys { !it.startsWith(prefix) },
+                unconfirmedUploads = current.revertedUploads { it.startsWith(prefix) },
             )
             writeManifest(accountKey, next)
             mutable.value = mutable.value + (accountKey to next)

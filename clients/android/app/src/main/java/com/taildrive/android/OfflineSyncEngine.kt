@@ -174,7 +174,9 @@ internal class OfflineSyncEngine(
             val total = syncMirror(accountKey, repository, onlyFolder)
             val now = clockMs()
             if (total != null) {
-                withContext(Dispatchers.IO) { offline.updateIndex(accountKey) { it.copy(lastSyncedAt = now) } }
+                withContext(Dispatchers.IO) {
+                    offline.updateIndex(accountKey) { it.copy(lastSyncedAt = now).withoutExpiredUploads(now) }
+                }
             }
             setState(accountKey) {
                 it.copy(
@@ -372,6 +374,7 @@ internal class OfflineSyncEngine(
         // Immediately record items already matching on both sides and prune absent baseline entries.
         val presentPaths = localItems.keys + remoteItems.keys
         fun isGone(path: String) = isBelow(path) && path !in presentPaths && !scan.isUncertain(path)
+        val uploading = actions.filterIsInstance<SyncPlanAction.Upload>().mapTo(HashSet()) { it.path }
         val updated = offline.updateIndex(accountKey, mirrorRoot) { current ->
             val nextEntries = LinkedHashMap(current.entries)
             val nextSyncedFiles = LinkedHashMap(current.withArrivedUploads(remoteItems, lookedAt).syncedFiles)
@@ -421,8 +424,8 @@ internal class OfflineSyncEngine(
                 // A file may have moved here after the scan saw it in its old place. The next pass tells.
                 unsyncable = current.unsyncable.filterNot { it.startsWith(prefix) }.toSet() +
                     scan.unsyncable.filter { it in current.unsyncable || it in previous?.unsyncable.orEmpty() },
-                // The listing has settled these. An upload that is planned below remembers its own.
-                unconfirmedUploads = current.unconfirmedUploads.filterKeys { !isBelow(it) || scan.isUncertain(it) },
+                // They did not arrive before this listing. While a file is sent again, they still can.
+                unconfirmedUploads = current.revertedUploads { isBelow(it) && !scan.isUncertain(it) && it !in uploading },
             )
         }
         // Only now, because a mark vouches for the baseline that was just saved. Before the baseline
@@ -599,7 +602,10 @@ internal class OfflineSyncEngine(
         val planned = uploadActions.mapNotNull { localItems[it.path] }
             .mapNotNull { local -> local.sha256?.let { local.path to it } }.toMap()
         val startedAt = clockMs()
-        val sent = planned.mapValues { (path, sha) -> known.recentUploads(path, startedAt) + (sha to startedAt) }
+        val earlier = offline.load(accountKey).withoutExpiredUploads(startedAt)
+        val sent = planned.mapValues { (path, sha) ->
+            earlier.unconfirmedUploads[path].orEmpty() + (sha to SentUpload(startedAt))
+        }
         offline.updateIndex(accountKey, mirrorRoot) { it.copy(unconfirmedUploads = it.unconfirmedUploads + sent) }
         val unanswered = ConcurrentHashMap<String, Long>()
         try { coroutineScope {
@@ -668,8 +674,9 @@ internal class OfflineSyncEngine(
                                             localSha256 = remoteSha,
                                         )
                                     ),
-                                )
+                                ).withoutUpload(path, digest.hex, earlier)
                             }
+                            unanswered -= path
                             uploaded.incrementAndGet()
                         } catch (cancelled: CancellationException) {
                             quotaBox.release(growth)
@@ -679,7 +686,7 @@ internal class OfflineSyncEngine(
                             if (!failure.retryable) {
                                 unanswered -= path
                                 offline.updateIndex(accountKey, mirrorRoot) {
-                                    it.copy(unconfirmedUploads = it.unconfirmedUploads - path)
+                                    it.withoutUpload(path, checkNotNull(local.sha256), earlier)
                                 }
                             }
                             if (failure.isLostUpload) {
@@ -697,7 +704,7 @@ internal class OfflineSyncEngine(
                                         // Deleted, or the same content. The next pass uploads or records it.
                                         unavailable += path
                                         needsFollowUp.set(true)
-                                    } else if (known.isOwnUpload(winner, clockMs())) {
+                                    } else if (earlier.isOwnUpload(winner, clockMs())) {
                                         // An earlier upload arrived only now. The next pass replaces it.
                                         offline.updateIndex(accountKey, mirrorRoot) { current ->
                                             current.copy(syncedFiles = current.syncedFiles + (path to winner.asBaseline()))
@@ -803,10 +810,14 @@ internal class OfflineSyncEngine(
             checkpoint.flush()
             offline.updateIndex(accountKey, mirrorRoot) { current ->
                 current.copy(
-                    unconfirmedUploads = current.unconfirmedUploads.mapNotNull { (path, sent) ->
-                        val sha = planned[path] ?: return@mapNotNull path to sent
-                        unanswered[path]?.let { endedAt -> path to sent + (sha to endedAt) }
-                    }.toMap(),
+                    unconfirmedUploads = current.unconfirmedUploads.mapValues { (path, sent) ->
+                        val sha = planned[path]
+                        // Otherwise it succeeded or was refused, and is settled already.
+                        if (sha == null || sent[sha] != SentUpload(startedAt)) return@mapValues sent
+                        unanswered[path]?.let { endedAt -> sent + (sha to SentUpload(endedAt)) }
+                            // It never started.
+                            ?: (sent - sha + earlier.unconfirmedUploads[path].orEmpty().filterKeys { it == sha })
+                    }.filterValues { it.isNotEmpty() },
                 )
             }
         }
@@ -1166,12 +1177,15 @@ internal class OfflineSyncEngine(
         if (!quotaBox.tryReserve(growth)) {
             throw DriveFailure("ERR_QUOTA_EXCEEDED", "Storage limit reached.", 507)
         }
+        val earlier = offline.load(accountKey)
         fun remember() {
             val now = clockMs()
             offline.updateIndex(accountKey, mirrorRoot) {
-                it.copy(unconfirmedUploads = it.unconfirmedUploads + (path to it.recentUploads(path, now) + (liveSha to now)))
+                val sent = it.recentUploads(path, now) + (liveSha to SentUpload(now))
+                it.copy(unconfirmedUploads = it.unconfirmedUploads + (path to sent))
             }
         }
+        fun forget() = offline.updateIndex(accountKey, mirrorRoot) { it.withoutUpload(path, liveSha, earlier) }
         var isSending = false
         try {
             if (existingRemote == null) ensureRemoteParents(repository, path)
@@ -1186,11 +1200,12 @@ internal class OfflineSyncEngine(
             )
             isSending = false
             quotaBox.commit(growth, result.quota)
+            forget()
             recordSyncedFile(accountKey, mirrorRoot, result.item, localFile, result.item.sha256 ?: liveSha)
         } catch (failure: Throwable) {
             quotaBox.release(growth)
             if (failure is DriveFailure && !failure.retryable) {
-                offline.updateIndex(accountKey, mirrorRoot) { it.copy(unconfirmedUploads = it.unconfirmedUploads - path) }
+                forget()
             } else if (isSending) {
                 remember()
             }
@@ -1460,7 +1475,7 @@ internal class OfflineSyncEngine(
                     localNames = current.localNames.filterNot(::isMoved).toSet() +
                         (current.localNames + current.syncedFiles.keys + current.syncedFolders)
                             .filter(::isMoved).map { siblingPath + it.removePrefix(local.path) } + siblingPath,
-                    unconfirmedUploads = current.unconfirmedUploads.filterKeys { !isMoved(it) },
+                    unconfirmedUploads = current.revertedUploads(::isMoved),
                 )
             }
             Files.move(local.file.toPath(), siblingFile.toPath(), StandardCopyOption.REPLACE_EXISTING)

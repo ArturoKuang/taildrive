@@ -113,7 +113,7 @@ class CancelledUploadTest : OfflineSyncTestCase() {
         assertEquals("Top v2", repo.readText("Notes/top.md"))
         assertEquals(phone("Notes/top.md").digest().hex, recorded.sha256)
         assertEquals(repo.etag("Notes/top.md"), recorded.etag)
-        assertEquals(emptyMap<String, Map<String, Long>>(), store.load("acct").unconfirmedUploads)
+        assertEquals(emptySet<String>(), store.load("acct").unconfirmedUploads.keys)
         assertEquals(OfflineSyncSummary(), sync(native))
     }
 
@@ -267,11 +267,16 @@ class CancelledUploadTest : OfflineSyncTestCase() {
     }
 
     @Test
-    fun anUploadIsForgottenOnceBothSidesAgree() = runBlocking {
+    fun anUploadIsNoLongerThisPhonesOwnOnceBothSidesAgree() = runBlocking {
         seedPinnedNotes()
         meetTheSameContent("Notes/top.md", 0)
         assertEquals(OfflineSyncSummary(), sync(native))
-        assertEquals(emptySet<String>(), store.load("acct").unconfirmedUploads.keys)
+        phone("Notes/top.md").writeText("next")
+        assertEquals(1, sync(native).uploaded)
+        repo.putFile("Notes/top.md", "same")
+        assertTrue(phone("Notes/top.md").delete())
+        assertEquals(OfflineSyncSummary(downloaded = 1), sync(native))
+        assertEquals("same", repo.readText("Notes/top.md"))
     }
 
     @Test
@@ -367,7 +372,230 @@ class CancelledUploadTest : OfflineSyncTestCase() {
             assertEquals("second $outcome", repo.readText("Single.md"))
         }
         assertEquals(emptyList<File>(), conflictCopies())
-        assertEquals(emptyMap<String, Map<String, Long>>(), store.load("acct").unconfirmedUploads)
+        assertTrue(store.load("acct").unconfirmedUploads.getValue("Single.md").values.all { it.reverted })
+    }
+
+    private suspend fun pinSingle(path: String) {
+        if (!repo.exists(path)) repo.putFile(path, "Top")
+        val item = native.listAll("").single { it.path == path }
+        store.installPinnedFile("acct", item, File(tempRoot, "dl").apply { writeText("Top") })
+    }
+
+    /**
+     * Another file in the same folder keeps it from looking emptied. [beforeRevert] runs between the cancelled
+     * upload of "mine" and the way back to "Top", [afterRevert] once both sides have "Top" again. Only then does
+     * the server save "mine". It accepts that, because ETags are content hashes: "Top" is what the upload names.
+     */
+    private suspend fun assertALateSaveKeepsTheRevertedVersion(
+        case: String,
+        single: Boolean,
+        beforeRevert: suspend (String) -> Unit = {},
+        afterRevert: suspend (String) -> Unit = {},
+    ) {
+        val path = if (single) "Single $case.md" else "Notes $case/top.md"
+        fun place() = store.mirrorTarget("acct", path)
+        if (single) {
+            pinSingle(path)
+        } else {
+            repo.putFolder("Notes $case")
+            repo.putFile("Notes $case/other.md", "Other")
+            repo.putFile(path, "Top")
+            pin("Notes $case", native)
+        }
+        place().writeText("mine")
+        cancelDuringUpload(path, Outcome.NotSaved) { sync(native) }
+        beforeRevert(path)
+        place().writeText("Top")
+        repeat(2) { sync(native) }
+        assertEquals(case, "Top", repo.readText(path))
+        afterRevert(path)
+
+        repo.putFile(path, "mine")
+        repeat(3) { sync(native) }
+        val versions = repo.listAll(path.substringBeforeLast('/', "")).filter { it.path.startsWith(path.removeSuffix(".md")) }
+        assertEquals("$path: ${versions.map { it.name }}", setOf("Top", "mine"), versions.map { repo.readText(it.path) }.toSet())
+        assertEquals(case, "mine", repo.readText(path))
+        assertEquals(case, "mine", place().readText())
+        assertEquals(case, OfflineSyncSummary(), sync(native))
+    }
+
+    @Test
+    fun aCancelledUploadSavedAfterARevertKeepsBothVersions() = runBlocking {
+        for (single in listOf(false, true)) {
+            assertALateSaveKeepsTheRevertedVersion("reverted", single)
+            assertALateSaveKeepsTheRevertedVersion("app restarted", single, afterRevert = { store = openStore() })
+            assertALateSaveKeepsTheRevertedVersion("edited in between", single, beforeRevert = {
+                phone(it).writeText("third")
+                assertEquals(1, sync(native).uploaded)
+            })
+            assertALateSaveKeepsTheRevertedVersion("sent twice", single, beforeRevert = {
+                assertEquals(1, sync(native).uploaded)
+                assertEquals("mine", repo.readText(it))
+                assertEquals(listOf(true), store.load("acct").unconfirmedUploads.getValue(it).values.map { sent -> sent.reverted })
+            })
+            assertALateSaveKeepsTheRevertedVersion("deleted in between", single, beforeRevert = {
+                assertTrue(phone(it).delete())
+                sync(native)
+            })
+            assertALateSaveKeepsTheRevertedVersion("conflict in between", single, beforeRevert = {
+                repo.putFile(it, "mac")
+                assertEquals(1, sync(native).conflicts)
+            })
+        }
+    }
+
+    @Test
+    fun aRevertedUploadIsRememberedWhenTheOfflineFilesAreSetUpAgain() = runBlocking {
+        fun folder(path: String) = path.substringBeforeLast('/')
+        assertALateSaveKeepsTheRevertedVersion("pinned again", false, afterRevert = { pin(folder(it), native) })
+        assertALateSaveKeepsTheRevertedVersion("unpinned", false, afterRevert = {
+            store.unpinFolder("acct", folder(it))
+            pin(folder(it), native)
+        })
+        assertALateSaveKeepsTheRevertedVersion("single unpinned", true, afterRevert = {
+            store.unpinFile("acct", it)
+            pinSingle(it)
+        })
+        assertALateSaveKeepsTheRevertedVersion("single pinned over an edit", true, beforeRevert = {
+            phone(it).writeText("third")
+            pinSingle(it)
+            assertEquals("Top", phone(it).readText())
+        })
+        assertALateSaveKeepsTheRevertedVersion("moved", false, afterRevert = {
+            sharedAccess = false
+            sync(native)
+        })
+    }
+
+    @Test
+    fun aRevertedUploadIsNeverTakenForThisPhonesOwn() = runBlocking {
+        seedPinnedNotes()
+        pinSingle("Single.md")
+        for (path in listOf("Notes/top.md", "Single.md")) {
+            for (case in listOf("deleted", "edited", "edited during the upload")) {
+                phone(path).writeText("mine $case")
+                cancelDuringUpload(path, Outcome.NotSaved) { sync(native) }
+                phone(path).writeText("Top")
+                sync(native)
+
+                // This phone cannot tell whether that is its own upload or another device's version.
+                if (case == "deleted") assertTrue(phone(path).delete()) else phone(path).writeText("later $case")
+                if (case == "edited during the upload") {
+                    repo.onBeforeUpload = { repo.putFile(path, "mine $case") }
+                } else {
+                    repo.putFile(path, "mine $case")
+                }
+                val summary = sync(native)
+                assertEquals("$path $case", if (case == "deleted") 0 else 1, summary.conflicts)
+                assertEquals("$path $case", 0, summary.deletedRemote)
+                assertEquals("mine $case", repo.readText(path))
+                assertEquals("mine $case", phone(path).readText())
+                if (case != "deleted") assertTrue(conflictCopies().any { it.readText() == "later $case" })
+                phone(path).writeText("Top")
+                sync(native)
+            }
+        }
+    }
+
+    @Test
+    fun anEditMadeAgainAfterARevertMakesNoCopy() = runBlocking {
+        seedPinnedNotes()
+        for (duringUpload in listOf(false, true)) {
+            repo.putFile("Notes/top.md", "Top")
+            sync(native)
+            phone("Notes/top.md").writeText("mine")
+            cancelDuringUpload("Notes/top.md", Outcome.NotSaved) { sync(native) }
+            phone("Notes/top.md").writeText("Top")
+            sync(native)
+            phone("Notes/top.md").writeText("mine")
+            if (duringUpload) repo.onBeforeUpload = { repo.putFile("Notes/top.md", "mine") } else repo.putFile("Notes/top.md", "mine")
+            sync(native)
+            assertEquals(OfflineSyncSummary(), sync(native))
+            assertEquals("mine", repo.readText("Notes/top.md"))
+            assertEquals(emptyList<File>(), conflictCopies())
+            assertTrue(phone("Notes/top.md").delete())
+            assertEquals(1, sync(native).deletedRemote)
+        }
+    }
+
+    @Test
+    fun aRevertedUploadIsForgottenAfter15Minutes() = runBlocking {
+        seedPinnedNotes()
+        phone("Notes/top.md").writeText("mine")
+        cancelDuringUpload("Notes/top.md", Outcome.NotSaved) { sync(native) }
+        phone("Notes/top.md").writeText("Top")
+        sync(native)
+        elapsedMs += 16 * 60_000L
+        repo.putFile("Notes/top.md", "mine")
+        assertEquals(OfflineSyncSummary(downloaded = 1), sync(native))
+        assertEquals(emptySet<String>(), store.load("acct").unconfirmedUploads.keys)
+    }
+
+    @Test
+    fun aFinishedUploadIsNotRemembered() = runBlocking {
+        seedPinnedNotes()
+        pinSingle("Single.md")
+        for (path in listOf("Notes/top.md", "Single.md")) {
+            for (text in listOf("v2", "v3")) {
+                phone(path).writeText(text)
+                assertEquals(1, sync(native).uploaded)
+            }
+            // Another device goes back to a version that this phone had written.
+            repo.putFile(path, "v2")
+            assertEquals(path, OfflineSyncSummary(downloaded = 1), sync(native))
+        }
+    }
+
+    @Test
+    fun aRefusalForgetsOnlyTheRefusedUpload() = runBlocking {
+        seedPinnedNotes()
+        pinSingle("Single.md")
+        val refusals = listOf(
+            DriveFailure("ERR_CONFLICT", "Another upload is in progress.", 409),
+            DriveFailure("ERR_NOT_FOUND", "Upload session not found.", 404),
+            DriveFailure("ERR_FORBIDDEN", "Not allowed.", 403),
+            DriveFailure("ERR_QUOTA_EXCEEDED", "Storage limit reached.", 507),
+        )
+        for (path in listOf("Notes/top.md", "Single.md")) {
+            for (refusal in refusals) {
+                // The refused upload can also have the same content as the one that is still being saved.
+                for (refused in listOf("v3", "v2")) {
+                    val case = "$path ${refusal.status} $refused"
+                    phone(path).writeText("v2 $case")
+                    cancelDuringUpload(path, Outcome.NotSaved) { sync(native) }
+                    phone(path).writeText("$refused $case")
+                    // Every attempt of this sync is refused.
+                    val refusing = object : TailDriveRepository by native {
+                        override suspend fun upload(
+                            path: String, source: UploadSource, progress: (TransferProgress) -> Unit, ifMatch: String?,
+                        ): UploadResult = throw refusal
+                    }
+                    assertEquals(case, 0, sync(refusing).uploaded)
+                    repo.putFile(path, "v2 $case")
+                    phone(path).writeText("v3 $case")
+                    assertEquals(case, 1, sync(native).uploaded)
+                    assertEquals("v3 $case", repo.readText(path))
+                    assertEquals(case, emptyList<File>(), conflictCopies())
+                }
+            }
+        }
+    }
+
+    @Test
+    fun anUploadThatNeverStartedDoesNotForgetAnEarlierOne() = runBlocking {
+        seedPinnedNotes()
+        phone("Notes/top.md").writeText("v2")
+        cancelDuringUpload("Notes/top.md", Outcome.NotSaved) { sync(native) }
+        phone("Notes/top.md").writeText("v3")
+        val full = object : TailDriveRepository by native {
+            override suspend fun health() = native.health().let { it.copy(quota = it.quota.copy(remainingBytes = 0L)) }
+        }
+        phone("Notes/top.md").writeText("v3 is longer than Top")
+        assertEquals(1, sync(full).skippedErrors)
+        repo.putFile("Notes/top.md", "v2")
+        assertEquals(OfflineSyncSummary(uploaded = 1), sync(native))
+        assertEquals("v3 is longer than Top", repo.readText("Notes/top.md"))
+        assertEquals(emptyList<File>(), conflictCopies())
     }
 
     @Test
