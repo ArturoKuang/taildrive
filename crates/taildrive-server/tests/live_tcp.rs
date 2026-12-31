@@ -1999,3 +1999,26 @@ async fn legacy_delete_rechecks_online_only_after_storage_probe() {
     assert_error(result, StatusCode::CONFLICT, "ERR_CLIENT_OUTDATED").await;
     server.stop().await;
 }
+
+#[tokio::test]
+async fn restart_reclaims_abandoned_spool_files_only() {
+    let dir = TempDir::new().unwrap();
+    let spool = dir.path().join("tmp");
+    std::fs::create_dir(&spool).unwrap();
+    let abandoned = tempfile::NamedTempFile::new_in(&spool)
+        .unwrap()
+        .into_temp_path()
+        .keep()
+        .unwrap();
+    std::fs::write(&abandoned, b"interrupted upload").unwrap();
+    let unrelated = spool.join("unrelated");
+    std::fs::write(&unrelated, b"keep").unwrap();
+    let server = Server::start(config(&dir, 1000), None).await;
+    assert!(!abandoned.exists());
+    assert!(unrelated.exists());
+    assert!(
+        App::new(config(&dir, 1000)).await.is_err(),
+        "must not sweep an active spool"
+    );
+    server.stop().await;
+}

@@ -57,8 +57,9 @@ impl App {
         config: Config,
         storage: Arc<dyn StorageBackend>,
     ) -> StartupResult<Self> {
-        let reader = reader::Reader::open(&config, storage.clone()).await?;
-        let drive = Drive::new(&config, storage).await?;
+        // Acquire the data directory lock before either store performs recovery.
+        let drive = Drive::new(&config, storage.clone()).await?;
+        let reader = reader::Reader::open(&config, storage).await?;
         let thumbnails = Arc::new(thumbnails::ThumbnailService::new(&config.data_dir));
         Ok(Self {
             state: Arc::new(AppState {

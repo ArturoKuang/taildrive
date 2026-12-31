@@ -16,7 +16,6 @@ use taildrive_core::{
     path::DrivePath,
 };
 use tokio::{
-    fs,
     sync::{Mutex, RwLock},
 };
 use tokio_util::task::TaskTracker;
@@ -97,16 +96,16 @@ impl Drive {
         storage: Arc<dyn StorageBackend>,
     ) -> StartupResult<Arc<Self>> {
         let spool_dir = config.data_dir.join("tmp");
-        fs::create_dir_all(&spool_dir).await?;
-        let db = Db::open(config.data_dir.join("taildrive.db")).await?;
         let tasks = TaskTracker::new();
+        let spool = Spool::open(config.data_dir.clone(), tasks.clone()).await?;
+        let db = Db::open(config.data_dir.join("taildrive.db")).await?;
         let stream = StreamEngine::new(storage.clone(), config.stream_cache_bytes);
         let drive = Arc::new(Self {
             db,
             storage,
             stream,
             meta_cache: MetaCache::new(),
-            spool: Spool::new(spool_dir.clone(), tasks.clone()),
+            spool,
             spool_dir,
             quota_limit: config.quota_bytes,
             floor: config.free_floor_bytes,
