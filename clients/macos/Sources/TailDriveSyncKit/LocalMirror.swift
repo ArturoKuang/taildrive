@@ -309,6 +309,24 @@ struct LocalMirror {
         }
     }
 
+    /// Confirms `path` is still gone before its remote copy is deleted. After a case-only rename,
+    /// `lstat` on the old name finds the new one, so an apparent match is checked name by name.
+    func validateAbsent(_ path: String) throws {
+        let target = try destination(for: path)
+        do {
+            try validate(target, expected: nil, path: path)
+        } catch SyncError.changed {
+            var directory = root.path
+            for segment in path.split(separator: "/") {
+                let names = try files.contentsOfDirectory(atPath: directory)
+                let name = String(segment)
+                guard names.contains(name) || names.contains(name + PlaceholderStub.suffix) else { return }
+                directory += "/" + segment
+            }
+            throw SyncError.changed(path)
+        }
+    }
+
     func preserveConflict(
         path: String, expected: LocalEntry, occupiedRemotePaths: Set<String>
     ) throws -> String {

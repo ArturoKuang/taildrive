@@ -1734,8 +1734,7 @@ final class SyncWorker: @unchecked Sendable {
                     return
                 }
                 do {
-                    let target = try mirror.destination(for: path)
-                    try mirror.validate(target, expected: nil, path: path)
+                    try mirror.validateAbsent(path)
                     var updatedQuota: QuotaInfo?
                     do {
                         let result = try client.deletePath(path: path, recursive: false)

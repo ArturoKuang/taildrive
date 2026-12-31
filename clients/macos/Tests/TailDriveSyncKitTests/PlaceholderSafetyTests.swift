@@ -93,4 +93,22 @@ extension TailDriveSyncKitTests {
             XCTAssertEqual(try rig.remotePaths(), ["cam", "cam/A.txt", "cam/a.txt"])
         }
     }
+
+    func testCaseOnlyRenamesDoNotLeaveTheOldNameInTheCloud() throws {
+        try withRig { rig in
+            let files = FileManager.default
+            try rig.seed("Docs/Note.txt", "text")
+            try rig.seed("Todo.txt", "todo")
+            let worker = try rig.worker()
+            try worker.sync { _ in }
+            try files.moveItem(at: rig.folder.appendingPathComponent("Docs"), to: rig.folder.appendingPathComponent("docs"))
+            try files.moveItem(
+                at: rig.folder.appendingPathComponent("Todo.txt"), to: rig.folder.appendingPathComponent("todo.txt")
+            )
+            for _ in 0..<3 { try worker.sync { _ in } }
+
+            XCTAssertEqual(try rig.remotePaths(), ["docs", "docs/Note.txt", "todo.txt"])
+            XCTAssertEqual(try? rig.remoteText("docs/Note.txt"), "text")
+        }
+    }
 }
