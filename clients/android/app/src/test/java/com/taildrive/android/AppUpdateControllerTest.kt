@@ -1,0 +1,142 @@
+package com.taildrive.android
+
+import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class AppUpdateControllerTest {
+    private val home = Connection.parse("https://home.example.ts.net", "home-token")
+    private val payload = "verified-apk".encodeToByteArray()
+    private val fromServer = release(49L, "https://home.example.ts.net/v1/updates/artifacts/app.apk")
+    private val fromGithub = release(49L, "https://github.com/example/releases/app.apk")
+
+    // Progress belongs to its own download.
+
+    @Test fun lateProgressFromACancelledDownloadIsIgnored() = harness {
+        find(fromGithub)
+        downloadHandler = { _, _ -> awaitCancellation() }
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        controller.cancelDownload()
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        assertTrue(progress[1](3L, 12L))
+        val before = phase
+        now += 1_000L
+        assertFalse("a cancelled download is told to stop", progress[0](9L, 12L))
+        assertEquals(before, phase)
+    }
+
+    private fun release(build: Long, url: String) = AppUpdateRelease(
+        version = "0.1.0-main.$build",
+        channel = "main",
+        buildNumber = build,
+        commitSha = "$build".padEnd(40, '0'),
+        shortSha = "sha$build",
+        publishedAt = "2026-12-07T00:00:00Z",
+        releaseUrl = "https://github.com/example/releases/$build",
+        notes = "",
+        artifactKey = ANDROID_UPDATE_ARTIFACT_KEY,
+        downloadUrl = url,
+        sha256 = sha256(payload.inputStream()).hex,
+        sizeBytes = payload.size.toLong(),
+    )
+
+    private fun harness(block: suspend Harness.() -> Unit) {
+        val dir = Files.createTempDirectory("taildrive-updater-test-").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            runBlocking { Harness(dir, scope).block() }
+        } finally {
+            scope.cancel()
+            dir.deleteRecursively()
+        }
+    }
+
+    private data class Download(val url: String, val origin: String?, val token: String?)
+
+    private inner class Harness(private val dir: File, private val scope: CoroutineScope) : UpdateBackend {
+        val prodBuild = AppBuildInfo("0.1.0-main.48", "main", 48L, "a".repeat(40), "aaaaaaa", "")
+        val devBuild = AppBuildInfo("0.1.0-dev", "dev", 0L, "dev", "dev", "")
+        val prefs = TestPreferences()
+        val downloads = mutableListOf<Download>()
+        val progress = mutableListOf<(Long, Long) -> Boolean>()
+        var checks = 0
+        var now = 1_000_000_000L
+        var abiSupported = true
+        var apkProblem: String? = null
+        var buildInfo: suspend () -> AppBuildInfo = { prodBuild }
+        var checkHandler: suspend (server: String?) -> UpdateCheckOutcome = { available(fromGithub) }
+        var downloadHandler: suspend (url: String, dest: File) -> Unit = { _, dest -> dest.writeBytes(payload) }
+        val controller by lazy { newController() }
+        val phase get() = controller.state.value.phase
+
+        fun newController() = AppUpdateController(
+            scope = scope,
+            backend = this,
+            prefs = prefs,
+            cacheRoot = dir,
+            ioDispatcher = Dispatchers.Unconfined,
+            clockMs = { now },
+            isAbiSupported = { abiSupported },
+            validateApk = { apkProblem },
+            fallbackBuildInfo = { prodBuild },
+        )
+
+        fun available(release: AppUpdateRelease) = UpdateCheckOutcome.Available(prodBuild, release)
+        fun staged(release: AppUpdateRelease) = stagedApkFile(dir, release)
+        fun stage(release: AppUpdateRelease) = staged(release).apply {
+            parentFile?.mkdirs()
+            writeBytes(payload)
+        }
+        fun start() = controller.initialize({ null }, { NetworkState.Disconnected })
+        fun check() = controller.checkForUpdates(manual = true, connection = null, network = NetworkState.Disconnected)
+        fun find(release: AppUpdateRelease) {
+            checkHandler = { available(release) }
+            check()
+        }
+        suspend fun nextAction() = withTimeoutOrNull(200L) { controller.installActions.first() }
+
+        override suspend fun currentBuildInfo() = buildInfo()
+
+        override suspend fun checkForUpdate(
+            artifactKey: String,
+            serverBaseUrl: String?,
+            bearerToken: String?,
+            allowDevUpgrade: Boolean,
+        ): UpdateCheckOutcome {
+            checks++
+            return checkHandler(serverBaseUrl)
+        }
+
+        override suspend fun downloadArtifact(
+            release: AppUpdateRelease,
+            destPath: String,
+            authOrigin: String?,
+            bearerToken: String?,
+            onProgress: (downloadedBytes: Long, totalBytes: Long) -> Boolean,
+        ) {
+            downloads += Download(release.downloadUrl, authOrigin, bearerToken)
+            progress += onProgress
+            downloadHandler(release.downloadUrl, File(destPath))
+        }
+    }
+
+    private class TestPreferences : UpdatePreferences {
+        override var autoCheckEnabled = true
+        override var lastCheckedAtMs = 0L
+        override var dismissedBuildNumber: Long? = null
+    }
+}

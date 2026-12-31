@@ -26,6 +26,7 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -596,6 +597,7 @@ internal class AppUpdateController(
         }
 
         downloadJob = scope.launch {
+            val job = coroutineContext.job
             val targetFile = stagedApkFile(cacheRoot, release)
             try {
                 val alreadyVerified = withContext(ioDispatcher) { isVerifiedStagedApk(targetFile, release) }
@@ -622,10 +624,12 @@ internal class AppUpdateController(
                         ) { downloaded, total ->
                             val now = clockMs()
                             val effectiveTotal = if (total > 0L) total else release.sizeBytes
+                            // The native call can outlive a cancel, when a retry may own the phase.
+                            if (!job.isActive) return@downloadArtifact false
                             if (now - lastReportMs >= 100L || (effectiveTotal > 0L && downloaded >= effectiveTotal)) {
                                 lastReportMs = now
                                 mutable.update { existing ->
-                                    if (existing.phase is UpdatePhase.Downloading) {
+                                    if (job.isActive && existing.phase is UpdatePhase.Downloading) {
                                         existing.copy(
                                             phase = UpdatePhase.Downloading(release, downloaded, effectiveTotal),
                                         )
