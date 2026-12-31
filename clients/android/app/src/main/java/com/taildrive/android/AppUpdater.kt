@@ -500,6 +500,8 @@ internal class AppUpdateController(
             }
             return
         }
+        // Checking replaces the phase, so hold on to a release a failed check must not lose.
+        val knownRelease = current.availableRelease
         checkJob = scope.launch {
             if (manual) {
                 mutable.update { it.copy(phase = UpdatePhase.Checking) }
@@ -557,7 +559,7 @@ internal class AppUpdateController(
             } catch (failure: Exception) {
                 if (manual) {
                     mutable.update {
-                        it.copy(phase = UpdatePhase.Error(formatUpdateError(failure), it.availableRelease))
+                        it.copy(phase = UpdatePhase.Error(formatUpdateError(failure), knownRelease))
                     }
                 }
             }

@@ -24,6 +24,26 @@ class AppUpdateControllerTest {
     private val fromServer = release(49L, "https://home.example.ts.net/v1/updates/artifacts/app.apk")
     private val fromGithub = release(49L, "https://github.com/example/releases/app.apk")
 
+    // A failed manual check keeps what was already found.
+
+    @Test fun failedManualCheckKeepsAKnownRelease() = harness {
+        find(fromGithub)
+        checkHandler = { throw IOException("unreachable") }
+        check()
+        assertEquals(UpdatePhase.Error("unreachable", fromGithub), phase)
+    }
+
+    @Test fun failedManualCheckKeepsADownloadedRelease() = harness {
+        find(fromGithub)
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        nextAction()
+        checkHandler = { throw IOException("unreachable") }
+        check()
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        assertEquals(UpdateInstallAction.InstallApk(fromGithub, staged(fromGithub)), nextAction())
+        assertEquals(1, downloads.size)
+    }
+
     // Progress belongs to its own download.
 
     @Test fun lateProgressFromACancelledDownloadIsIgnored() = harness {
