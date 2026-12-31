@@ -9,7 +9,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
@@ -64,6 +66,54 @@ class AppUpdateControllerTest {
         assertEquals(UpdatePhase.NeedsInstallPermission(fromGithub, staged(fromGithub)), phase)
         controller.onInstallPermissionResult(granted = true)
         assertEquals(UpdateInstallAction.InstallApk(fromGithub, staged(fromGithub)), nextAction())
+    }
+
+    // Automatic checks back off and wait for the real build info.
+
+    @Test fun failedAutomaticChecksBackOff() = harness {
+        checkHandler = { throw IOException("unreachable") }
+        start()
+        assertEquals(1, checks)
+        repeat(5) { controller.maybeAutoCheck(null, NetworkState.Disconnected) }
+        assertEquals(1, checks)
+        now += 15 * 60_000L
+        repeat(2) { controller.maybeAutoCheck(null, NetworkState.Disconnected) }
+        assertEquals(2, checks)
+        now += 15 * 60_000L
+        controller.maybeAutoCheck(null, NetworkState.Disconnected)
+        assertEquals("the wait doubles", 2, checks)
+        now += 15 * 60_000L
+        controller.maybeAutoCheck(null, NetworkState.Disconnected)
+        assertEquals(3, checks)
+    }
+
+    @Test fun automaticChecksWaitForTheRealBuildInfo() = harness {
+        val gate = CompletableDeferred<Unit>()
+        buildInfo = { gate.await(); devBuild }
+        start()
+        controller.maybeAutoCheck(home, NetworkState.Connected)
+        controller.onServerLatestBuild(49L, home, NetworkState.Connected)
+        assertEquals(0, checks)
+        gate.complete(Unit)
+        controller.maybeAutoCheck(home, NetworkState.Connected)
+        assertEquals(0, checks)
+    }
+
+    @Test fun observedServerBuildsAndNetworkChangesStartChecks() = harness {
+        prefs.lastCheckedAtMs = now
+        val network = MutableStateFlow(NetworkState.Offline)
+        val serverBuild = MutableStateFlow<Long?>(null)
+        val servers = mutableListOf<String?>()
+        checkHandler = { server -> servers += server; available(fromGithub) }
+        val observing = scope.launch { controller.observe({ home }, { network.value }, network, serverBuild) }
+        serverBuild.value = 48L
+        serverBuild.value = 49L
+        assertEquals(emptyList<String?>(), servers)
+        network.value = NetworkState.Connected
+        assertEquals(listOf<String?>(home.url), servers)
+        network.value = NetworkState.Disconnected
+        assertEquals(1, servers.size)
+        observing.cancel()
     }
 
     // A failed manual check keeps what was already found.
@@ -129,7 +179,7 @@ class AppUpdateControllerTest {
 
     private data class Download(val url: String, val origin: String?, val token: String?)
 
-    private inner class Harness(private val dir: File, private val scope: CoroutineScope) : UpdateBackend {
+    private inner class Harness(private val dir: File, val scope: CoroutineScope) : UpdateBackend {
         val prodBuild = AppBuildInfo("0.1.0-main.48", "main", 48L, "a".repeat(40), "aaaaaaa", "")
         val devBuild = AppBuildInfo("0.1.0-dev", "dev", 0L, "dev", "dev", "")
         val prefs = TestPreferences()

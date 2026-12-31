@@ -21,9 +21,12 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
@@ -33,6 +36,7 @@ import kotlinx.coroutines.withContext
 internal const val ANDROID_UPDATE_ARTIFACT_KEY = "android-apk-arm64"
 internal const val ANDROID_REQUIRED_ABI = "arm64-v8a"
 internal val UPDATE_CHECK_INTERVAL_MS = TimeUnit.HOURS.toMillis(4)
+internal val FAILED_CHECK_BACKOFF_MS = TimeUnit.MINUTES.toMillis(15)
 internal val STALE_APK_MAX_AGE_MS = TimeUnit.HOURS.toMillis(24)
 
 internal data class AppBuildInfo(
@@ -443,6 +447,23 @@ internal class AppUpdateController(
     private var announcedServerBuild: Long? = null
     private var lastObservedServerBuild: Long = 0L
     private var permissionPromptOpen = false
+    private var initialized = false
+    private var failedAutoChecks = 0
+    private var lastAutoCheckFailureAtMs = 0L
+
+    /** Runs the automatic checks: at start, when the network changes and when the server has a newer build. */
+    suspend fun observe(
+        connection: () -> Connection?,
+        currentNetwork: () -> NetworkState,
+        networkChanges: Flow<NetworkState>,
+        serverBuilds: Flow<Long?>,
+    ) = coroutineScope {
+        initialize(connection, currentNetwork)
+        launch {
+            serverBuilds.distinctUntilChanged().collect { onServerLatestBuild(it, connection(), currentNetwork()) }
+        }
+        networkChanges.collect { maybeAutoCheck(connection(), it) }
+    }
 
     fun initialize(connectionProvider: () -> Connection?, networkProvider: () -> NetworkState) {
         scope.launch {
@@ -455,6 +476,8 @@ internal class AppUpdateController(
             withContext(ioDispatcher) {
                 cleanupStaleUpdateApks(cacheRoot, currentShortSha = build?.shortSha, nowMs = clockMs())
             }
+            // The build info set until now is a guess that can mistake a local build for a release.
+            initialized = true
             maybeAutoCheck(connectionProvider(), networkProvider())
         }
     }
@@ -469,7 +492,7 @@ internal class AppUpdateController(
 
     fun onServerLatestBuild(remoteBuildNumber: Long?, connection: Connection?, network: NetworkState) {
         announcedServerBuild = remoteBuildNumber ?: return
-        if (isServerBuildDue(mutable.value)) {
+        if (initialized && isServerBuildDue(mutable.value)) {
             checkForUpdates(manual = false, connection = connection, network = network)
         }
     }
@@ -483,13 +506,20 @@ internal class AppUpdateController(
     )
 
     fun maybeAutoCheck(connection: Connection?, network: NetworkState) {
-        if (network == NetworkState.Offline) return
+        if (!initialized || network == NetworkState.Offline || isBackingOff()) return
         val current = mutable.value
         if (current.isBusy) return
         val scheduled = current.availableRelease == null &&
             shouldRunScheduledAutoCheck(current.autoCheckEnabled, current.currentBuild, prefs.lastCheckedAtMs, clockMs())
         if (!scheduled && !isServerBuildDue(current)) return
         checkForUpdates(manual = false, connection = connection, network = network)
+    }
+
+    private fun isBackingOff(): Boolean {
+        if (failedAutoChecks == 0) return false
+        val waitMs = (FAILED_CHECK_BACKOFF_MS shl (failedAutoChecks - 1).coerceAtMost(4))
+            .coerceAtMost(UPDATE_CHECK_INTERVAL_MS)
+        return clockMs() - lastAutoCheckFailureAtMs in 0L until waitMs
     }
 
     fun checkForUpdates(manual: Boolean, connection: Connection?, network: NetworkState) {
@@ -530,6 +560,7 @@ internal class AppUpdateController(
                     )
                 }
                 prefs.lastCheckedAtMs = clockMs()
+                failedAutoChecks = 0
                 lastObservedServerBuild = maxOf(lastObservedServerBuild, serverBuild)
                 when (outcome) {
                     is UpdateCheckOutcome.UpToDate -> {
@@ -573,6 +604,9 @@ internal class AppUpdateController(
                     mutable.update {
                         it.copy(phase = UpdatePhase.Error(formatUpdateError(failure), knownRelease))
                     }
+                } else {
+                    failedAutoChecks++
+                    lastAutoCheckFailureAtMs = clockMs()
                 }
             }
         }

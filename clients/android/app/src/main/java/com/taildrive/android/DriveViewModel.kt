@@ -234,13 +234,12 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
         }
         viewModelScope.launch {
             state.first { !it.initializing }
-            updater.initialize({ state.value.connection }, drive.network::current)
-            launch {
-                state.map { it.health?.latestBuildNumber }.distinctUntilChanged().collect {
-                    updater.onServerLatestBuild(it, state.value.connection, drive.network.current())
-                }
-            }
-            network.collect { updater.maybeAutoCheck(state.value.connection, it) }
+            updater.observe(
+                connection = { state.value.connection },
+                currentNetwork = drive.network::current,
+                networkChanges = network,
+                serverBuilds = state.map { it.health?.latestBuildNumber },
+            )
         }
     }
 
