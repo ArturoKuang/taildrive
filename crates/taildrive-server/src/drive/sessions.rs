@@ -4,8 +4,7 @@
 //! without that client.
 
 use std::{
-    hash::{DefaultHasher, Hash, Hasher},
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, PoisonError, atomic::Ordering},
     time::Duration,
 };
 
@@ -14,7 +13,7 @@ use taildrive_core::{models::InitUploadResponse, path::DrivePath};
 use time::OffsetDateTime;
 use tokio::sync::RwLock;
 
-use super::{Drive, Reserved, UPLOAD_LOCKS, quota_exceeded};
+use super::{Drive, Reserved, quota_exceeded};
 use crate::{
     db::{self, Upload},
     error::{ApiError, ApiResult},
@@ -104,7 +103,12 @@ impl Drive {
         let drive = self.clone();
         self.tasks
             .spawn(async move {
-                let created = drive.create_session(path, size, mime, part_size).await;
+                let mut created = drive.create_session(&path, size, &mime, part_size).await;
+                if let Err(error) = &created
+                    && drive.made_room(error).await
+                {
+                    created = drive.create_session(&path, size, &mime, part_size).await;
+                }
                 // Blobs of a replaced or expired session.
                 drive.mark_and_collect_garbage().await;
                 created
@@ -115,11 +119,12 @@ impl Drive {
 
     async fn create_session(
         self: &Arc<Self>,
-        path: DrivePath,
+        path: &DrivePath,
         size: u64,
-        mime: String,
+        mime: &str,
         part_size: u64,
     ) -> ApiResult<InitUploadResponse> {
+        let (path, mime) = (path.clone(), mime.to_owned());
         let mut slots = self.reservations.write().await;
         let reserved = Reserved::collect(&mut slots, None);
         self.check_disk(self.disk().await?.spool_free, reserved.disk, 0)?;
@@ -224,10 +229,43 @@ impl Drive {
         Ok(())
     }
 
+    /// Frees the space of ended uploads if the disk was too full for a write, which should then be
+    /// tried once more. Expiry only queues the parts, so they still count until they are deleted.
+    pub(super) async fn made_room(self: &Arc<Self>, error: &ApiError) -> bool {
+        if !error.is_disk_full() {
+            return false;
+        }
+        let drive = self.clone();
+        self.tasks
+            .spawn(async move {
+                {
+                    let _mutex = drive.reservations.write().await;
+                    let expiring = drive.clone();
+                    if drive
+                        .db
+                        .run(move |conn| expiring.expire_idle(conn))
+                        .await
+                        .is_err()
+                    {
+                        return false;
+                    }
+                }
+                drive.mark_and_collect_garbage().await;
+                true
+            })
+            .await
+            .unwrap_or(false)
+    }
+
+    /// One lock per session, because a request that needs the space of an expired one must not
+    /// happen to hold its lock.
     pub(super) fn upload_lock(&self, id: &str) -> Arc<RwLock<()>> {
-        let mut hasher = DefaultHasher::new();
-        id.hash(&mut hasher);
-        self.upload_locks[hasher.finish() as usize % UPLOAD_LOCKS].clone()
+        let mut locks = self
+            .upload_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        locks.entry(id.to_owned()).or_default().clone()
     }
 
     /// Never waits for the session's lock: a part can take longer to publish than its client waits

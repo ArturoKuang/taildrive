@@ -52,6 +52,10 @@ impl ApiError {
         self.code == "ERR_CONFLICT"
     }
 
+    pub(crate) fn is_disk_full(&self) -> bool {
+        self.code == "ERR_DISK_FLOOR"
+    }
+
     pub(crate) fn internal(error: impl std::fmt::Display) -> Self {
         tracing::error!(%error, "TailDrive operation failed");
         Self::new(

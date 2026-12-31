@@ -1635,6 +1635,122 @@ async fn replaced_content_is_removed_after_the_client_has_gone() {
     server.stop().await;
 }
 
+/// A disk that is full until something is deleted.
+struct SmallDisk {
+    local: LocalFsStorage,
+    blobs: PathBuf,
+    capacity: u64,
+}
+
+#[async_trait]
+impl StorageBackend for SmallDisk {
+    fn driver_name(&self) -> &'static str {
+        self.local.driver_name()
+    }
+
+    async fn publish(&self, key: &str, staged: &Path) -> Result<(), StorageError> {
+        self.local.publish(key, staged).await
+    }
+
+    async fn open(&self, key: &str, range: Range<u64>) -> Result<ByteStream, StorageError> {
+        self.local.open(key, range).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), StorageError> {
+        self.local.delete(key).await
+    }
+
+    async fn disk_free_bytes(&self) -> Result<Option<u64>, StorageError> {
+        let used: u64 = files(&self.blobs)
+            .iter()
+            .filter_map(|path| Some(path.metadata().ok()?.len()))
+            .sum();
+        Ok(Some(self.capacity.saturating_sub(used)))
+    }
+}
+
+#[tokio::test]
+async fn expired_uploads_make_room_before_a_write_is_refused() {
+    let part_of = |bytes: &'static [u8]| UploadBody::from_bytes(Bytes::from_static(bytes));
+    for write in ["put", "init", "part", "complete"] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(config(&dir, 100 * CLIP), None).await;
+        let client = server.typed();
+        let expired = client.init_upload(&clip()).await.unwrap().upload_id;
+        clip_part(&client, &expired, 1, b'x').await.unwrap();
+        let live = client.init_upload(&upload_of("live", 4)).await.unwrap();
+        let live = live.upload_id;
+        if write == "complete" {
+            client.put_part(&live, 1, part_of(b"live")).await.unwrap();
+        }
+        server.stop().await;
+        let conn = rusqlite::Connection::open(dir.path().join("taildrive.db")).unwrap();
+        conn.execute(
+            "UPDATE uploads SET last_active = 1 WHERE id = ?1",
+            [&expired],
+        )
+        .unwrap();
+        drop(conn);
+
+        // Without the expired part there is room for a small file above the floor, with it none.
+        let mut config = config(&dir, 100 * CLIP);
+        config.free_floor_bytes = PART as u64;
+        let disk = SmallDisk {
+            local: LocalFsStorage::new(dir.path()).await.unwrap(),
+            blobs: dir.path().join("blobs"),
+            capacity: PART as u64 + 100,
+        };
+        let server = Server::start(config, Some(Arc::new(disk))).await;
+        let client = server.typed();
+        let result = match write {
+            "put" => client
+                .put_file("small", part_of(b"tiny"), None, None)
+                .await
+                .map(drop),
+            "init" => client.init_upload(&upload_of("new", 4)).await.map(drop),
+            "part" => client.put_part(&live, 1, part_of(b"live")).await,
+            _ => client
+                .complete_upload(&live, &sha256_hex(b"live"), None)
+                .await
+                .map(drop),
+        };
+        assert!(result.is_ok(), "{write}: {result:?}");
+        client_error(
+            client.abort_upload(&expired).await.unwrap_err(),
+            StatusCode::NOT_FOUND,
+            "ERR_NOT_FOUND",
+        );
+        server.stop().await;
+    }
+}
+
+/// Removing an abandoned session belongs to the upload that replaces it. If that one is refused,
+/// the session and its parts are still there.
+#[tokio::test]
+async fn a_refused_upload_does_not_end_the_session_it_would_replace() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(config(&dir, 2 * CLIP), None).await;
+    let client = server.typed();
+    let id = client.init_upload(&clip()).await.unwrap().upload_id;
+    clip_part(&client, &id, 1, b'a').await.unwrap();
+    age_uploads(&dir, Duration::from_secs(120));
+    for _ in 0..2 {
+        let too_large = upload_of("clip.mov", 3 * CLIP);
+        client_error(
+            client.init_upload(&too_large).await.unwrap_err(),
+            StatusCode::INSUFFICIENT_STORAGE,
+            "ERR_QUOTA_EXCEEDED",
+        );
+    }
+    clip_part(&client, &id, 2, b'a').await.unwrap();
+    client
+        .complete_upload(&id, &sha256_hex(clip_of(b'a')), None)
+        .await
+        .unwrap();
+    assert!(read(&client, "clip.mov").await == clip_of(b'a'));
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn public_shares_are_read_only_expire_and_can_be_revoked() {
     let dir = tempfile::tempdir().unwrap();

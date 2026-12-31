@@ -3,6 +3,7 @@ mod rollback;
 
 use rollback::BlobRollback;
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{
         Arc,
@@ -34,7 +35,6 @@ use crate::{
 
 pub(crate) mod sessions;
 
-const UPLOAD_LOCKS: usize = 64;
 const GC_CONCURRENCY: usize = 8;
 
 pub(crate) struct Drive {
@@ -47,7 +47,7 @@ pub(crate) struct Drive {
     quota_limit: u64,
     floor: u64,
     pub(crate) reservations: Reservations,
-    upload_locks: [Arc<RwLock<()>>; UPLOAD_LOCKS],
+    upload_locks: std::sync::Mutex<HashMap<String, Arc<RwLock<()>>>>,
     reads: reads::Reads,
     garbage_lock: Mutex<()>,
     has_garbage: AtomicBool,
@@ -81,7 +81,7 @@ impl Drive {
             quota_limit: config.quota_bytes,
             floor: config.free_floor_bytes,
             reservations: Reservations::default(),
-            upload_locks: std::array::from_fn(|_| Arc::new(RwLock::new(()))),
+            upload_locks: Default::default(),
             reads: reads::Reads::default(),
             garbage_lock: Mutex::new(()),
             has_garbage: AtomicBool::new(true),
@@ -165,6 +165,17 @@ impl Drive {
         file: &WriteFile,
         upload_id: Option<&str>,
     ) -> ApiResult<Arc<Reservation>> {
+        match self.try_reserve_file(file, upload_id).await {
+            Err(error) if self.made_room(&error).await => self.try_reserve_file(file, upload_id).await,
+            result => result,
+        }
+    }
+
+    async fn try_reserve_file(
+        self: &Arc<Self>,
+        file: &WriteFile,
+        upload_id: Option<&str>,
+    ) -> ApiResult<Arc<Reservation>> {
         let mut slots = self.reservations.write().await;
         let reserved = Reserved::collect(&mut slots, None);
         let path = file.path.clone();
@@ -207,7 +218,14 @@ impl Drive {
         ))
     }
 
-    async fn reserve_part(&self, size: u64) -> ApiResult<Arc<Reservation>> {
+    async fn reserve_part(self: &Arc<Self>, size: u64) -> ApiResult<Arc<Reservation>> {
+        match self.try_reserve_part(size).await {
+            Err(error) if self.made_room(&error).await => self.try_reserve_part(size).await,
+            result => result,
+        }
+    }
+
+    async fn try_reserve_part(&self, size: u64) -> ApiResult<Arc<Reservation>> {
         let mut slots = self.reservations.write().await;
         let reserved = Reserved::collect(&mut slots, None);
         self.check_disk(self.disk().await?.spool_free, reserved.disk, size)?;
