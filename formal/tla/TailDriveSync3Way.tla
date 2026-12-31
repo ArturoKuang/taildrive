@@ -38,6 +38,7 @@
  * upload keeps the local file as a conflict copy only if the server has another
  * version with other content. It leaves the file for the next cycle when the
  * server still has the snapshot version, has nothing, or has the same content.
+ * With the same content the upload may also count as done at once.
  * A delete keeps the server's version and its baseline for the next cycle. The
  * macOS and Android workers (executeUploadAction/runDeleteWave and
  * OfflineSyncEngine) follow the same rules.
@@ -605,10 +606,16 @@ ApplyNextAction ==
                               editsLeft, requiredSurviving, cleanDeleted>>
              [] act = "Upload" ->
                IF UploadRefused(p) /\ UploadDeferred(p) THEN
-                   \* The next cycle uploads the file again or records the same content.
+                   \* The next cycle uploads the file again or records the same content, unless
+                   \* the transfer core (commit.rs) already found that content on the server and
+                   \* reports the upload as done.
                    /\ plan' = [plan EXCEPT ![p] = "None"]
-                   /\ unavailable' = unavailable \cup {p}
-                   /\ UNCHANGED <<local, remote, baseline, phase, snapLocal, snapRemote,
+                   /\ \/ /\ unavailable' = unavailable \cup {p}
+                         /\ UNCHANGED baseline
+                      \/ /\ remote[p] = local[p]
+                         /\ baseline' = [baseline EXCEPT ![p] = local[p]]
+                         /\ UNCHANGED unavailable
+                   /\ UNCHANGED <<local, remote, phase, snapLocal, snapRemote,
                                   editsLeft, requiredSurviving, cleanDeleted>>
                ELSE IF UploadRefused(p) THEN
                    \* 409 ERR_CONFLICT -> saveConflict preserves local copy as sibling
