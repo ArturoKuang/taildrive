@@ -1,6 +1,7 @@
 """Release restart and health check, against a stub launchctl and a throwaway server."""
 import importlib.util
 import json
+import locale
 import os
 import re
 import signal
@@ -15,6 +16,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/release-restart-server.py"
@@ -362,6 +364,15 @@ class ReleaseServer(unittest.TestCase):
                 code, output = self.check(stable=stable)
                 self.assertEqual(code, 1, output)
                 self.assertLess(time.monotonic() - started, 10)
+
+    def test_start_time_is_read_under_another_locale(self):
+        spec = importlib.util.spec_from_file_location("release_restart_server", SCRIPT)
+        script = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(script)
+        self.addCleanup(locale.setlocale, locale.LC_TIME, locale.setlocale(locale.LC_TIME))
+        locale.setlocale(locale.LC_TIME, "fr_FR.UTF-8")
+        with patch.dict(os.environ, TAILDRIVE_PS=str(self.ps)):
+            self.assertEqual(script.started_at("100"), 0)  # Thu Jan 1 1970
 
     def test_bind_value(self):
         spec = importlib.util.spec_from_file_location("release_restart_server", SCRIPT)

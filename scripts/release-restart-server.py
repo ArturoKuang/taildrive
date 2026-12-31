@@ -155,9 +155,14 @@ def started_at(pid):
     try:
         result = subprocess.run([ps, "-o", "lstart=", "-p", pid], capture_output=True, text=True,
                                 timeout=10, check=False, env={"LC_ALL": "C", "TZ": "UTC"})
-        return calendar.timegm(time.strptime(result.stdout.strip(), "%a %b %d %H:%M:%S %Y"))
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return None
+        # Not strptime: it expects day and month names in this process's LC_TIME.
+        month, *numbers = re.fullmatch(r"\w{3} (\w{3}) +(\d+) (\d+):(\d+):(\d+) (\d{4})",
+                                       result.stdout.strip()).groups()
+        day, hour, minute, second, year = map(int, numbers)
+        months = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+        return calendar.timegm((year, months.index(month) + 1, day, hour, minute, second))
+    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+        return None  # AttributeError: the output was not a date.
 
 
 def wait_for_restarted_server(issued, address, expected, stable, progress):
