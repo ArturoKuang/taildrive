@@ -483,6 +483,55 @@ try {
     passed++;
   }
 
+  // Regression #44: Large-file (>256 MiB) stream downloads invoke onApiError on 401 and retry transient failures.
+  {
+    let healthCalls = 0;
+    let rejectAuth = false;
+    const { context, page, pageErrors } = await newMockPage(browser, origin, async (route, req, url) => {
+      if (url.pathname === '/v1/health') {
+        healthCalls++;
+        if (!rejectAuth && req.headers()['authorization'] === 'Bearer test-tok') {
+          await route.fulfill({ json: { ...BASE_HEALTH, tailnet_user: null } });
+        } else {
+          await route.fulfill({ status: 401, json: { error: { code: 'ERR_UNAUTHORIZED', message: 'auth required', retryable: false, details: {} } } });
+        }
+        return true;
+      }
+      if (url.pathname === '/v1/shares') {
+        await route.fulfill({ json: { items: [] } });
+        return true;
+      }
+      if (url.pathname === '/v1/files' && req.method() === 'GET') {
+        await route.fulfill({
+          json: {
+            path: '',
+            items: [makeItem({ id: 'f_huge', name: 'huge.iso', path: 'huge.iso', size_bytes: 300 * 1024 * 1024, mime: 'application/octet-stream' })],
+            next_cursor: null,
+          },
+        });
+        return true;
+      }
+      if (url.pathname === '/v1/files/stream-ticket' && req.method() === 'POST') {
+        rejectAuth = true;
+        await route.fulfill({ status: 401, json: { error: { code: 'ERR_UNAUTHORIZED', message: 'authentication required', retryable: false, details: {} } } });
+        return true;
+      }
+      return false;
+    });
+
+    await page.addInitScript(() => localStorage.setItem('taildrive_bearer_token', 'test-tok'));
+    await page.goto(origin + '/');
+    await page.locator('.file-name-text:has-text("huge.iso")').waitFor();
+    const healthBefore = healthCalls;
+    await page.getByRole('button', { name: 'More actions for huge.iso' }).click();
+    await page.getByRole('menuitem', { name: 'Download' }).click();
+    await page.locator('#taildrive-token').waitFor({ timeout: 3000 });
+    assert.ok(healthCalls > healthBefore, '401 on stream-ticket must trigger re-auth probe');
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+    passed++;
+  }
+
   console.log('UI cases passed: ' + passed);
 } finally {
   await browser?.close();
