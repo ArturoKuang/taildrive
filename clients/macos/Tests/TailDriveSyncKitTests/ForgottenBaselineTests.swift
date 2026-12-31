@@ -6,11 +6,13 @@ import XCTest
 /// Fails uploads without sending them.
 private final class RefusingClient: TailDriveFfiClient, @unchecked Sendable {
     var error: FfiError?
+    var beforeSending: (() throws -> Void)?
 
     override func uploadWithProgress(
         remotePath: String, localFilePath: String, ifMatch: String?, observer: TransferObserver?
     ) throws -> UploadResult {
         if let error { throw error }
+        try beforeSending?()
         return try super.uploadWithProgress(
             remotePath: remotePath, localFilePath: localFilePath, ifMatch: ifMatch, observer: observer
         )
@@ -122,8 +124,62 @@ extension TailDriveSyncKitTests {
             XCTAssertNotNil(try checkpoint(rig).sentUploads["a.txt"])
             try Data("old".utf8).write(to: file)
             try cycles(worker)
-            XCTAssertEqual(try checkpoint(rig).sentUploads, [:])
+            XCTAssertEqual(try checkpoint(rig).sentUploads["a.txt"]?.map(\.reverted), [true])
             try checkOtherDevicesFileSurvives(rig, worker, file, "reverted")
+        }
+    }
+
+    /// The server saves the cancelled "mine" after the user went back to "old", which has the ETag
+    /// that the upload named.
+    private func checkBothVersionsSurvive(_ rig: Rig, _ worker: SyncWorker, _ name: String) throws {
+        try rig.put("a.txt", "mine", replacing: rig.etag("a.txt"))
+        try cycles(worker, 3)
+        let texts = try rig.remoteTexts().filter { $0.key != "other.txt" }
+        XCTAssertEqual(texts["a.txt"], "mine", name)
+        XCTAssertEqual(texts.values.sorted(), ["mine", "old"], name)
+        XCTAssertTrue(texts.keys.contains { $0.hasPrefix("a (conflict ") }, name)
+    }
+
+    func testACancelledUploadSavedAfterARevertKeepsBothVersions() throws {
+        for (name, inBetween, onlineOnly) in [
+            ("reverted", nil, false), ("another upload in between", "third", false), ("online-only", nil, true),
+        ] as [(String, String?, Bool)] {
+            try withFailedUpload(.Cancelled) { rig, _, worker, file in
+                if onlineOnly { _ = try rig.client.setSyncMode(path: "a.txt", syncMode: .onlineOnly) }
+                for text in [inBetween, "old"].compactMap({ $0 }) {
+                    try Data(text.utf8).write(to: file)
+                    try cycles(worker)
+                    XCTAssertEqual(try rig.remoteTexts()["a.txt"], text, name)
+                }
+                try checkBothVersionsSurvive(rig, worker, name)
+            }
+        }
+    }
+
+    /// The user reverts the edit and then makes it again. The first upload wins the race.
+    func testAnEditMadeAgainAfterARevertMakesNoCopy() throws {
+        for duringUpload in [false, true] {
+            try withFailedUpload(.Cancelled) { rig, client, worker, file in
+                try Data("old".utf8).write(to: file)
+                try cycles(worker)
+                try Data("mine".utf8).write(to: file)
+                let etag = try rig.etag("a.txt")
+                if duringUpload {
+                    client.beforeSending = {
+                        client.beforeSending = nil
+                        try rig.put("a.txt", "mine", replacing: etag)
+                    }
+                } else {
+                    try rig.put("a.txt", "mine", replacing: etag)
+                }
+                try cycles(worker, 3)
+                XCTAssertNil(client.beforeSending)
+                XCTAssertEqual(try rig.remoteTexts(), ["a.txt": "mine", "other.txt": "other"])
+
+                try FileManager.default.removeItem(at: file)
+                try cycles(worker, 3)
+                XCTAssertEqual(try rig.remoteTexts(), ["other.txt": "other"])
+            }
         }
     }
 

@@ -50,6 +50,9 @@ struct Checkpoint: Codable, Equatable {
     struct SentUpload: Codable, Equatable {
         let sha256: String
         let at: Date
+        /// The file and the server agreed on other content since. If this content appears in the cloud
+        /// now, it may be a late save or another device's file. Nil if unset or written before this existed.
+        var reverted: Bool?
 
         /// The server may take 10 minutes to save an upload after its client is gone. Later, or if
         /// the clock was set back, the same content in the cloud says nothing about this upload.
@@ -129,10 +132,13 @@ struct Checkpoint: Codable, Equatable {
             let next = Version(sha256: hash, etag: item.etag, version: item.version)
             let changed = files[item.path] != next
             if changed { files[item.path] = next }
-            // The local file and the server agree, so an earlier upload no longer matters.
-            let settled = sentUploads.removeValue(forKey: item.path) != nil
+            // An upload of other content can still be saved, even if the baseline changed: ETags are
+            // content hashes, so its `If-Match` holds again once the file has its old content.
+            let sent = sentUploads[item.path]
+            let open = sent?.filter { $0.sha256 != hash }.map { SentUpload(sha256: $0.sha256, at: $0.at, reverted: true) }
+            sentUploads[item.path] = open?.isEmpty == true ? nil : open
             let removedFolder = folders.remove(item.path) != nil
-            return changed || settled || removedFolder
+            return changed || sentUploads[item.path] != sent || removedFolder
         }
         return false
     }
@@ -179,10 +185,22 @@ struct Checkpoint: Codable, Equatable {
 
     /// Records the cloud file if its content came from this Mac.
     mutating func recordIfSent(_ item: FileItem, now: Date = Date()) -> Bool {
-        let isOwn = sentUploads[item.path]?.contains { $0.sha256 == item.sha256 && $0.mayStillBeSaved(at: now) }
-        guard isOwn == true else { return false }
+        guard let sent = openUpload(of: item, now: now), sent.reverted != true else { return false }
         record(item)
         return true
+    }
+
+    /// Forgets the baseline if the cloud file may be a late save of a reverted edit. Without one, the
+    /// planner keeps both versions, or brings the file back if it is missing here.
+    mutating func forgetIfReverted(_ item: FileItem, now: Date = Date()) -> Bool {
+        guard openUpload(of: item, now: now)?.reverted == true else { return false }
+        files.removeValue(forKey: item.path)
+        sentUploads.removeValue(forKey: item.path)
+        return true
+    }
+
+    private func openUpload(of item: FileItem, now: Date) -> SentUpload? {
+        sentUploads[item.path]?.first { $0.sha256 == item.sha256 && $0.mayStillBeSaved(at: now) }
     }
 
     @discardableResult
@@ -717,6 +735,8 @@ final class SyncWorker: @unchecked Sendable {
 
             let wantFull = shouldMaterialize(item)
             if !wantFull && localEntry.materialization == .full {
+                // A late save may still replace the cloud copy. Until then this is the only safe one.
+                if stateLock.withLock({ checkpoint.sentUploads[path] != nil }) { continue }
                 do {
                     try autoreleasepool {
                         try mirror.writePlaceholder(for: item, server: serverURL, expected: localEntry)
@@ -883,7 +903,7 @@ final class SyncWorker: @unchecked Sendable {
         var totalHydratedBytes: UInt64 = 0
 
         let (hydratedPathsSnapshot, hydratedAtSnapshot) = stateLock.withLock {
-            (checkpoint.hydratedPaths, checkpoint.hydratedAt)
+            (checkpoint.hydratedPaths.filter { checkpoint.sentUploads[$0] == nil }, checkpoint.hydratedAt)
         }
         for path in hydratedPathsSnapshot {
             guard let item = remote[path],
@@ -1567,7 +1587,8 @@ final class SyncWorker: @unchecked Sendable {
     private func recordSentUploads(remote: [String: FileItem]) {
         let now = Date()
         for (path, uploads) in checkpoint.sentUploads {
-            if let item = remote[path], checkpoint.recordIfSent(item, now: now) {
+            if let item = remote[path],
+               checkpoint.recordIfSent(item, now: now) || checkpoint.forgetIfReverted(item, now: now) {
                 checkpointDirty = true
                 continue
             }
