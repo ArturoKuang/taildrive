@@ -515,6 +515,12 @@ fn overwrite(path: &Path) {
     file.write_all(&vec![b'B'; size as usize]).expect("write");
 }
 
+fn append(path: &Path) {
+    let mut options = std::fs::OpenOptions::new();
+    let mut file = options.append(true).open(path).expect("open source");
+    file.write_all(b"more").expect("append");
+}
+
 /// Hides the edit from a check that looks only at the length and the modification time.
 fn overwrite_keeping_the_time(path: &Path) {
     let modified = std::fs::metadata(path).expect("metadata").modified();
@@ -534,11 +540,7 @@ fn an_edit_that_restores_the_modification_time_is_not_committed() {
 
 #[test]
 fn a_file_that_grows_during_its_upload_is_not_committed() {
-    assert_rejected(upload_while_changing(|path| {
-        let mut options = std::fs::OpenOptions::new();
-        let mut file = options.append(true).open(path).expect("open source");
-        file.write_all(b"more").expect("append");
-    }));
+    assert_rejected(upload_while_changing(append));
 }
 
 #[test]
@@ -570,12 +572,12 @@ impl TransferObserver for EditOnce {
 }
 
 #[test]
-fn a_small_file_edited_before_it_is_read_is_retried() {
+fn a_small_file_that_grows_before_it_is_read_is_retried() {
     let store = Arc::new(Store::default());
     let server = store.clone();
     let client = serve(move |request| Reply::Send(server.answer(request)));
     let source = source(SMALL);
-    let edit = EditOnce(source.path.clone(), Once::new(), overwrite);
+    let edit = EditOnce(source.path.clone(), Once::new(), append);
     let result = client.upload_with_progress(
         "file.bin".into(),
         source.path.clone(),
