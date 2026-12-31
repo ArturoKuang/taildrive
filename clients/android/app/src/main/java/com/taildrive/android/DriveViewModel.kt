@@ -14,6 +14,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.updateAndGet
@@ -34,16 +37,6 @@ internal sealed interface LocalOpenRequest {
 internal data class StorageAccessPrompt(
     val targetFolderPath: String? = null,
     val label: String = LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH,
-)
-
-internal data class UpdateBannerState(
-    val currentVersion: String? = null,
-    val checking: Boolean = false,
-    val upToDate: Boolean = false,
-    val availableVersion: String? = null,
-    val downloadUrl: String? = null,
-    val notes: String? = null,
-    val error: String? = null,
 )
 
 internal data class FreeUpState(
@@ -92,7 +85,6 @@ internal data class BrowserState(
     val viewer: ViewerLaunch? = null,
     val pinningPaths: Set<String> = emptySet(),
     val share: ShareLink? = null,
-    val update: UpdateBannerState = UpdateBannerState(),
     val freeUp: FreeUpState = FreeUpState(),
     val sharedStorageAccess: Boolean = false,
     val obsidianInstalled: Boolean = false,
@@ -111,6 +103,14 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
     val backups = drive.backup.states
     val offlineIndices = drive.offline.indices
     val offlineSyncStates = drive.offlineSync.states
+    val updater = AppUpdateController(
+        scope = viewModelScope,
+        backend = FfiUpdateBackend(drive.ffiClients),
+        prefs = SharedPrefsUpdateStore(application),
+        cacheRoot = application.cacheDir,
+        validateApk = { ApkInstaller.validateApkPackage(application, it) },
+        fallbackBuildInfo = { ApkInstaller.fallbackBuildInfo(application) },
+    )
     private val notices = Channel<DriveNotice>(Channel.BUFFERED)
     val messages = notices.receiveAsFlow()
     private val openRequests = Channel<LocalOpenRequest>(Channel.BUFFERED)
@@ -232,6 +232,16 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                 reloadOfflineItems(account, state.value.offlinePath)
             }
         }
+        viewModelScope.launch {
+            state.first { !it.initializing }
+            updater.initialize({ state.value.connection }, drive.network::current)
+            launch {
+                state.map { it.health?.latestBuildNumber }.distinctUntilChanged().collect {
+                    updater.onServerLatestBuild(it, state.value.connection, drive.network.current())
+                }
+            }
+            network.collect { updater.maybeAutoCheck(state.value.connection, it) }
+        }
     }
 
     fun connect(host: String, token: String) {
@@ -304,6 +314,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
 
     fun onResume() {
         drive.network.update()
+        if (!state.value.initializing) updater.maybeAutoCheck(state.value.connection, drive.network.current())
         val hasShared = LocalMirrorAccess.hasSharedStorageAccess(drive.context)
         val hasObsidian = LocalMirrorAccess.isObsidianInstalled(drive.context)
         val gainedShared = hasShared && !state.value.sharedStorageAccess
@@ -1458,63 +1469,12 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
         super.onCleared()
     }
 
-    fun checkForUpdates() {
-        if (state.value.update.checking) return
-        viewModelScope.launch {
-            mutable.update {
-                it.copy(update = it.update.copy(checking = true, error = null, upToDate = false))
-            }
-            try {
-                val connection = state.value.connection
-                val result = UpdateCheckRunner.check {
-                    drive.ffiClients.ensureLoaded()
-                    com.taildrive.ffi.checkForUpdateServerFirst(
-                        "android-apk-arm64",
-                        connection?.url,
-                        connection?.token?.ifBlank { null },
-                        null,
-                        null,
-                        true,
-                    )
-                }
-                when (result) {
-                    is com.taildrive.ffi.UpdateCheck.UpToDate -> {
-                        mutable.update {
-                            it.copy(
-                                update = UpdateBannerState(
-                                    currentVersion = result.current.version,
-                                    upToDate = true,
-                                ),
-                            )
-                        }
-                    }
-                    is com.taildrive.ffi.UpdateCheck.Available -> {
-                        mutable.update {
-                            it.copy(
-                                update = UpdateBannerState(
-                                    currentVersion = result.current.version,
-                                    availableVersion = result.release.version,
-                                    downloadUrl = result.release.downloadUrl,
-                                    notes = result.release.notes.ifBlank { null },
-                                ),
-                            )
-                        }
-                    }
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                mutable.update {
-                    it.copy(
-                        update = it.update.copy(
-                            checking = false,
-                            error = failure.message ?: "Could not check for updates.",
-                        ),
-                    )
-                }
-            }
-        }
-    }
+    fun checkForUpdates() = updater.checkForUpdates(manual = true, state.value.connection, drive.network.current())
+
+    fun setAutoCheckUpdates(enabled: Boolean) =
+        updater.setAutoCheckEnabled(enabled, state.value.connection, drive.network.current())
+
+    fun downloadAndInstallUpdate() = updater.downloadAndInstall(state.value.connection, drive.network.current())
 
     private suspend fun reloadOfflineItems(accountKey: String, offlinePath: String) {
         val items = withContext(Dispatchers.IO) {

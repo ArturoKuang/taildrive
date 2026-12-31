@@ -61,7 +61,11 @@ internal data class Quota(
 }
 
 @Serializable
-internal data class Health(val node: String, val quota: Quota)
+internal data class Health(
+    val node: String,
+    val quota: Quota,
+    @SerialName("latest_build_number") val latestBuildNumber: Long? = null,
+)
 
 @Serializable
 internal data class DriveItem(

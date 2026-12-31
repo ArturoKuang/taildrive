@@ -1,0 +1,704 @@
+package com.taildrive.android
+
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.core.content.FileProvider
+import com.taildrive.ffi.FfiException
+import com.taildrive.ffi.TransferObserver
+import java.io.File
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+internal const val ANDROID_UPDATE_ARTIFACT_KEY = "android-apk-arm64"
+internal const val ANDROID_REQUIRED_ABI = "arm64-v8a"
+internal val UPDATE_CHECK_INTERVAL_MS = TimeUnit.HOURS.toMillis(4)
+internal val STALE_APK_MAX_AGE_MS = TimeUnit.HOURS.toMillis(24)
+
+internal data class AppBuildInfo(
+    val version: String,
+    val channel: String,
+    val buildNumber: Long,
+    val commitSha: String,
+    val shortSha: String,
+    val builtAt: String,
+) {
+    val isDev: Boolean get() = channel == "dev" || buildNumber <= 0L
+}
+
+internal data class AppUpdateRelease(
+    val version: String,
+    val channel: String,
+    val buildNumber: Long,
+    val commitSha: String,
+    val shortSha: String,
+    val publishedAt: String,
+    val releaseUrl: String,
+    val notes: String,
+    val artifactKey: String,
+    val downloadUrl: String,
+    val sha256: String,
+    val sizeBytes: Long,
+)
+
+internal sealed interface UpdateCheckOutcome {
+    data class UpToDate(val current: AppBuildInfo) : UpdateCheckOutcome
+    data class Available(val current: AppBuildInfo, val release: AppUpdateRelease) : UpdateCheckOutcome
+}
+
+internal sealed interface UpdatePhase {
+    data object Idle : UpdatePhase
+    data object Checking : UpdatePhase
+    data object UpToDate : UpdatePhase
+    data class Available(val release: AppUpdateRelease) : UpdatePhase
+    data class Downloading(
+        val release: AppUpdateRelease,
+        val downloadedBytes: Long,
+        val totalBytes: Long,
+    ) : UpdatePhase {
+        val progress: Float?
+            get() = if (totalBytes > 0L) {
+                (downloadedBytes.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
+            } else {
+                null
+            }
+    }
+    data class ReadyToInstall(val release: AppUpdateRelease, val apkFile: File) : UpdatePhase
+    data class NeedsInstallPermission(val release: AppUpdateRelease, val apkFile: File) : UpdatePhase
+    data class Error(val message: String, val release: AppUpdateRelease? = null) : UpdatePhase
+}
+
+internal data class UpdateState(
+    val currentBuild: AppBuildInfo? = null,
+    val autoCheckEnabled: Boolean = true,
+    val phase: UpdatePhase = UpdatePhase.Idle,
+    val dismissedBuildNumber: Long? = null,
+) {
+    val isBusy: Boolean
+        get() = phase is UpdatePhase.Checking || phase is UpdatePhase.Downloading
+
+    val availableRelease: AppUpdateRelease?
+        get() = when (val current = phase) {
+            is UpdatePhase.Available -> current.release
+            is UpdatePhase.Downloading -> current.release
+            is UpdatePhase.ReadyToInstall -> current.release
+            is UpdatePhase.NeedsInstallPermission -> current.release
+            is UpdatePhase.Error -> current.release
+            UpdatePhase.Idle, UpdatePhase.Checking, UpdatePhase.UpToDate -> null
+        }
+
+    val hasUndismissedBanner: Boolean
+        get() = when (val current = phase) {
+            is UpdatePhase.Available -> dismissedBuildNumber != current.release.buildNumber
+            is UpdatePhase.Downloading -> true
+            is UpdatePhase.ReadyToInstall -> dismissedBuildNumber != current.release.buildNumber
+            is UpdatePhase.NeedsInstallPermission -> true
+            is UpdatePhase.Error -> current.release != null && dismissedBuildNumber != current.release.buildNumber
+            UpdatePhase.Idle, UpdatePhase.Checking, UpdatePhase.UpToDate -> false
+        }
+
+    val hasBadge: Boolean
+        get() = availableRelease != null && !hasUndismissedBanner
+}
+
+internal sealed interface UpdateInstallAction {
+    data class InstallApk(val release: AppUpdateRelease, val apkFile: File) : UpdateInstallAction
+    data class OpenInstallPermissionSettings(val release: AppUpdateRelease, val apkFile: File) : UpdateInstallAction
+}
+
+internal interface UpdatePreferences {
+    var autoCheckEnabled: Boolean
+    var lastCheckedAtMs: Long
+    var dismissedBuildNumber: Long?
+}
+
+internal class SharedPrefsUpdateStore(context: Context) : UpdatePreferences {
+    private val prefs = context.getSharedPreferences("updates", Context.MODE_PRIVATE)
+
+    override var autoCheckEnabled: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_CHECK, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_AUTO_CHECK, value).apply()
+        }
+
+    override var lastCheckedAtMs: Long
+        get() = prefs.getLong(KEY_LAST_CHECKED_AT, 0L)
+        set(value) {
+            prefs.edit().putLong(KEY_LAST_CHECKED_AT, value).apply()
+        }
+
+    override var dismissedBuildNumber: Long?
+        get() = if (prefs.contains(KEY_DISMISSED_BUILD)) prefs.getLong(KEY_DISMISSED_BUILD, 0L) else null
+        set(value) {
+            val editor = prefs.edit()
+            if (value == null) editor.remove(KEY_DISMISSED_BUILD) else editor.putLong(KEY_DISMISSED_BUILD, value)
+            editor.apply()
+        }
+
+    private companion object {
+        const val KEY_AUTO_CHECK = "auto_check_enabled"
+        const val KEY_LAST_CHECKED_AT = "last_checked_at_ms"
+        const val KEY_DISMISSED_BUILD = "dismissed_build_number"
+    }
+}
+
+internal interface UpdateBackend {
+    suspend fun currentBuildInfo(): AppBuildInfo
+    suspend fun checkForUpdate(
+        artifactKey: String,
+        serverBaseUrl: String?,
+        bearerToken: String?,
+        allowDevUpgrade: Boolean,
+    ): UpdateCheckOutcome
+
+    suspend fun downloadArtifact(
+        release: AppUpdateRelease,
+        destPath: String,
+        authOrigin: String?,
+        bearerToken: String?,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Boolean,
+    )
+}
+
+internal class FfiUpdateBackend(private val ffiClients: FfiClientCache) : UpdateBackend {
+    override suspend fun currentBuildInfo(): AppBuildInfo {
+        ffiClients.ensureLoaded()
+        return com.taildrive.ffi.currentBuildInfo().toModel()
+    }
+
+    override suspend fun checkForUpdate(
+        artifactKey: String,
+        serverBaseUrl: String?,
+        bearerToken: String?,
+        allowDevUpgrade: Boolean,
+    ): UpdateCheckOutcome {
+        val check = UpdateCheckRunner.check {
+            ffiClients.ensureLoaded()
+            com.taildrive.ffi.checkForUpdateServerFirst(
+                artifactKey = artifactKey,
+                serverBaseUrl = serverBaseUrl,
+                bearerToken = bearerToken?.ifBlank { null },
+                fallbackManifestUrl = null,
+                publicKeyB64 = null,
+                allowDevUpgrade = allowDevUpgrade,
+            )
+        }
+        return when (check) {
+            is com.taildrive.ffi.UpdateCheck.UpToDate -> UpdateCheckOutcome.UpToDate(check.current.toModel())
+            is com.taildrive.ffi.UpdateCheck.Available -> UpdateCheckOutcome.Available(
+                current = check.current.toModel(),
+                release = check.release.toModel(),
+            )
+        }
+    }
+
+    override suspend fun downloadArtifact(
+        release: AppUpdateRelease,
+        destPath: String,
+        authOrigin: String?,
+        bearerToken: String?,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Boolean,
+    ) {
+        ffiClients.ensureLoaded()
+        val ctx = coroutineContext
+        val observer = object : TransferObserver {
+            override fun progress(bytes: ULong, total: ULong): Boolean {
+                if (!ctx.isActive) return false
+                return onProgress(bytes.toLong(), total.toLong())
+            }
+        }
+        com.taildrive.ffi.downloadUpdateArtifactWithAuth(
+            release = release.toFfi(),
+            destPath = destPath,
+            authOrigin = authOrigin,
+            bearerToken = bearerToken?.ifBlank { null },
+            observer = observer,
+        )
+    }
+}
+
+internal fun shouldRunScheduledAutoCheck(
+    autoCheckEnabled: Boolean,
+    currentBuild: AppBuildInfo?,
+    lastCheckedAtMs: Long,
+    nowMs: Long,
+    intervalMs: Long = UPDATE_CHECK_INTERVAL_MS,
+): Boolean {
+    if (!autoCheckEnabled) return false
+    if (currentBuild != null && currentBuild.isDev) return false
+    return lastCheckedAtMs <= 0L || (nowMs - lastCheckedAtMs) >= intervalMs
+}
+
+internal fun shouldCheckForServerBuild(
+    autoCheckEnabled: Boolean,
+    currentBuild: AppBuildInfo?,
+    remoteBuildNumber: Long?,
+    lastObservedServerBuild: Long,
+): Boolean {
+    if (!autoCheckEnabled) return false
+    if (currentBuild == null || currentBuild.isDev) return false
+    if (remoteBuildNumber == null || remoteBuildNumber <= 0L) return false
+    return remoteBuildNumber > currentBuild.buildNumber && remoteBuildNumber > lastObservedServerBuild
+}
+
+internal fun updatesCacheDir(cacheRoot: File): File = File(cacheRoot, "updates")
+
+internal fun stagedApkFile(cacheRoot: File, release: AppUpdateRelease): File {
+    val safeSha = release.shortSha.filter { it.isLetterOrDigit() || it == '-' || it == '_' }
+        .ifEmpty { release.buildNumber.toString() }
+    return File(updatesCacheDir(cacheRoot), "TailDrive-android-arm64-$safeSha.apk")
+}
+
+internal fun isVerifiedStagedApk(file: File, release: AppUpdateRelease): Boolean {
+    if (!file.isFile) return false
+    if (release.sizeBytes > 0L && file.length() != release.sizeBytes) return false
+    if (release.sha256.isBlank()) return false
+    return runCatching {
+        file.inputStream().use { input ->
+            sha256(input).hex.equals(release.sha256, ignoreCase = true)
+        }
+    }.getOrDefault(false)
+}
+
+internal fun cleanupStaleUpdateApks(
+    cacheRoot: File,
+    currentShortSha: String? = null,
+    nowMs: Long = System.currentTimeMillis(),
+    maxAgeMs: Long = STALE_APK_MAX_AGE_MS,
+) {
+    val dir = updatesCacheDir(cacheRoot)
+    val files = dir.listFiles() ?: return
+    for (entry in files) {
+        val isInstalledApk = !currentShortSha.isNullOrBlank() &&
+            entry.name.contains(currentShortSha, ignoreCase = true)
+        val isExpired = (nowMs - entry.lastModified()) > maxAgeMs
+        val isTempFile = !entry.name.endsWith(".apk", ignoreCase = true)
+        if (isInstalledApk || isExpired || isTempFile) {
+            entry.deleteRecursively()
+        }
+    }
+}
+
+internal fun formatUpdateError(failure: Throwable): String = when (failure) {
+    is FfiException.Integrity -> "The update failed its integrity check and was not installed."
+    is FfiException.Configuration -> failure.message?.takeIf { it.isNotBlank() }
+        ?: "Update configuration error."
+    is FfiException.Io -> failure.message?.takeIf { it.isNotBlank() }
+        ?: "Could not write update file."
+    is FfiException.Transport -> "Lost connection to the update server. Check your network and try again."
+    is FfiException.Http -> failure.message?.takeIf { it.isNotBlank() }
+        ?: "Update server returned HTTP ${failure.status}."
+    is FfiException.Cancelled -> "Update download cancelled."
+    else -> failure.message?.takeIf { it.isNotBlank() } ?: "Could not complete update."
+}
+
+internal object ApkInstaller {
+    fun isDeviceAbiSupported(supportedAbis: Array<String> = Build.SUPPORTED_ABIS): Boolean =
+        supportedAbis.any { it.equals(ANDROID_REQUIRED_ABI, ignoreCase = true) }
+
+    fun canRequestPackageInstalls(context: Context): Boolean =
+        context.packageManager.canRequestPackageInstalls()
+
+    fun installSettingsIntent(context: Context): Intent =
+        Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
+
+    fun validateApkPackage(context: Context, apkFile: File): String? {
+        val archiveInfo = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.getPackageArchiveInfo(
+                    apkFile.absolutePath,
+                    PackageManager.PackageInfoFlags.of(0L),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.getPackageArchiveInfo(apkFile.absolutePath, 0)
+            }
+        } catch (_: Exception) {
+            null
+        } ?: return "Downloaded APK could not be parsed."
+        if (archiveInfo.packageName != context.packageName) {
+            return "Downloaded APK package (${archiveInfo.packageName}) does not match TailDrive."
+        }
+        return null
+    }
+
+    fun buildInstallIntent(context: Context, apkFile: File): Intent {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apkFile)
+        return Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    }
+
+    fun launchInstall(context: Context, apkFile: File): String? = try {
+        context.startActivity(buildInstallIntent(context, apkFile))
+        null
+    } catch (_: ActivityNotFoundException) {
+        "No Android package installer is available on this device."
+    } catch (failure: Exception) {
+        failure.message ?: "Could not open Android package installer."
+    }
+
+    fun fallbackBuildInfo(context: Context): AppBuildInfo {
+        val pkg = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.getPackageInfo(context.packageName, 0)
+            }
+        }.getOrNull()
+        val versionName = pkg?.versionName?.takeIf { it.isNotBlank() } ?: "0.1.0"
+        val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            pkg?.longVersionCode ?: 0L
+        } else {
+            @Suppress("DEPRECATION")
+            pkg?.versionCode?.toLong() ?: 0L
+        }
+        return AppBuildInfo(
+            version = versionName,
+            channel = if (versionName.contains("-dev")) "dev" else "main",
+            buildNumber = versionCode,
+            commitSha = "",
+            shortSha = "",
+            builtAt = "",
+        )
+    }
+}
+
+internal class AppUpdateController(
+    private val scope: CoroutineScope,
+    private val backend: UpdateBackend,
+    private val prefs: UpdatePreferences,
+    private val cacheRoot: File,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val clockMs: () -> Long = System::currentTimeMillis,
+    private val isAbiSupported: () -> Boolean = { ApkInstaller.isDeviceAbiSupported() },
+    private val validateApk: (File) -> String? = { null },
+    private val fallbackBuildInfo: () -> AppBuildInfo? = { null },
+) {
+    private val mutable = MutableStateFlow(
+        UpdateState(
+            currentBuild = fallbackBuildInfo(),
+            autoCheckEnabled = prefs.autoCheckEnabled,
+            dismissedBuildNumber = prefs.dismissedBuildNumber,
+        ),
+    )
+    val state: StateFlow<UpdateState> = mutable.asStateFlow()
+
+    private val actions = Channel<UpdateInstallAction>(Channel.BUFFERED)
+    val installActions = actions.receiveAsFlow()
+
+    private var checkJob: Job? = null
+    private var downloadJob: Job? = null
+    private var lastObservedServerBuild: Long = 0L
+
+    fun initialize(connectionProvider: () -> Connection?, networkProvider: () -> NetworkState) {
+        scope.launch {
+            val build = withContext(ioDispatcher) {
+                runCatching { backend.currentBuildInfo() }.getOrNull() ?: fallbackBuildInfo()
+            }
+            if (build != null) {
+                mutable.update { it.copy(currentBuild = build) }
+            }
+            withContext(ioDispatcher) {
+                cleanupStaleUpdateApks(cacheRoot, currentShortSha = build?.shortSha, nowMs = clockMs())
+            }
+            maybeAutoCheck(connectionProvider(), networkProvider())
+        }
+    }
+
+    fun setAutoCheckEnabled(enabled: Boolean, connection: Connection?, network: NetworkState) {
+        prefs.autoCheckEnabled = enabled
+        mutable.update { it.copy(autoCheckEnabled = enabled) }
+        if (enabled) {
+            maybeAutoCheck(connection, network)
+        }
+    }
+
+    fun onServerLatestBuild(remoteBuildNumber: Long?, connection: Connection?, network: NetworkState) {
+        val current = mutable.value
+        if (!shouldCheckForServerBuild(current.autoCheckEnabled, current.currentBuild, remoteBuildNumber, lastObservedServerBuild)) {
+            return
+        }
+        lastObservedServerBuild = remoteBuildNumber ?: return
+        checkForUpdates(manual = false, connection = connection, network = network)
+    }
+
+    fun maybeAutoCheck(connection: Connection?, network: NetworkState) {
+        if (network == NetworkState.Offline) return
+        val current = mutable.value
+        if (current.isBusy || current.availableRelease != null) return
+        if (!shouldRunScheduledAutoCheck(current.autoCheckEnabled, current.currentBuild, prefs.lastCheckedAtMs, clockMs())) {
+            return
+        }
+        checkForUpdates(manual = false, connection = connection, network = network)
+    }
+
+    fun checkForUpdates(manual: Boolean, connection: Connection?, network: NetworkState) {
+        val current = mutable.value
+        if (current.isBusy) return
+        if (checkJob?.isActive == true) {
+            // A tap replaces a silent check so it always gets visible feedback.
+            if (!manual) return
+            checkJob?.cancel()
+        }
+        if (network == NetworkState.Offline) {
+            if (manual) {
+                mutable.update {
+                    it.copy(phase = UpdatePhase.Error("No network connection.", it.availableRelease))
+                }
+            }
+            return
+        }
+        checkJob = scope.launch {
+            if (manual) {
+                mutable.update { it.copy(phase = UpdatePhase.Checking) }
+            }
+            // A download may start while a silent check runs; never overwrite it.
+            val startPhase = mutable.value.phase
+            try {
+                // Only query the TailDrive server origin when Tailscale VPN is active so
+                // non-Tailnet networks fall back to GitHub immediately without waiting on timeouts.
+                val serverConnection = connection?.takeIf { network == NetworkState.Connected }
+                val outcome = withContext(ioDispatcher) {
+                    backend.checkForUpdate(
+                        artifactKey = ANDROID_UPDATE_ARTIFACT_KEY,
+                        serverBaseUrl = serverConnection?.url,
+                        bearerToken = serverConnection?.token,
+                        allowDevUpgrade = manual,
+                    )
+                }
+                prefs.lastCheckedAtMs = clockMs()
+                when (outcome) {
+                    is UpdateCheckOutcome.UpToDate -> {
+                        mutable.update {
+                            if (it.phase != startPhase) return@update it
+                            it.copy(
+                                currentBuild = outcome.current,
+                                phase = if (manual) UpdatePhase.UpToDate else UpdatePhase.Idle,
+                            )
+                        }
+                    }
+                    is UpdateCheckOutcome.Available -> {
+                        val staged = withContext(ioDispatcher) {
+                            val candidate = stagedApkFile(cacheRoot, outcome.release)
+                            if (isVerifiedStagedApk(candidate, outcome.release)) candidate else null
+                        }
+                        mutable.update { existing ->
+                            if (existing.phase != startPhase) return@update existing
+                            val nextPhase = if (staged != null) {
+                                UpdatePhase.ReadyToInstall(outcome.release, staged)
+                            } else {
+                                UpdatePhase.Available(outcome.release)
+                            }
+                            existing.copy(
+                                currentBuild = outcome.current,
+                                phase = nextPhase,
+                                dismissedBuildNumber = if (manual) null else existing.dismissedBuildNumber,
+                            )
+                        }
+                        if (manual) {
+                            prefs.dismissedBuildNumber = null
+                        }
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (manual) {
+                    mutable.update {
+                        it.copy(phase = UpdatePhase.Error(formatUpdateError(failure), it.availableRelease))
+                    }
+                }
+            }
+        }
+    }
+
+    fun downloadAndInstall(connection: Connection?, network: NetworkState) {
+        val current = mutable.value
+        if (current.isBusy || downloadJob?.isActive == true) return
+        val phase = current.phase
+        when (phase) {
+            is UpdatePhase.ReadyToInstall -> {
+                if (phase.apkFile.isFile) {
+                    actions.trySend(UpdateInstallAction.InstallApk(phase.release, phase.apkFile))
+                    return
+                }
+            }
+            is UpdatePhase.NeedsInstallPermission -> {
+                if (phase.apkFile.isFile) {
+                    actions.trySend(UpdateInstallAction.OpenInstallPermissionSettings(phase.release, phase.apkFile))
+                    return
+                }
+            }
+            else -> Unit
+        }
+        val release = current.availableRelease ?: return
+        if (!isAbiSupported()) {
+            mutable.update {
+                it.copy(
+                    phase = UpdatePhase.Error(
+                        "This release requires an arm64-v8a Android device.",
+                        release,
+                    ),
+                )
+            }
+            return
+        }
+
+        downloadJob = scope.launch {
+            val targetFile = stagedApkFile(cacheRoot, release)
+            try {
+                val alreadyVerified = withContext(ioDispatcher) { isVerifiedStagedApk(targetFile, release) }
+                if (!alreadyVerified) {
+                    if (network == NetworkState.Offline) {
+                        mutable.update {
+                            it.copy(phase = UpdatePhase.Error("No network connection.", release))
+                        }
+                        return@launch
+                    }
+                    mutable.update {
+                        it.copy(phase = UpdatePhase.Downloading(release, 0L, release.sizeBytes))
+                    }
+                    val serverConnection = connection?.takeIf { network == NetworkState.Connected }
+                    var lastReportMs = 0L
+                    withContext(ioDispatcher) {
+                        updatesCacheDir(cacheRoot).mkdirs()
+                        if (targetFile.exists()) targetFile.delete()
+                        backend.downloadArtifact(
+                            release = release,
+                            destPath = targetFile.absolutePath,
+                            authOrigin = serverConnection?.url,
+                            bearerToken = serverConnection?.token,
+                        ) { downloaded, total ->
+                            val now = clockMs()
+                            val effectiveTotal = if (total > 0L) total else release.sizeBytes
+                            if (now - lastReportMs >= 100L || (effectiveTotal > 0L && downloaded >= effectiveTotal)) {
+                                lastReportMs = now
+                                mutable.update { existing ->
+                                    if (existing.phase is UpdatePhase.Downloading) {
+                                        existing.copy(
+                                            phase = UpdatePhase.Downloading(release, downloaded, effectiveTotal),
+                                        )
+                                    } else {
+                                        existing
+                                    }
+                                }
+                            }
+                            true
+                        }
+                    }
+                }
+                val validationError = withContext(ioDispatcher) { validateApk(targetFile) }
+                if (validationError != null) {
+                    withContext(ioDispatcher) { targetFile.delete() }
+                    mutable.update { it.copy(phase = UpdatePhase.Error(validationError, release)) }
+                    return@launch
+                }
+                mutable.update { it.copy(phase = UpdatePhase.ReadyToInstall(release, targetFile)) }
+                actions.trySend(UpdateInstallAction.InstallApk(release, targetFile))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                // cancelDownload() already set the state. The blocking native call can return
+                // much later, when a retry may own the phase.
+                ensureActive()
+                mutable.update {
+                    it.copy(phase = UpdatePhase.Error(formatUpdateError(failure), release))
+                }
+            }
+        }
+    }
+
+    fun cancelDownload() {
+        val currentPhase = mutable.value.phase as? UpdatePhase.Downloading ?: return
+        downloadJob?.cancel()
+        downloadJob = null
+        mutable.update { it.copy(phase = UpdatePhase.Available(currentPhase.release)) }
+    }
+
+    fun markInstallPermissionRequired(release: AppUpdateRelease, apkFile: File) {
+        mutable.update { it.copy(phase = UpdatePhase.NeedsInstallPermission(release, apkFile)) }
+    }
+
+    fun onInstallPermissionResult(granted: Boolean) {
+        val pending = mutable.value.phase as? UpdatePhase.NeedsInstallPermission ?: return
+        if (!granted) return
+        if (!pending.apkFile.isFile) {
+            mutable.update { it.copy(phase = UpdatePhase.Available(pending.release)) }
+            return
+        }
+        mutable.update { it.copy(phase = UpdatePhase.ReadyToInstall(pending.release, pending.apkFile)) }
+        actions.trySend(UpdateInstallAction.InstallApk(pending.release, pending.apkFile))
+    }
+
+    fun markInstallError(release: AppUpdateRelease, message: String) {
+        mutable.update { it.copy(phase = UpdatePhase.Error(message, release)) }
+    }
+
+    fun dismissBanner() {
+        val buildNumber = mutable.value.availableRelease?.buildNumber ?: return
+        prefs.dismissedBuildNumber = buildNumber
+        mutable.update { it.copy(dismissedBuildNumber = buildNumber) }
+    }
+}
+
+private fun com.taildrive.ffi.BuildInfo.toModel() = AppBuildInfo(
+    version = version,
+    channel = channel,
+    buildNumber = buildNumber.toLong(),
+    commitSha = commitSha,
+    shortSha = shortSha,
+    builtAt = builtAt,
+)
+
+private fun com.taildrive.ffi.UpdateRelease.toModel() = AppUpdateRelease(
+    version = version,
+    channel = channel,
+    buildNumber = buildNumber.toLong(),
+    commitSha = commitSha,
+    shortSha = shortSha,
+    publishedAt = publishedAt,
+    releaseUrl = releaseUrl,
+    notes = notes,
+    artifactKey = artifactKey,
+    downloadUrl = downloadUrl,
+    sha256 = sha256,
+    sizeBytes = sizeBytes.toLong(),
+)
+
+private fun AppUpdateRelease.toFfi() = com.taildrive.ffi.UpdateRelease(
+    version = version,
+    channel = channel,
+    buildNumber = buildNumber.coerceAtLeast(0L).toULong(),
+    commitSha = commitSha,
+    shortSha = shortSha,
+    publishedAt = publishedAt,
+    releaseUrl = releaseUrl,
+    notes = notes,
+    artifactKey = artifactKey,
+    downloadUrl = downloadUrl,
+    sha256 = sha256,
+    sizeBytes = sizeBytes.coerceAtLeast(0L).toULong(),
+)

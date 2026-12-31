@@ -151,6 +151,7 @@ private fun TailDriveApp(
     val backups by model.backups.collectAsStateWithLifecycle()
     val offlineIndices by model.offlineIndices.collectAsStateWithLifecycle()
     val offlineSyncStates by model.offlineSyncStates.collectAsStateWithLifecycle()
+    val updateState by model.updater.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
     val account = state.connection?.accountKey
@@ -379,6 +380,7 @@ private fun TailDriveApp(
             }
         }
     }
+    UpdateInstallEffect(model.updater)
     LifecycleResumeEffect(model) {
         batteryUnrestricted = context.isIgnoringBatteryOptimizations()
         model.onResume()
@@ -465,7 +467,11 @@ private fun TailDriveApp(
                                         }
                                     }
                                     IconButton(onClick = { model.editConnection() }) {
-                                        Icon(Icons.Default.Settings, "Connection settings")
+                                        BadgedBox(badge = {
+                                            if (updateState.hasBadge) {
+                                                Badge(Modifier.semantics { contentDescription = "Update available" })
+                                            }
+                                        }) { Icon(Icons.Default.Settings, "Connection settings") }
                                     }
                                 } else Spacer(Modifier.width(8.dp))
                             }
@@ -564,12 +570,28 @@ private fun TailDriveApp(
                         enableSharedStorage = { model.requestSharedStorageAccess("") },
                         openMirrorRoot = { model.openFolderLocally("") },
                         syncOfflineNow = { model.syncOfflineNow(silent = false) },
-                        checkForUpdates = model::checkForUpdates,
-                        openUrl = ::openUrl,
+                        updates = {
+                            UpdatesSettingsCard(
+                                updateState = updateState,
+                                checkForUpdates = model::checkForUpdates,
+                                toggleAutoCheck = model::setAutoCheckUpdates,
+                                downloadAndInstall = model::downloadAndInstallUpdate,
+                                cancelDownload = model.updater::cancelDownload,
+                                openUrl = ::openUrl,
+                            )
+                        },
                     )
                     else -> Column(Modifier.fillMaxSize()) {
                         if (network != NetworkState.Connected) {
                             NetworkBanner(network, model::refresh, ::openTailscale)
+                        }
+                        if (updateState.hasUndismissedBanner) {
+                            UpdateBanner(
+                                updateState = updateState,
+                                onInstall = model::downloadAndInstallUpdate,
+                                onCancel = model.updater::cancelDownload,
+                                onDismiss = model.updater::dismissBanner,
+                            )
                         }
                         when (state.tab) {
                             DriveTab.Files -> FilesPane(
