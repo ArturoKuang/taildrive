@@ -131,7 +131,9 @@ class ReleaseServer(unittest.TestCase):
         code, output = self.check()
         self.assertEqual(code, 1, output)
         self.assertIn("::error::", output)
-        self.assertIn("NOT published", output)
+        self.assertIn("published nothing to GitHub", output)
+        self.assertIn("NOT PUBLISHED: the GitHub release", output)
+        self.assertNotIn("re-run", output)
         self.assertIn("last result: " + reason, output)
         self.assertIn(f"To go back to {OLD}", output)
         self.assertIn("~/.taildrive/releases/artifacts/" + OLD_TARBALL, output)
@@ -160,6 +162,14 @@ class ReleaseServer(unittest.TestCase):
         code, output = self.check(fail="kickstart")
         self.assertEqual(code, 1, output)
         self.assertIn("could not restart", output)
+
+    def test_rerun_of_a_published_version(self):
+        self.server([], delay=None)
+        (self.releases / "manifest.json").write_text(self.old_manifest.replace(OLD, NEW))
+        code, output = self.check(timeout=0.2)
+        self.assertEqual(code, 1, output)
+        self.assertIn("This is a re-run", output)
+        self.assertIn("No earlier server build", output)
 
     def test_no_earlier_build(self):
         self.server([], delay=None)
@@ -193,6 +203,20 @@ class ReleaseServer(unittest.TestCase):
                 self.assertEqual("does not start the server with exec" in output, warns, output)
                 self.assertNotIn("secret-marker", output)
 
+    def test_github_publishing_waits_for_the_server_step(self):
+        workflow = (ROOT / ".github/workflows/release-main.yml").read_text()
+        steps = workflow.split("\n      - name: ")
+        names = [step.splitlines()[0] for step in steps]
+        server = next(i for i, name in enumerate(names)
+                      if name.startswith("Auto-update TailDrive server"))
+        publishing = [i for i, step in enumerate(steps)
+                      if "gh release " in step or "git push" in step]
+        self.assertTrue(publishing)
+        self.assertGreater(min(publishing), server)
+        # A condition or ignored error would let publishing run after a failed check.
+        for step in steps[server:]:
+            self.assertNotRegex(step, r"(?m)^        (if|continue-on-error):")
+
     def release_step(self):
         workflow = (ROOT / ".github/workflows/release-main.yml").read_text()
         step = workflow.split("- name: Auto-update TailDrive server", 1)[1]
@@ -214,11 +238,15 @@ class ReleaseServer(unittest.TestCase):
         (release / "server-manifest.json.sig").write_text("new signature")
         env = dict(self.environment(), RELEASE_DIR=str(release), SHORT_SHA="436e2c2",
                    VERSION=NEW, PATH=os.environ["PATH"])
-        for version, succeeds in ((OLD, False), (NEW, True)):
-            with self.subTest(version=version):
+        # The step's exit status also decides whether the GitHub step after it runs.
+        for version, fail, succeeds in ((OLD, "", False), (OLD, "print", True), (NEW, "", True)):
+            with self.subTest(version=version, fail=fail):
+                (self.releases / "manifest.json").write_text(self.old_manifest)
+                (self.releases / "manifest.json.sig").unlink(missing_ok=True)
                 self.server([health(version)])
                 result = subprocess.run(["bash", "-e", "-c", self.release_step()], cwd=ROOT,
-                                        env=env, capture_output=True, text=True, timeout=60)
+                                        env=dict(env, STUB_FAIL=fail), capture_output=True,
+                                        text=True, timeout=60)
                 output = result.stdout + result.stderr
                 self.assertEqual(result.returncode == 0, succeeds, output)
                 self.assertEqual((self.releases / "manifest.json").read_text(),

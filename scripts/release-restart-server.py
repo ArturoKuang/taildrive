@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Restart the live server during a release and wait until it reports the new version.
 
-Run by .github/workflows/release-main.yml before it publishes the server manifest.
-A non-zero exit stops that step, so the manifest is not published.
+Run by .github/workflows/release-main.yml before it publishes the server manifest
+and the GitHub release. A non-zero exit stops the job, so neither is published.
 
 The workflow log is public. Print only versions, release file names and pass or
 fail: never run-server.sh, the health response, addresses or environment values.
@@ -119,19 +119,23 @@ def previous_server(releases_dir):
 
 
 def report_failure(reason, expected, releases_dir):
-    say(f"::error::Release failed: {reason}. The server manifest was NOT published.")
+    previous = previous_server(releases_dir)
+    say(f"::error::Release failed: {reason}. This run published nothing to GitHub "
+        "and did not update the server manifest.")
     say("""
 State left behind:
   - REPLACED: ~/.local/bin/taildrive-server (and taildrive-media-thumb) and the web UI folder.
   - ADDED: the new files in ~/.taildrive/releases/artifacts.
-  - UNCHANGED: the server's manifest.json and manifest.json.sig (previous release).
-  - ALREADY PUBLIC: this GitHub release and the main-latest tag and manifest. A client
-    that cannot reach the server's update manifest falls back to it and can be offered
-    this version.
-  - The server may be down, and launchd may keep retrying the new binary.
-
-Nothing was rolled back. First read ~/.taildrive/logs/taildrive-server.err.log.""")
-    previous = previous_server(releases_dir)
+  - UNCHANGED: the server's manifest.json and manifest.json.sig.
+  - NOT PUBLISHED: the GitHub release, and the main-latest tag and manifest, so clients
+    are not offered this build through GitHub.
+  - The server may be down, and launchd may keep retrying the new binary.""")
+    if previous is not None and previous[0] == expected:
+        say("""
+This is a re-run: the server manifest already names this version. Its files were just
+replaced, so downloads of it from this server fail their checksum until a release
+succeeds. An earlier run may also have published it to GitHub.""")
+    say("\nNothing was rolled back. First read ~/.taildrive/logs/taildrive-server.err.log.")
     if previous is None or previous[0] == expected:
         say("No earlier server build was found on this Mac. To go back, download the server")
         say("archive from an earlier main-<number> GitHub release and use it as ARCHIVE below.")

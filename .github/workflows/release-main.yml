@@ -205,66 +205,6 @@ jobs:
             --manifest "${{ runner.temp }}/release-dist/server-manifest.json" \
             --output "${{ runner.temp }}/release-dist/server-manifest.json.sig"
 
-      - name: Publish immutable GitHub release and update main-latest pointer
-        timeout-minutes: 10
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_DIR: ${{ runner.temp }}/release-dist
-          TAG: ${{ steps.meta.outputs.tag }}
-          VERSION: ${{ steps.meta.outputs.version }}
-          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
-          NOTES: ${{ steps.meta.outputs.notes }}
-        run: |
-          assets=()
-          for file in \
-            "$RELEASE_DIR/TailDrive-macos-arm64-${SHORT_SHA}.zip" \
-            "$RELEASE_DIR/taildrive-server-darwin-arm64-${SHORT_SHA}.tar.gz" \
-            "$RELEASE_DIR/TailDrive-android-arm64-${SHORT_SHA}.apk" \
-            "$RELEASE_DIR/manifest.json" \
-            "$RELEASE_DIR/manifest.json.sig"
-          do
-            if [ -f "$file" ]; then
-              assets+=("$file")
-            fi
-          done
-
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${assets[@]}" --clobber
-          else
-            gh release create "$TAG" "${assets[@]}" \
-              --target "$GITHUB_SHA" \
-              --title "TailDrive ${VERSION}" \
-              --notes "$NOTES"
-          fi
-
-          # Atomically update the rolling main-latest pointer AFTER immutable assets exist.
-          git tag -f main-latest "$GITHUB_SHA"
-          git push -f origin main-latest
-          if gh release view main-latest >/dev/null 2>&1; then
-            gh release edit main-latest \
-              --title "TailDrive main (latest: ${VERSION})" \
-              --notes "$NOTES"
-            gh release upload main-latest \
-              "$RELEASE_DIR/manifest.json" \
-              "$RELEASE_DIR/manifest.json.sig" \
-              --clobber
-          else
-            gh release create main-latest \
-              "$RELEASE_DIR/manifest.json" \
-              "$RELEASE_DIR/manifest.json.sig" \
-              --title "TailDrive main (latest: ${VERSION})" \
-              --notes "$NOTES"
-          fi
-
-          # Retain the 10 most recent immutable main-<N> releases for rollback.
-          old_tags=$(gh release list --limit 50 --json tagName --jq '.[].tagName' \
-            | grep -E '^main-[0-9]+$' \
-            | sort -t- -k2 -nr \
-            | tail -n +11 || true)
-          for old_tag in $old_tags; do
-            gh release delete "$old_tag" --yes --cleanup-tag || true
-          done
-
       - name: Auto-update TailDrive server and publish local releases on macmini-ci
         timeout-minutes: 10
         env:
@@ -329,8 +269,8 @@ jobs:
 
           # Restart server BEFORE publishing the new manifest pointer so clients never
           # pull a newer client release before the matching server is running.
-          # A failure here (no healthy server on this version) stops the step, so the
-          # server manifest below is not published.
+          # A failure here (no healthy server on this version) stops the step, so neither
+          # the server manifest below nor the GitHub release in the next step is published.
           /usr/bin/python3 scripts/release-restart-server.py \
             --version "$VERSION" --env-file "$env_file" --releases-dir "$releases_dir"
 
@@ -350,4 +290,66 @@ jobs:
           for old_file in matches[5:]:
               old_file.unlink(missing_ok=True)
           PY
+          done
+
+      - name: Publish immutable GitHub release and update main-latest pointer
+        # Keep this after the server update: main-latest is what clients fall back to, so
+        # nothing goes public unless that step (with its health check) succeeded.
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_DIR: ${{ runner.temp }}/release-dist
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+          NOTES: ${{ steps.meta.outputs.notes }}
+        run: |
+          assets=()
+          for file in \
+            "$RELEASE_DIR/TailDrive-macos-arm64-${SHORT_SHA}.zip" \
+            "$RELEASE_DIR/taildrive-server-darwin-arm64-${SHORT_SHA}.tar.gz" \
+            "$RELEASE_DIR/TailDrive-android-arm64-${SHORT_SHA}.apk" \
+            "$RELEASE_DIR/manifest.json" \
+            "$RELEASE_DIR/manifest.json.sig"
+          do
+            if [ -f "$file" ]; then
+              assets+=("$file")
+            fi
+          done
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          else
+            gh release create "$TAG" "${assets[@]}" \
+              --target "$GITHUB_SHA" \
+              --title "TailDrive ${VERSION}" \
+              --notes "$NOTES"
+          fi
+
+          # Atomically update the rolling main-latest pointer AFTER immutable assets exist.
+          git tag -f main-latest "$GITHUB_SHA"
+          git push -f origin main-latest
+          if gh release view main-latest >/dev/null 2>&1; then
+            gh release edit main-latest \
+              --title "TailDrive main (latest: ${VERSION})" \
+              --notes "$NOTES"
+            gh release upload main-latest \
+              "$RELEASE_DIR/manifest.json" \
+              "$RELEASE_DIR/manifest.json.sig" \
+              --clobber
+          else
+            gh release create main-latest \
+              "$RELEASE_DIR/manifest.json" \
+              "$RELEASE_DIR/manifest.json.sig" \
+              --title "TailDrive main (latest: ${VERSION})" \
+              --notes "$NOTES"
+          fi
+
+          # Retain the 10 most recent immutable main-<N> releases for rollback.
+          old_tags=$(gh release list --limit 50 --json tagName --jq '.[].tagName' \
+            | grep -E '^main-[0-9]+$' \
+            | sort -t- -k2 -nr \
+            | tail -n +11 || true)
+          for old_tag in $old_tags; do
+            gh release delete "$old_tag" --yes --cleanup-tag || true
           done
