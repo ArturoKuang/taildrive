@@ -915,6 +915,33 @@ async fn reader_recovery_retries_valid_bytes_after_publish_error() {
 }
 
 #[tokio::test]
+async fn reader_recovers_local_publication_before_metadata_commit() {
+    let srv = fresh().await;
+    let cred = srv.pair("reader", "macos").await;
+    let data = b"book";
+    let hex = sha(data);
+    let conn = rusqlite::Connection::open(srv.dir.path().join("reader.db")).unwrap();
+    conn.execute_batch("CREATE TRIGGER fail BEFORE INSERT ON blobs BEGIN SELECT RAISE(ABORT,'injected'); END").unwrap();
+    assert_eq!(put(&srv, &cred, &hex, data.to_vec(), None).await.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!srv.app.state.reader.blobs.part_exists(&hex).await);
+    assert_eq!(std::fs::read(srv.dir.path().join("blobs/reader/sha256").join(&hex)).unwrap(), data);
+    conn.execute_batch("DROP TRIGGER fail").unwrap();
+    drop(conn);
+    let srv = start(srv.stop().await, |_| {}).await;
+    assert_eq!(head(&srv, &cred, &hex).await.0, StatusCode::OK);
+    let conn = rusqlite::Connection::open(srv.dir.path().join("reader.db")).unwrap();
+    assert_eq!(super::store::blob_bytes_total(&conn).unwrap(), 4);
+    assert!(super::store::uploads(&conn).unwrap().is_empty());
+    // A legacy commit could leave the upload row behind. Even an expired
+    // duplicate must never cause the already committed bytes to be removed.
+    super::store::start_upload(&conn, &hex, 4, time::OffsetDateTime::UNIX_EPOCH).unwrap();
+    drop(conn);
+    let srv = start(srv.stop().await, |_| {}).await;
+    assert_eq!(std::fs::read(srv.dir.path().join("blobs/reader/sha256").join(&hex)).unwrap(), data);
+    srv.stop().await;
+}
+
+#[tokio::test]
 async fn concurrent_reader_books_reserve_capacity_until_commit() {
     let srv = start(tempfile::tempdir().unwrap(), |c| c.reader_book_quota_bytes = Some(10)).await;
     let cred = srv.pair("reader", "macos").await;

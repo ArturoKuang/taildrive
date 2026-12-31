@@ -121,11 +121,28 @@ impl Blobs {
         let now = store.clock.now().unix_timestamp();
         let mut known = HashSet::new();
         for (sha, total, started_at) in uploads {
+            // Older servers could commit the blob and leave the upload row.
+            // Never move a committed object back into staging.
+            let lookup = sha.clone();
+            if store.run(move |conn, _| Ok(store::blob_size(conn, &lookup)?)).await?.is_some() {
+                self.discard(store, &sha).await?;
+                continue;
+            }
+            // Local publication renames the part before the SQLite commit.
+            // Restore an interrupted rename to the normal hash and quota checks.
+            let part = self.part(&sha);
+            if let Some(object) = self.storage.local_blob_path(&object_key(&sha))
+                && !fs::try_exists(&part).await?
+                && fs::try_exists(&object).await?
+                && fs::symlink_metadata(&object).await?.is_file()
+            {
+                fs::rename(object, &part).await?;
+            }
             if now - started_at > STALE_UPLOAD.as_secs() as i64 {
                 self.discard(store, &sha).await?;
                 continue;
             }
-            let len = match fs::metadata(self.part(&sha)).await {
+            let len = match fs::metadata(part).await {
                 Ok(meta) => meta.len(),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     self.discard(store, &sha).await?;
