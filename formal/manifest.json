@@ -127,6 +127,10 @@
         {
           "config": "formal/tla/TailDriveSync3Way_CanaryCreateRace.cfg",
           "expected_invariant": "NoSilentEditLoss"
+        },
+        {
+          "config": "formal/tla/TailDriveSync3Way_CanaryConflictOrder.cfg",
+          "expected_invariant": "ConflictMoveIsNotADelete"
         }
       ],
       "covered_files": [
@@ -143,6 +147,7 @@
         "SyncWorker::sync",
         "ThreeWaySyncPlanner::plan",
         "OfflineSyncEngine::runFolderSyncPass",
+        "OfflineSyncEngine::preserveLocalConflict",
         "SyncWorker::runSingleSerialAction",
         "SyncWorker::runParallelRemoteFolderWave",
         "SyncWorker::runFullDuplexTransferWave",
@@ -181,6 +186,11 @@
           "harm": "Deleting a folder that still holds newly added or modified files on the other side, causing data loss or repeated 409 ERR_NOT_EMPTY sync failures."
         },
         {
+          "name": "ConflictMoveIsNotADelete",
+          "summary": "A path that is empty only because the client moved its file to a conflict copy is never planned for DeleteRemote, even when the client stopped between the two steps of the move.",
+          "harm": "The next sync takes an interrupted conflict move for a deletion by the user and deletes the other device's version from the server."
+        },
+        {
           "name": "EventualConvergence",
           "summary": "Temporal liveness property proving that once bounded user edits quiesce, fair sync cycles eventually converge local, remote, and baseline to identical well-formed trees.",
           "harm": "Infinite conflict-rescan loops or permanently diverged macOS and server folder trees."
@@ -201,7 +211,7 @@
       "non_goals": [
         "POSIX symlink traversal rejection, .DS_Store filtering, and APFS mtime/inode hash-cache invalidation.",
         "Network transport retries, per-path SyncControl pause/block UI state, and streaming download progress callbacks.",
-        "Clients that send no precondition: older app versions, Web UI uploads, and deletes a user confirms in an app. The server still applies those unconditionally."
+        "Clients that send no precondition: older app versions, and deletes a user confirms in an app. The server still applies those unconditionally."
       ]
     },
     {

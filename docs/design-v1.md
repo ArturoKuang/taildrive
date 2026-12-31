@@ -82,7 +82,7 @@
 3. **`PUT /v1/files?path=<rel_path>`** — Headers: `Content-Type`, `Content-Length`, `X-Content-SHA256: <64-hex>` (required), optional `If-Match: <etag>` (replace that version) or `If-None-Match: *` (create only).
    - Streams to temp blob, computes SHA-256 on the fly, verifies exact byte length + hash, commits atomically to SQLite + storage.
    - Returns `201 Created` (new) or `200 OK` (overwrite): `{ "item": <FileItem>, "quota": <Quota> }`.
-   - Errors: `400 ERR_INVALID_PATH`, `409 ERR_CONFLICT` (failed `If-Match` or `If-None-Match`, with `details.current_etag`; nothing is written), `422 ERR_CHECKSUM_MISMATCH`, `507 ERR_QUOTA_EXCEEDED` / `ERR_DISK_FLOOR`.
+   - Errors: `400 ERR_INVALID_PATH`, `400 ERR_BAD_REQUEST` (including a condition that is not `*` or a list of quoted ETags), `409 ERR_CONFLICT` (failed `If-Match` or `If-None-Match`, with `details.current_etag`; nothing is written), `422 ERR_CHECKSUM_MISMATCH`, `507 ERR_QUOTA_EXCEEDED` / `ERR_DISK_FLOOR`.
 
 4. **`GET /v1/files/content?path=<rel_path>`** -> `200 OK` (or `206 Partial Content` if `Range` header set).
    - Headers: `Content-Type`, `Content-Length`, `ETag: "<sha256>"`, `X-Content-SHA256: <sha256>`, `Content-Disposition`. `404 ERR_NOT_FOUND` if missing.
@@ -93,6 +93,7 @@
 ```
    - Optional `If-Match: <etag>` deletes only that version. A folder has no ETag, so its tag is its quoted `id`. Any other item at the path is `409 ERR_CONFLICT`, and a missing one stays `404`.
    - Sync clients always send a precondition on `PUT`, `complete` and `DELETE`. Requests without one stay unconditional, for older clients.
+   - The Web UI sends one on every upload: the ETag of the row on screen when the user picked the file, or `If-None-Match: *` if no row showed it. On `409` the upload stops and offers Replace, which sends the reported `current_etag`. If that ETag is the upload's own hash, an earlier attempt committed and the upload is done. Leaving the page ends its open upload sessions, except one that is completing.
 
 ### Storage Adapter Interface (Local FS in Slice 1 -> S3/SeaweedFS/Garage Drop-In)
 ```ts

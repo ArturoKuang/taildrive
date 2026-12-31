@@ -589,6 +589,134 @@ class OfflineMirrorAndSyncTest {
         assertEquals("edited on android", repo.readText("Docs/${copy.name}"))
     }
 
+    private fun refuse(): Nothing =
+        throw DriveFailure("ERR_CONFLICT", "another resumable upload exists for this path", 409)
+
+    /** The server refuses the upload of an edited file, but there are no two versions to keep. */
+    private fun refusedEdit(folderPinned: Boolean, race: (InMemoryTailDriveRepository) -> Unit) = runBlocking {
+        val repo = InMemoryTailDriveRepository()
+        repo.putFolder("Vault")
+        repo.putFile("Vault/note.md", "v1")
+        val now = AtomicLong(1_700_000_000_000L)
+        val store = OfflineStore(metadataDir) { sharedMirrorDir }
+        val engine = OfflineSyncEngine(store, cacheDir, clockMs = { now.get() })
+        if (folderPinned) {
+            store.markFolderPinned("acct", "Vault")
+        } else {
+            val staged = File(cacheDir, "note.tmp").apply { writeText("v1") }
+            store.installPinnedFile("acct", repo.listAll("Vault").single(), staged, explicitPin = true)
+        }
+        engine.syncAccount("acct", repo)
+
+        now.addAndGet(10_000L)
+        val note = File(sharedMirrorDir, "Vault/note.md")
+        note.writeText("edited on android")
+        repo.onBeforeUpload = { race(repo) }
+        assertEquals(0, engine.syncAccount("acct", repo).conflicts)
+        assertEquals("edited on android", note.readText())
+
+        assertEquals(0, engine.syncAccount("acct", repo).conflicts)
+        assertEquals(listOf("note.md"), File(sharedMirrorDir, "Vault").list().orEmpty().toList())
+        assertEquals("edited on android", note.readText())
+        assertEquals(listOf("Vault/note.md"), repo.listAll("Vault").map { it.path })
+        assertEquals("edited on android", repo.readText("Vault/note.md"))
+    }
+
+    @Test
+    fun refusedEditWaitsWhileAnotherUploadIsInProgress() = refusedEdit(folderPinned = true) { refuse() }
+
+    @Test
+    fun refusedStandaloneEditWaitsWhileAnotherUploadIsInProgress() = refusedEdit(folderPinned = false) { refuse() }
+
+    @Test
+    fun refusedEditRecreatesAFileDeletedDuringTheSync() =
+        refusedEdit(folderPinned = true) { it.remove("Vault/note.md") }
+
+    @Test
+    fun refusedStandaloneEditRecreatesAFileDeletedDuringTheSync() =
+        refusedEdit(folderPinned = false) { it.remove("Vault/note.md") }
+
+    @Test
+    fun refusedEditMatchingTheOtherDevicesEditMakesNoConflictCopy() =
+        refusedEdit(folderPinned = true) { it.putFile("Vault/note.md", "edited on android") }
+
+    @Test
+    fun newFileUploadKeepsBothWhenAnotherDeviceCreatesAFolderThere() = runBlocking {
+        val repo = InMemoryTailDriveRepository()
+        repo.putFolder("Vault")
+        val now = AtomicLong(1_700_000_000_000L)
+        val store = OfflineStore(metadataDir) { sharedMirrorDir }
+        val engine = OfflineSyncEngine(store, cacheDir, clockMs = { now.get() })
+        store.markFolderPinned("acct", "Vault")
+        engine.syncAccount("acct", repo)
+
+        now.addAndGet(10_000L)
+        File(sharedMirrorDir, "Vault/item").writeText("from android")
+        repo.onBeforeUpload = { path -> repo.putFolder(path) }
+
+        assertEquals(1, engine.syncAccount("acct", repo).conflicts)
+        assertTrue(File(sharedMirrorDir, "Vault/item").isDirectory)
+        assertEquals("from android", repo.readText("Vault/${conflictCopies("Vault", "item").single().name}"))
+    }
+
+    @Test
+    fun syncStoppedDuringAConflictMoveNeverDeletesTheServerVersion() = runBlocking {
+        val repo = InMemoryTailDriveRepository()
+        repo.putFolder("Vault")
+        repo.putFile("Vault/item", "on the server")
+        val now = AtomicLong(1_700_000_000_000L)
+        val store = OfflineStore(metadataDir) { sharedMirrorDir }
+        store.markFolderPinned("acct", "Vault")
+        OfflineSyncEngine(store, cacheDir, clockMs = { now.get() }).syncAccount("acct", repo)
+
+        // The user puts a folder where the file was. The app stops before it can save its index again.
+        now.addAndGet(10_000L)
+        val item = File(sharedMirrorDir, "Vault/item")
+        assertTrue(item.delete())
+        File(item, "child.md").apply { parentFile!!.mkdirs() }.writeText("inside")
+        val blocker = File(metadataDir, "acct/pins.json.tmp").apply { assertTrue(mkdirs()) }
+        runCatching { OfflineSyncEngine(store, cacheDir, clockMs = { now.get() }).syncAccount("acct", repo) }
+        assertTrue(blocker.delete())
+
+        now.addAndGet(10_000L)
+        val restarted = OfflineStore(metadataDir) { sharedMirrorDir }
+        val summary = OfflineSyncEngine(restarted, cacheDir, clockMs = { now.get() }).syncAccount("acct", repo)
+        assertEquals(0, summary.deletedRemote)
+        assertEquals("on the server", repo.readText("Vault/item"))
+        assertEquals("on the server", item.readText())
+        assertEquals("inside", repo.readText("Vault/${conflictCopies("Vault", "item").single().name}/child.md"))
+    }
+
+    @Test
+    fun standaloneConflictCopyIsUploadedLaterWhenItsFirstUploadFails() = runBlocking {
+        val repo = InMemoryTailDriveRepository()
+        repo.putFolder("Docs")
+        repo.putFile("Docs/todo.md", "v1")
+        val now = AtomicLong(1_700_000_000_000L)
+        val store = OfflineStore(metadataDir) { sharedMirrorDir }
+        val engine = OfflineSyncEngine(store, cacheDir, clockMs = { now.get() })
+        val staged = File(cacheDir, "todo.tmp").apply { writeText("v1") }
+        val localFile = store.installPinnedFile("acct", repo.listAll("Docs").single(), staged, explicitPin = true)
+
+        now.addAndGet(10_000L)
+        localFile.writeText("edited on android")
+        repo.onBeforeUpload = { path ->
+            repo.putFile(path, "edited on the Mac")
+            repo.onBeforeUpload = { throw DriveFailure("ERR_QUOTA_EXCEEDED", "Storage limit reached.", 507) }
+        }
+        engine.syncAccount("acct", repo)
+        assertEquals("edited on the Mac", localFile.readText())
+        val copy = conflictCopies("Docs", "todo").single()
+        assertEquals("edited on android", copy.readText())
+        assertFalse(repo.exists("Docs/${copy.name}"))
+
+        now.addAndGet(10_000L)
+        engine.syncAccount("acct", repo)
+        assertEquals("edited on android", repo.readText("Docs/${copy.name}"))
+        assertEquals("edited on android", copy.readText())
+        assertEquals("edited on the Mac", repo.readText("Docs/todo.md"))
+    }
+
     @Test
     fun manualUploadPicksAnotherNameWhenThePathIsTakenDuringTheUpload() = runBlocking {
         val repo = InMemoryTailDriveRepository()
