@@ -650,7 +650,8 @@ public protocol TailDriveFfiClientProtocol: AnyObject, Sendable {
     /**
      * `if_match` is the ETag of the version to replace. `None` creates the file. When another
      * device changed or created the path first, the server keeps its version and this fails with
-     * `409 ERR_CONFLICT`. There is no unconditional overwrite.
+     * `409 ERR_CONFLICT`. There is no unconditional overwrite. If the server's version has the
+     * content being uploaded, as after an earlier attempt whose reply was lost, this succeeds.
      */
     func uploadWithProgress(remotePath: String, localFilePath: String, ifMatch: String?, observer: TransferObserver?) throws  -> UploadResult
 
@@ -889,7 +890,8 @@ open func uploadFile(remotePath: String, localFilePath: String, ifMatch: String?
     /**
      * `if_match` is the ETag of the version to replace. `None` creates the file. When another
      * device changed or created the path first, the server keeps its version and this fails with
-     * `409 ERR_CONFLICT`. There is no unconditional overwrite.
+     * `409 ERR_CONFLICT`. There is no unconditional overwrite. If the server's version has the
+     * content being uploaded, as after an earlier attempt whose reply was lost, this succeeds.
      */
 open func uploadWithProgress(remotePath: String, localFilePath: String, ifMatch: String?, observer: TransferObserver?)throws  -> UploadResult  {
     return try  FfiConverterTypeUploadResult_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
@@ -2911,7 +2913,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_taildrive_ffi_checksum_method_taildrivefficlient_upload_file() != 21335) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_taildrive_ffi_checksum_method_taildrivefficlient_upload_with_progress() != 8442) {
+    if (uniffi_taildrive_ffi_checksum_method_taildrivefficlient_upload_with_progress() != 6291) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_taildrive_ffi_checksum_constructor_taildrivefficlient_new() != 42139) {

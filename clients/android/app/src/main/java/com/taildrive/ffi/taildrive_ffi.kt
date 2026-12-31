@@ -1028,7 +1028,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_taildrive_ffi_checksum_method_taildrivefficlient_upload_file() and 0xFFFF) != 21335) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_taildrive_ffi_checksum_method_taildrivefficlient_upload_with_progress() and 0xFFFF) != 8442) {
+    if ((lib.uniffi_taildrive_ffi_checksum_method_taildrivefficlient_upload_with_progress() and 0xFFFF) != 6291) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_taildrive_ffi_checksum_constructor_taildrivefficlient_new() and 0xFFFF) != 42139) {
@@ -1536,7 +1536,8 @@ public interface TailDriveFfiClientInterface {
     /**
      * `if_match` is the ETag of the version to replace. `None` creates the file. When another
      * device changed or created the path first, the server keeps its version and this fails with
-     * `409 ERR_CONFLICT`. There is no unconditional overwrite.
+     * `409 ERR_CONFLICT`. There is no unconditional overwrite. If the server's version has the
+     * content being uploaded, as after an earlier attempt whose reply was lost, this succeeds.
      */
     fun `uploadWithProgress`(`remotePath`: kotlin.String, `localFilePath`: kotlin.String, `ifMatch`: kotlin.String?, `observer`: TransferObserver?): UploadResult
 
@@ -1901,7 +1902,8 @@ open class TailDriveFfiClient: Disposable, AutoCloseable, TailDriveFfiClientInte
     /**
      * `if_match` is the ETag of the version to replace. `None` creates the file. When another
      * device changed or created the path first, the server keeps its version and this fails with
-     * `409 ERR_CONFLICT`. There is no unconditional overwrite.
+     * `409 ERR_CONFLICT`. There is no unconditional overwrite. If the server's version has the
+     * content being uploaded, as after an earlier attempt whose reply was lost, this succeeds.
      */
     @Throws(FfiException::class)override fun `uploadWithProgress`(`remotePath`: kotlin.String, `localFilePath`: kotlin.String, `ifMatch`: kotlin.String?, `observer`: TransferObserver?): UploadResult {
             return FfiConverterTypeUploadResult.lift(

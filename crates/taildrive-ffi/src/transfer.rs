@@ -270,10 +270,12 @@ async fn send_parts(
         return result;
     }
     // The server cannot save the file once it has dropped the session, and it removes the session
-    // when it saves the file, so its answer also tells which of the two happened.
+    // when it saves the file, so its answer settles whether this attempt still can. Then the
+    // stored content tells whether this attempt, or an earlier one that this one repeats, was
+    // saved. Anything else at the path is another version and stays a conflict.
     let remote = request.path.as_str();
     let left = leftovers.discard(client, remote, &session.upload_id).await;
-    if left == Session::Gone && tracker.stop.may_have_committed() {
+    if left != Session::Unknown && tracker.stop.may_have_committed() {
         let uploaded = Uploaded {
             client,
             remote,

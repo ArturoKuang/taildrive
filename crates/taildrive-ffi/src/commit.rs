@@ -32,7 +32,7 @@ pub(crate) struct Uploaded<'a> {
 impl Uploaded<'_> {
     /// Awaits the reply to `put`, a single request with the whole file. If the upload is
     /// cancelled or the reply is lost once the server may be saving the file, this looks for
-    /// the result a little longer.
+    /// the result a little longer. A conflict stands unless the server has this very content.
     pub(crate) async fn settle(
         &self,
         stop: &StopSignal,
@@ -43,7 +43,10 @@ impl Uploaded<'_> {
             biased;
             reply = &mut put => match reply {
                 Ok(response) => return Ok(response),
-                Err(error) if is_answer(&error) => return Err(stop.reason(error.into())),
+                Err(error) if is_answer(&error) => {
+                    let present = self.present(&error).await;
+                    return present.ok_or_else(|| stop.reason(error.into()));
+                }
                 Err(error) => Some(error.into()),
             },
             () = stop.cancelled() => None,
@@ -56,8 +59,9 @@ impl Uploaded<'_> {
         let reply = async {
             if !reply_is_lost {
                 match put.await {
-                    Err(error) if !is_answer(&error) => {}
-                    reply => return reply.ok(),
+                    Ok(response) => return Some(response),
+                    Err(error) if is_answer(&error) => return self.present(&error).await,
+                    Err(_) => {}
                 }
             }
             pending().await
@@ -78,6 +82,18 @@ impl Uploaded<'_> {
         };
         let settled = timeout(SETTLE_TIMEOUT, settled).await;
         settled.ok().flatten().ok_or(error)
+    }
+
+    /// The saved file, if the server refused the upload only because it has this content already.
+    /// That is what an upload gets that repeats an earlier attempt, when that one was saved but
+    /// its reply was lost.
+    async fn present(&self, refusal: &ClientError) -> Option<UploadResponse> {
+        match refusal {
+            ClientError::Api { body, .. } if body.error.code == "ERR_CONFLICT" => {
+                self.look_up().await
+            }
+            _ => None,
+        }
     }
 
     /// What the server would have replied, if the remote file has this content.
