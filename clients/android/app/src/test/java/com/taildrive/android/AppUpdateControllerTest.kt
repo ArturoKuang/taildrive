@@ -37,6 +37,35 @@ class AppUpdateControllerTest {
         assertTrue(controller.state.value.hasBadge)
     }
 
+    // A server build is never forgotten, and silent checks keep the permission step.
+
+    @Test fun serverBuildSeenWhileOfflineIsCheckedWhenTheNetworkReturns() = harness {
+        prefs.lastCheckedAtMs = now
+        start()
+        controller.onServerLatestBuild(49L, home, NetworkState.Offline)
+        assertEquals(0, checks)
+        controller.maybeAutoCheck(home, NetworkState.Connected)
+        assertEquals(1, checks)
+        assertEquals(UpdatePhase.Available(fromGithub), phase)
+        controller.maybeAutoCheck(home, NetworkState.Connected)
+        assertEquals(1, checks)
+    }
+
+    @Test fun silentCheckKeepsAPendingInstallPermission() = harness {
+        prefs.lastCheckedAtMs = now
+        start()
+        stage(fromGithub)
+        controller.markInstallPermissionRequired(fromGithub, staged(fromGithub))
+        controller.checkForUpdates(manual = false, connection = null, network = NetworkState.Disconnected)
+        assertEquals(UpdatePhase.NeedsInstallPermission(fromGithub, staged(fromGithub)), phase)
+        controller.onInstallPermissionResult(granted = false)
+        controller.checkForUpdates(manual = false, connection = null, network = NetworkState.Disconnected)
+        assertEquals(1, checks)
+        assertEquals(UpdatePhase.NeedsInstallPermission(fromGithub, staged(fromGithub)), phase)
+        controller.onInstallPermissionResult(granted = true)
+        assertEquals(UpdateInstallAction.InstallApk(fromGithub, staged(fromGithub)), nextAction())
+    }
+
     // A failed manual check keeps what was already found.
 
     @Test fun failedManualCheckKeepsAKnownRelease() = harness {

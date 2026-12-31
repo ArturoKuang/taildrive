@@ -440,7 +440,9 @@ internal class AppUpdateController(
 
     private var checkJob: Job? = null
     private var downloadJob: Job? = null
+    private var announcedServerBuild: Long? = null
     private var lastObservedServerBuild: Long = 0L
+    private var permissionPromptOpen = false
 
     fun initialize(connectionProvider: () -> Connection?, networkProvider: () -> NetworkState) {
         scope.launch {
@@ -466,27 +468,33 @@ internal class AppUpdateController(
     }
 
     fun onServerLatestBuild(remoteBuildNumber: Long?, connection: Connection?, network: NetworkState) {
-        val current = mutable.value
-        if (!shouldCheckForServerBuild(current.autoCheckEnabled, current.currentBuild, remoteBuildNumber, lastObservedServerBuild)) {
-            return
+        announcedServerBuild = remoteBuildNumber ?: return
+        if (isServerBuildDue(mutable.value)) {
+            checkForUpdates(manual = false, connection = connection, network = network)
         }
-        lastObservedServerBuild = remoteBuildNumber ?: return
-        checkForUpdates(manual = false, connection = connection, network = network)
     }
+
+    // Stays due until a check succeeds, so an announcement made while offline or busy is retried.
+    private fun isServerBuildDue(current: UpdateState) = shouldCheckForServerBuild(
+        current.autoCheckEnabled,
+        current.currentBuild,
+        announcedServerBuild,
+        maxOf(lastObservedServerBuild, current.availableRelease?.buildNumber ?: 0L),
+    )
 
     fun maybeAutoCheck(connection: Connection?, network: NetworkState) {
         if (network == NetworkState.Offline) return
         val current = mutable.value
-        if (current.isBusy || current.availableRelease != null) return
-        if (!shouldRunScheduledAutoCheck(current.autoCheckEnabled, current.currentBuild, prefs.lastCheckedAtMs, clockMs())) {
-            return
-        }
+        if (current.isBusy) return
+        val scheduled = current.availableRelease == null &&
+            shouldRunScheduledAutoCheck(current.autoCheckEnabled, current.currentBuild, prefs.lastCheckedAtMs, clockMs())
+        if (!scheduled && !isServerBuildDue(current)) return
         checkForUpdates(manual = false, connection = connection, network = network)
     }
 
     fun checkForUpdates(manual: Boolean, connection: Connection?, network: NetworkState) {
         val current = mutable.value
-        if (current.isBusy) return
+        if (current.isBusy || (!manual && permissionPromptOpen)) return
         if (checkJob?.isActive == true) {
             // A tap replaces a silent check so it always gets visible feedback.
             if (!manual) return
@@ -508,6 +516,7 @@ internal class AppUpdateController(
             }
             // A download may start while a silent check runs; never overwrite it.
             val startPhase = mutable.value.phase
+            val serverBuild = announcedServerBuild ?: 0L
             try {
                 // Only query the TailDrive server origin when Tailscale VPN is active so
                 // non-Tailnet networks fall back to GitHub immediately without waiting on timeouts.
@@ -521,6 +530,7 @@ internal class AppUpdateController(
                     )
                 }
                 prefs.lastCheckedAtMs = clockMs()
+                lastObservedServerBuild = maxOf(lastObservedServerBuild, serverBuild)
                 when (outcome) {
                     is UpdateCheckOutcome.UpToDate -> {
                         mutable.update {
@@ -538,10 +548,12 @@ internal class AppUpdateController(
                         }
                         mutable.update { existing ->
                             if (existing.phase != startPhase) return@update existing
-                            val nextPhase = if (staged != null) {
-                                UpdatePhase.ReadyToInstall(outcome.release, staged)
-                            } else {
-                                UpdatePhase.Available(outcome.release)
+                            val nextPhase = when {
+                                staged == null -> UpdatePhase.Available(outcome.release)
+                                // Granting the permission must still open the installer.
+                                startPhase is UpdatePhase.NeedsInstallPermission && startPhase.apkFile == staged ->
+                                    UpdatePhase.NeedsInstallPermission(outcome.release, staged)
+                                else -> UpdatePhase.ReadyToInstall(outcome.release, staged)
                             }
                             existing.copy(
                                 currentBuild = outcome.current,
@@ -579,6 +591,7 @@ internal class AppUpdateController(
             }
             is UpdatePhase.NeedsInstallPermission -> {
                 if (phase.apkFile.isFile) {
+                    permissionPromptOpen = true
                     actions.trySend(UpdateInstallAction.OpenInstallPermissionSettings(phase.release, phase.apkFile))
                     return
                 }
@@ -673,10 +686,12 @@ internal class AppUpdateController(
     }
 
     fun markInstallPermissionRequired(release: AppUpdateRelease, apkFile: File) {
+        permissionPromptOpen = true
         mutable.update { it.copy(phase = UpdatePhase.NeedsInstallPermission(release, apkFile)) }
     }
 
     fun onInstallPermissionResult(granted: Boolean) {
+        permissionPromptOpen = false
         val pending = mutable.value.phase as? UpdatePhase.NeedsInstallPermission ?: return
         if (!granted) return
         if (!pending.apkFile.isFile) {
@@ -688,6 +703,7 @@ internal class AppUpdateController(
     }
 
     fun markInstallError(release: AppUpdateRelease, message: String) {
+        permissionPromptOpen = false
         mutable.update { it.copy(phase = UpdatePhase.Error(message, release)) }
     }
 

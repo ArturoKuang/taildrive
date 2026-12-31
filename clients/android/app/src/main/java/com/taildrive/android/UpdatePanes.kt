@@ -409,8 +409,8 @@ internal fun UpdateInstallEffect(updater: AppUpdateController) {
         }
     }
     LifecycleResumeEffect(updater) {
-        // Covers a grant made in Settings without returning through the launcher.
-        if (ApkInstaller.canRequestPackageInstalls(context)) updater.onInstallPermissionResult(true)
+        // Covers leaving Settings without returning through the launcher.
+        updater.onInstallPermissionResult(ApkInstaller.canRequestPackageInstalls(context))
         onPauseOrDispose {}
     }
 }
