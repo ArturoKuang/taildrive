@@ -20,7 +20,7 @@ use crate::{
     FfiError, UploadResult,
     commit::Uploaded,
     control::StopSignal,
-    leftovers::{Leftovers, Session},
+    leftovers::Leftovers,
     source::UploadSource,
 };
 
@@ -241,6 +241,7 @@ async fn send_whole(
         client,
         remote,
         sha256: &digest,
+        condition,
     };
     uploaded.settle(&tracker.stop, put).await
 }
@@ -256,36 +257,31 @@ async fn send_parts(
     leftovers: &Arc<Leftovers>,
 ) -> Result<UploadResponse, FfiError> {
     let session = client.init_upload(request).await?;
-    let mut sha256 = String::new();
+    let remote = request.path.as_str();
+    let discard = leftovers.discard(client, remote, &session.upload_id);
     let sending = async {
-        sha256 = upload_parts_parallel(client, &session, source, tracker, permits).await?;
+        let sha256 = upload_parts_parallel(client, &session, source, tracker, permits).await?;
         tracker.report_exact(tracker.total)?;
         tracker.stop.begin_commit()?;
-        let complete = client.complete_upload(&session.upload_id, &sha256, condition);
-        let committed = tracker.stop.guard(async { Ok(complete.await?) }).await?;
-        committed.ok_or(FfiError::Cancelled)
+        Ok(sha256)
     };
-    let result = sending.await;
-    if result.is_ok() {
-        return result;
-    }
-    // The server cannot save the file once it has dropped the session, and it removes the session
-    // when it saves the file, so its answer settles whether this attempt still can. Then the
-    // stored content tells whether this attempt, or an earlier one that this one repeats, was
-    // saved. Anything else at the path is another version and stays a conflict.
-    let remote = request.path.as_str();
-    let left = leftovers.discard(client, remote, &session.upload_id).await;
-    if left != Session::Unknown && tracker.stop.may_have_committed() {
-        let uploaded = Uploaded {
-            client,
-            remote,
-            sha256: &sha256,
-        };
-        if let Some(response) = uploaded.look_up().await {
-            return Ok(response);
+    let sha256 = match sending.await {
+        Ok(sha256) => sha256,
+        Err(error) => {
+            discard.await;
+            return Err(error);
         }
-    }
-    result
+    };
+    let complete = client.complete_upload(&session.upload_id, &sha256, condition);
+    let uploaded = Uploaded {
+        client,
+        remote,
+        sha256: &sha256,
+        condition,
+    };
+    uploaded
+        .settle_session(&tracker.stop, complete, discard)
+        .await
 }
 
 /// Pipelined parallel multipart uploader:

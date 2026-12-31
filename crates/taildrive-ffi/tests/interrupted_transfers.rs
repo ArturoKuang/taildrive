@@ -9,7 +9,9 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use taildrive_ffi::{FfiError, TailDriveFfiClient, TransferObserver, UploadResult};
+use taildrive_ffi::{
+    FfiError, TailDriveFfiClient, TransferObserver, UploadResult, hash_file_sha256,
+};
 
 const STRIPE: usize = 2 * 1024 * 1024;
 const PART: usize = 64 * 1024;
@@ -86,6 +88,13 @@ fn response(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
     bytes
 }
 
+fn refusal(status: &str, code: &str) -> Vec<u8> {
+    let error = format!(
+        r#"{{"error":{{"code":"{code}","message":"no","retryable":false,"details":null}}}}"#
+    );
+    response(status, JSON, error.as_bytes())
+}
+
 fn serve(
     handler: impl Fn(&mut Request<'_>) -> Reply + Send + Sync + 'static,
 ) -> Arc<TailDriveFfiClient> {
@@ -125,6 +134,15 @@ struct Store {
 }
 
 impl Store {
+    /// Has the content of `source` already.
+    fn with(source: &Source) -> Self {
+        let sha256 = hash_file_sha256(source.path.clone()).expect("digest");
+        Self {
+            saved: Mutex::new(Some(sha256)),
+            ..Self::default()
+        }
+    }
+
     fn save(&self, request: &Request<'_>) -> Vec<u8> {
         let sha256 = request.header("x-content-sha256").expect("digest");
         *self.saved.lock().expect("saved") = Some(sha256.to_owned());
@@ -135,8 +153,7 @@ impl Store {
 
     fn open_session(&self) -> Vec<u8> {
         if std::mem::replace(&mut *self.session.lock().expect("session"), true) {
-            let error = r#"{"error":{"code":"ERR_CONFLICT","message":"another resumable upload exists for this path","retryable":false,"details":null}}"#;
-            return response("409 Conflict", JSON, error.as_bytes());
+            return refusal("409 Conflict", "ERR_CONFLICT");
         }
         let session = format!(r#"{{"upload_id":"u1","part_size":{PART}}}"#);
         response("201 Created", JSON, session.as_bytes())
@@ -147,8 +164,7 @@ impl Store {
         if std::mem::take(&mut *self.session.lock().expect("session")) {
             return response("204 No Content", "", b"");
         }
-        let error = r#"{"error":{"code":"ERR_NOT_FOUND","message":"gone","retryable":false,"details":null}}"#;
-        response("404 Not Found", JSON, error.as_bytes())
+        refusal("404 Not Found", "ERR_NOT_FOUND")
     }
 
     /// Everything that needs no special behavior in a test.
@@ -371,7 +387,14 @@ fn cancel_while_saving(
     size: usize,
     saving: Saving,
 ) -> (Result<UploadResult, FfiError>, Arc<Store>) {
-    let store = Arc::new(Store::default());
+    cancel_while_saving_to(Arc::new(Store::default()), size, saving)
+}
+
+fn cancel_while_saving_to(
+    store: Arc<Store>,
+    size: usize,
+    saving: Saving,
+) -> (Result<UploadResult, FfiError>, Arc<Store>) {
     let server = store.clone();
     let stop = Stop::when_told();
     let cancel = stop.clone();
@@ -443,6 +466,64 @@ fn cancelling_while_the_server_does_not_get_to_saving_the_file_is_bounded() {
         assert!(matches!(result, Err(FfiError::Cancelled)));
         let left = *store.session.lock().expect("session");
         assert!(!left, "the server must be told to drop the parts");
+    }
+}
+
+/// The remote file has this content from an earlier attempt, so this one can only be refused.
+#[test]
+fn cancelling_an_upload_of_saved_content_succeeds() {
+    for size in [SMALL, LARGE] {
+        let store = Arc::new(Store::with(&source(size)));
+        let (result, store) = cancel_while_saving_to(store, size, Saving::Never);
+        let item = result.expect("the server has the file").item;
+        assert_eq!(item.sha256, store.saved());
+        let left = *store.session.lock().expect("session");
+        assert!(!left, "the server must be told to drop the parts");
+    }
+}
+
+/// Uploads to a server that has `stored` and refuses to save anything with this answer.
+fn refused_upload(
+    size: usize,
+    stored: &Source,
+    status: &'static str,
+    code: &'static str,
+) -> Result<UploadResult, FfiError> {
+    let store = Store::with(stored);
+    let client = serve(move |request| {
+        if !request.is("PUT /v1/files?") && !request.is("POST /v1/uploads/u1/complete ") {
+            return Reply::Send(store.answer(request));
+        }
+        request.read_body();
+        Reply::Send(refusal(status, code))
+    });
+    client.upload_file("file.bin".into(), source(size).path.clone(), None)
+}
+
+#[test]
+fn only_an_upload_that_came_second_may_be_refused_and_succeed() {
+    for size in [SMALL, LARGE] {
+        let (same, other) = (source(size), source(size + 1));
+        for (status, code) in [
+            ("409 Conflict", "ERR_CONFLICT"),
+            ("404 Not Found", "ERR_NOT_FOUND"),
+        ] {
+            let result = refused_upload(size, &same, status, code);
+            assert!(result.is_ok(), "{size}, {status}: {:?}", result.err());
+        }
+        for (stored, status, code) in [
+            (&other, "409 Conflict", "ERR_CONFLICT"),
+            (&other, "404 Not Found", "ERR_NOT_FOUND"),
+            (&same, "401 Unauthorized", "ERR_UNAUTHORIZED"),
+            (&same, "413 Payload Too Large", "ERR_TOO_LARGE"),
+            (&same, "507 Insufficient Storage", "ERR_QUOTA_EXCEEDED"),
+        ] {
+            let error = refused_upload(size, stored, status, code).err();
+            assert!(
+                matches!(&error, Some(FfiError::Http { code: got, .. }) if got == code),
+                "{size}, {status}: {error:?}"
+            );
+        }
     }
 }
 

@@ -1,4 +1,17 @@
-//! Finds out whether the server saved a file when its reply does not arrive.
+//! Decides whether an upload saved its file, for uploads in one request and in parts alike.
+//!
+//! - A success reply counts, also after the upload was cancelled.
+//! - A refusal stands. The exception is one that says that another upload was first: if the server
+//!   has the very content of this upload at that moment, there is nothing left to do. An upload
+//!   gets such a refusal when it repeats an attempt that was saved but whose reply was lost.
+//! - Without a reply, the stored content tells. It counts once this upload can no longer replace
+//!   it: the server has ended its session, or its condition does not allow it to. Otherwise a
+//!   repeated upload of the same content could report the version that it is about to replace.
+//!
+//! So the result always describes a stored version with the content of this upload, but not
+//! always one that this upload stored. When an earlier attempt or another device did, `version`
+//! and `updated_at` are from then. The apps may record it as their baseline either way: they
+//! compare the SHA-256 and the ETag, which both depend on nothing but the content.
 
 use std::{
     future::{Future, pending},
@@ -7,13 +20,13 @@ use std::{
 };
 
 use taildrive_core::{
-    client::{ClientError, TailDriveClient},
-    models::UploadResponse,
+    client::{ClientError, TailDriveClient, WriteCondition},
+    models::{FileItem, UploadResponse},
     path::parent_path,
 };
 use tokio::time::{sleep, timeout};
 
-use crate::{FfiError, control::StopSignal};
+use crate::{FfiError, control::StopSignal, leftovers::Session};
 
 /// How long to look for the result of an upload that the server may be saving.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -27,12 +40,13 @@ pub(crate) struct Uploaded<'a> {
     pub(crate) client: &'a TailDriveClient,
     pub(crate) remote: &'a str,
     pub(crate) sha256: &'a str,
+    pub(crate) condition: WriteCondition<'a>,
 }
 
 impl Uploaded<'_> {
     /// Awaits the reply to `put`, a single request with the whole file. If the upload is
     /// cancelled or the reply is lost once the server may be saving the file, this looks for
-    /// the result a little longer. A conflict stands unless the server has this very content.
+    /// the result a little longer.
     pub(crate) async fn settle(
         &self,
         stop: &StopSignal,
@@ -43,10 +57,7 @@ impl Uploaded<'_> {
             biased;
             reply = &mut put => match reply {
                 Ok(response) => return Ok(response),
-                Err(error) if is_answer(&error) => {
-                    let present = self.present(&error).await;
-                    return present.ok_or_else(|| stop.reason(error.into()));
-                }
+                Err(error) if is_answer(&error) => return self.refused(stop, error).await,
                 Err(error) => Some(error.into()),
             },
             () = stop.cancelled() => None,
@@ -60,7 +71,7 @@ impl Uploaded<'_> {
             if !reply_is_lost {
                 match put.await {
                     Ok(response) => return Some(response),
-                    Err(error) if is_answer(&error) => return self.present(&error).await,
+                    Err(error) if is_answer(&error) => return self.refused(stop, error).await.ok(),
                     Err(_) => {}
                 }
             }
@@ -68,10 +79,10 @@ impl Uploaded<'_> {
         };
         let saved = async {
             loop {
-                if let Some(response) = self.look_up().await {
-                    return Some(response);
+                match self.look_up().await {
+                    Some(response) if !self.may_replace(&response.item) => return Some(response),
+                    _ => sleep(LOOKUP_INTERVAL).await,
                 }
-                sleep(LOOKUP_INTERVAL).await;
             }
         };
         let settled = async {
@@ -84,20 +95,63 @@ impl Uploaded<'_> {
         settled.ok().flatten().ok_or(error)
     }
 
-    /// The saved file, if the server refused the upload only because it has this content already.
-    /// That is what an upload gets that repeats an earlier attempt, when that one was saved but
-    /// its reply was lost.
-    async fn present(&self, refusal: &ClientError) -> Option<UploadResponse> {
-        match refusal {
-            ClientError::Api { body, .. } if body.error.code == "ERR_CONFLICT" => {
-                self.look_up().await
+    /// Awaits the reply to `complete`, which has the server save a file that it has in parts.
+    /// Without success this hangs up, so that the server does not start to save the file, and
+    /// ends the session with `discard`. The server removes the session when it saves the file,
+    /// and it cannot save the file without one.
+    pub(crate) async fn settle_session(
+        &self,
+        stop: &StopSignal,
+        complete: impl Future<Output = Result<UploadResponse, ClientError>>,
+        discard: impl Future<Output = Session>,
+    ) -> Result<UploadResponse, FfiError> {
+        let lost = tokio::select! {
+            biased;
+            reply = complete => match reply {
+                Ok(response) => return Ok(response),
+                Err(error) if is_answer(&error) => {
+                    discard.await;
+                    return self.refused(stop, error).await;
+                }
+                Err(error) => error.into(),
+            },
+            () = stop.cancelled() => FfiError::Cancelled,
+        };
+        if discard.await != Session::Unknown
+            && let Some(response) = self.look_up().await
+        {
+            return Ok(response);
+        }
+        Err(stop.reason(lost))
+    }
+
+    async fn refused(
+        &self,
+        stop: &StopSignal,
+        refusal: ClientError,
+    ) -> Result<UploadResponse, FfiError> {
+        if came_second(&refusal)
+            && let Some(response) = self.look_up().await
+        {
+            return Ok(response);
+        }
+        Err(stop.reason(refusal.into()))
+    }
+
+    /// Whether the condition of this upload lets it replace `stored`.
+    fn may_replace(&self, stored: &FileItem) -> bool {
+        match self.condition {
+            WriteCondition::Overwrite => true,
+            WriteCondition::CreateOnly => false,
+            WriteCondition::IfMatch(tags) => {
+                let tag = stored.etag.as_deref();
+                tags.trim() == "*" || tag.is_none_or(|tag| tags.contains(tag))
             }
-            _ => None,
         }
     }
 
     /// What the server would have replied, if the remote file has this content.
-    pub(crate) async fn look_up(&self) -> Option<UploadResponse> {
+    async fn look_up(&self) -> Option<UploadResponse> {
         let found = timeout(LOOKUP_TIMEOUT, self.find()).await;
         found.ok()?.ok()?
     }
@@ -137,6 +191,17 @@ fn is_answer(error: &ClientError) -> bool {
     match error {
         ClientError::Api { status, .. } | ClientError::UnexpectedStatus(status) => {
             !matches!(status.as_u16(), 502 | 504)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the server refused an upload because another one was first: the path has another
+/// version than the condition names, or the file saved there has ended this upload's session.
+fn came_second(refusal: &ClientError) -> bool {
+    match refusal {
+        ClientError::Api { body, .. } => {
+            matches!(body.error.code.as_str(), "ERR_CONFLICT" | "ERR_NOT_FOUND")
         }
         _ => false,
     }

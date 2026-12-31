@@ -212,23 +212,40 @@ impl TransferObserver for CancelWhen {
     }
 }
 
+/// Cancels an upload while the server saves it, which goes on after `release`, if given.
+fn cancel_while_saving(
+    drive: &Drive,
+    size: usize,
+    known: &Option<FileItem>,
+    release: Option<Duration>,
+) -> Upload {
+    *drive.held.size.lock().expect("size") = Some(size as u64);
+    let cancelled = Arc::new(Mutex::new(false));
+    let (device, source) = (drive.device(), drive.file(b'1', size));
+    thread::scope(|scope| {
+        let observer = Box::new(CancelWhen(cancelled.clone()));
+        let upload = scope.spawn(|| {
+            device.upload_with_progress(PATH.into(), source, etag(known), Some(observer))
+        });
+        drive.runtime.block_on(drive.held.saving.notified());
+        *cancelled.lock().expect("flag") = true;
+        if let Some(delay) = release {
+            thread::sleep(delay);
+            drive.held.go_on.notify_one();
+        }
+        upload.join().expect("upload thread")
+    })
+}
+
+fn assert_cancelled(upload: Upload) {
+    let error = upload.err();
+    assert!(matches!(error, Some(FfiError::Cancelled)), "{error:?}");
+}
+
 #[test]
 fn a_cancelled_upload_that_is_saved_late_does_not_replace_a_newer_one() {
     for_every_upload(|drive, size, known| {
-        *drive.held.size.lock().expect("size") = Some(size as u64);
-        let cancelled = Arc::new(Mutex::new(false));
-        let (device, source) = (drive.device(), drive.file(b'1', size));
-        let first = thread::scope(|scope| {
-            let observer = Box::new(CancelWhen(cancelled.clone()));
-            let first = scope.spawn(|| {
-                device.upload_with_progress(PATH.into(), source, etag(&known), Some(observer))
-            });
-            drive.runtime.block_on(drive.held.saving.notified());
-            *cancelled.lock().expect("flag") = true;
-            first.join().expect("upload thread")
-        });
-        let error = first.err();
-        assert!(matches!(error, Some(FfiError::Cancelled)), "{error:?}");
+        assert_cancelled(cancel_while_saving(drive, size, &known, None));
 
         // Another app or device, because this one waits for its own upload session to end.
         let newer = drive.upload(b'2', 200_000, &known).expect("newer").item;
@@ -239,5 +256,23 @@ fn a_cancelled_upload_that_is_saved_late_does_not_replace_a_newer_one() {
             sleep(Duration::from_millis(500)).await;
         });
         assert_eq!(drive.stored(), newer);
+    });
+}
+
+/// The remote file has the content of this upload before and after. Only the reply tells whether
+/// it is the version that this upload saved or the one that it is about to replace.
+#[test]
+fn cancelling_a_repeated_upload_does_not_report_the_version_that_it_replaces() {
+    for_every_upload(|drive, size, known| {
+        let first = drive.upload(b'1', size, &known).expect("upload").item;
+        let known = Some(first.clone());
+        let release = Some(Duration::from_millis(1200));
+        let second = cancel_while_saving(drive, size, &known, release);
+        let second = second.expect("the server has saved it").item;
+        assert_ne!(second.version, first.version);
+        assert_eq!(second, drive.stored());
+
+        assert_cancelled(cancel_while_saving(drive, size, &Some(second), None));
+        drive.held.go_on.notify_one();
     });
 }
