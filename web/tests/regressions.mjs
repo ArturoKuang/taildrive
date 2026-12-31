@@ -158,6 +158,100 @@ try {
     passed++;
   }
 
+  // Regression #48: Multipart upload cancel during init uploads zero parts, and queued cancel aborts server checkpoint.
+  {
+    let initResolve;
+    let initCalls = 0;
+    let partPutsForInitCancel = 0;
+    const abortedIds = [];
+    const stallPutResolvers = [];
+    let failSecondUploadPart2 = false;
+
+    const { context, page, pageErrors } = await newMockPage(browser, origin, async (route, req, url) => {
+      if (url.pathname === '/v1/health') {
+        await route.fulfill({ json: BASE_HEALTH });
+        return true;
+      }
+      if (url.pathname === '/v1/shares') {
+        await route.fulfill({ json: { items: [] } });
+        return true;
+      }
+      if (url.pathname === '/v1/files' && req.method() === 'GET') {
+        await route.fulfill({ json: { path: '', items: [], next_cursor: null } });
+        return true;
+      }
+      if (url.pathname === '/v1/files' && req.method() === 'PUT') {
+        await new Promise((r) => stallPutResolvers.push(r));
+        await route.fulfill({ status: 201, json: { item: makeItem({ name: 's.txt', path: 's.txt', size_bytes: 1 }), quota: BASE_HEALTH.quota } }).catch(() => {});
+        return true;
+      }
+      if (url.pathname === '/v1/uploads' && req.method() === 'POST') {
+        initCalls++;
+        const id = `u_${initCalls}`;
+        if (initCalls === 1) {
+          await new Promise((r) => { initResolve = r; });
+        }
+        await route.fulfill({ status: 201, json: { upload_id: id, part_size: 4 * 1024 * 1024 } });
+        return true;
+      }
+      const partMatch = url.pathname.match(/^\/v1\/uploads\/([^/]+)\/parts\/(\d+)$/);
+      if (partMatch && req.method() === 'PUT') {
+        if (partMatch[1] === 'u_1') {
+          partPutsForInitCancel++;
+          await route.fulfill({ status: 204 });
+          return true;
+        }
+        if (partMatch[1] === 'u_2' && failSecondUploadPart2 && partMatch[2] !== '1') {
+          await route.fulfill({ status: 400, json: { error: { code: 'ERR_BAD', message: 'boom', retryable: false, details: {} } } });
+          return true;
+        }
+        await route.fulfill({ status: 204 });
+        return true;
+      }
+      const delMatch = url.pathname.match(/^\/v1\/uploads\/([^/]+)$/);
+      if (delMatch && req.method() === 'DELETE') {
+        abortedIds.push(delMatch[1]);
+        await route.fulfill({ status: 204 });
+        return true;
+      }
+      return false;
+    });
+
+    await page.goto(origin + '/');
+    await page.locator('text=This folder is empty').waitFor();
+    const inputEl = page.locator('input[type="file"]');
+    const big9Mb = Buffer.alloc(9 * 1024 * 1024, 0x41);
+
+    // Part A: cancel while POST /v1/uploads is in flight
+    await inputEl.setInputFiles([{ name: 'cancel-init.bin', mimeType: 'application/octet-stream', buffer: big9Mb }]);
+    await page.locator('.upload-item:has-text("cancel-init.bin") button:has-text("Cancel")').click();
+    initResolve();
+    await page.waitForTimeout(300);
+    assert.equal(partPutsForInitCancel, 0, 'cancelled multipart upload must not upload any parts');
+    assert.ok(abortedIds.includes('u_1'), 'cancelled multipart upload must abort server upload u_1');
+
+    // Part B: cancel a queued retry that holds server checkpoint u_2
+    failSecondUploadPart2 = true;
+    await inputEl.setInputFiles([{ name: 'queued-ckpt.bin', mimeType: 'application/octet-stream', buffer: big9Mb }]);
+    await page.locator('.upload-item:has-text("queued-ckpt.bin") .upload-badge:has-text("Failed")').waitFor();
+    await inputEl.setInputFiles([
+      { name: 's1.txt', mimeType: 'text/plain', buffer: Buffer.from('1') },
+      { name: 's2.txt', mimeType: 'text/plain', buffer: Buffer.from('2') },
+      { name: 's3.txt', mimeType: 'text/plain', buffer: Buffer.from('3') },
+      { name: 's4.txt', mimeType: 'text/plain', buffer: Buffer.from('4') },
+    ]);
+    await page.waitForTimeout(150);
+    await page.locator('.upload-item:has-text("queued-ckpt.bin") button:has-text("Retry")').click();
+    await page.locator('.upload-item:has-text("queued-ckpt.bin") .upload-badge:has-text("Queued")').waitFor();
+    await page.locator('.upload-item:has-text("queued-ckpt.bin") button:has-text("Cancel")').click();
+    await page.waitForTimeout(200);
+    for (const r of stallPutResolvers) r();
+    assert.ok(abortedIds.includes('u_2'), 'cancelling queued retry must abort server upload u_2');
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+    passed++;
+  }
+
   console.log('UI cases passed: ' + passed);
 } finally {
   await browser?.close();
