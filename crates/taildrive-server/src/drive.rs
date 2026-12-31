@@ -180,7 +180,7 @@ impl Drive {
                     .map_err(|error| db::release_quota_on_conflict(conn, id, error))?;
                 Ok((
                     db::used_bytes(conn)?,
-                    db::pending_bytes(conn, id)?,
+                    db::pending_bytes(conn)?,
                     current.map_or(0, |entry| entry.item.size_bytes),
                     id.map(|id| db::upload_reserved(conn, id)).transpose()?.unwrap_or(false),
                 ))
@@ -195,7 +195,9 @@ impl Drive {
                 growth,
             ));
         }
-        self.check_quota(used, pending.saturating_add(reserved.quota), growth)?;
+        // The session's own claim is part of `pending`, and so is that of others at its path.
+        let others = if promised { pending.saturating_sub(growth) } else { pending };
+        self.check_quota(used, others.saturating_add(reserved.quota), growth)?;
         self.check_disk(self.disk().await?.spool_free, reserved.disk, file.size)?;
         // A conflicted session must reserve its growth again on every retry.
         Ok(reserve(
@@ -325,11 +327,11 @@ impl Drive {
                     ));
                 }
                 if let Some((id, _guard)) = &upload {
-                    db::remove_upload(conn, id)?;
+                    db::finish_upload(conn, id)?;
                 }
                 let created = current.is_none();
                 let item = db::write_file(conn, &file, key, current)?;
-                let promised = db::pending_bytes(conn, None)?.saturating_add(reserved);
+                let promised = db::pending_bytes(conn)?.saturating_add(reserved);
                 if projected
                     .checked_add(promised)
                     .is_none_or(|total| total > limit)

@@ -55,7 +55,7 @@ END;
 
 CREATE TABLE IF NOT EXISTS uploads (
     id TEXT PRIMARY KEY,
-    path TEXT NOT NULL UNIQUE,
+    path TEXT NOT NULL,
     size_bytes INTEGER NOT NULL,
     mime TEXT NOT NULL,
     part_size INTEGER NOT NULL
@@ -438,14 +438,11 @@ pub(crate) struct Part {
     pub size: u64,
 }
 
-fn find_upload(conn: &Connection, column: &str, value: &str) -> ApiResult<Option<Upload>> {
-    // Only the two static column names in the callers below reach this query.
+pub(crate) fn require_upload(conn: &Connection, id: &str) -> ApiResult<Upload> {
     let raw = conn
         .query_row(
-            &format!(
-                "SELECT id, path, size_bytes, mime, part_size FROM uploads WHERE {column} = ?1"
-            ),
-            [value],
+            "SELECT id, path, size_bytes, mime, part_size FROM uploads WHERE id = ?1",
+            [id],
             |row| {
                 Ok((
                     row.get(0)?,
@@ -457,24 +454,15 @@ fn find_upload(conn: &Connection, column: &str, value: &str) -> ApiResult<Option
             },
         )
         .optional()?;
-    raw.map(|(id, path, size, mime, part_size)| {
-        Ok(Upload {
-            id,
-            path: parse_path(&path).map_err(ApiError::internal)?,
-            size,
-            mime,
-            part_size,
-        })
+    let (id, path, size, mime, part_size) =
+        raw.ok_or_else(|| ApiError::not_found("no such upload"))?;
+    Ok(Upload {
+        id,
+        path: parse_path(&path).map_err(ApiError::internal)?,
+        size,
+        mime,
+        part_size,
     })
-    .transpose()
-}
-
-pub(crate) fn find_upload_at(conn: &Connection, path: &DrivePath) -> ApiResult<Option<Upload>> {
-    find_upload(conn, "path", path.as_str())
-}
-
-pub(crate) fn require_upload(conn: &Connection, id: &str) -> ApiResult<Upload> {
-    find_upload(conn, "id", id)?.ok_or_else(|| ApiError::not_found("no such upload"))
 }
 
 pub(crate) fn insert_upload(conn: &Connection, upload: &Upload) -> ApiResult<()> {
@@ -540,6 +528,19 @@ pub(crate) fn remove_upload(conn: &Connection, id: &str) -> ApiResult<()> {
         [id],
     )?;
     conn.execute("DELETE FROM uploads WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// The first upload to finish ends every session for its path. Clients that predate `If-Match`
+/// complete without a condition, so a later one would silently replace a file it never saw.
+pub(crate) fn finish_upload(conn: &Connection, id: &str) -> ApiResult<()> {
+    let path = require_upload(conn, id)?.path;
+    conn.execute(
+        "INSERT INTO garbage SELECT object_key FROM upload_parts
+         WHERE upload_id IN (SELECT id FROM uploads WHERE path = ?1)",
+        [path.as_str()],
+    )?;
+    conn.execute("DELETE FROM uploads WHERE path = ?1", [path.as_str()])?;
     Ok(())
 }
 

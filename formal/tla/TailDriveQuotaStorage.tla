@@ -14,7 +14,7 @@
  *       Lease, BlobRollback and Reserved::collect
  *   - crates/taildrive-server/src/db.rs and db/upload_quota.rs:
  *       check_target, write_file, delete_tree, used_bytes, pending_bytes,
- *       insert_upload, record_part, remove_upload, enqueue_garbage,
+ *       insert_upload, record_part, remove_upload, finish_upload, enqueue_garbage,
  *       garbage, forget_garbage, and SQLite usage triggers
  *   - crates/taildrive-server/src/precondition.rs:
  *       Precondition::check (If-Match, If-None-Match)
@@ -40,6 +40,7 @@ EXTENDS Naturals, Sequences, FiniteSets, TLC
 CONSTANTS
     Paths,          \* Set of file paths, e.g. {"p1", "p2"}
     Workers,        \* Set of concurrent request workers, e.g. {"w1", "w2"}
+    Sessions,       \* Set of resumable upload sessions that can exist at once, e.g. {"u1", "u2"}
     Sizes,          \* Set of file sizes in abstract blocks, e.g. {2, 3}
     QuotaLimit,     \* Server storage quota (config.quota_bytes)
     DiskTotal,      \* Total backing disk capacity
@@ -58,6 +59,7 @@ MaxSize == CHOOSE s \in Sizes : \A t \in Sizes : s >= t
 (* ------------------------------------------------------------------------- *)
 
 Max(a, b) == IF a >= b THEN a ELSE b
+MaxOf(S) == CHOOSE x \in S : \A y \in S : x >= y
 
 RECURSIVE SumOver(_, _)
 SumOver(S, F) ==
@@ -70,10 +72,11 @@ CreateOnly == MaxBlobId + 1
 
 \* Uniform sentinel records (avoids comparing records with non-records in TLC)
 NoFile == [present |-> FALSE, key |-> 0, size |-> 0, version |-> 0]
-NoUpload == [active |-> FALSE, size |-> 0, partKey |-> 0, conflicted |-> FALSE]
+NoUpload == [active |-> FALSE, path |-> "NONE", size |-> 0, partKey |-> 0, conflicted |-> FALSE]
 IdleWorker == [
     pc          |-> "idle",
     path        |-> "NONE",
+    session     |-> "NONE", \* Upload session of a part or completion
     size        |-> 0,
     condition   |-> 0,      \* 0: none, >0: If-Match version, CreateOnly: If-None-Match: *
     blobKey     |-> 0,      \* Freshly allocated unique key for this operation
@@ -99,8 +102,8 @@ VARIABLES
     files,          \* [Paths -> [present, key, size, version]] (SQLite `files` table)
     usedBytes,      \* Nat: SQLite `usage.used_bytes` maintained by triggers
     uploads,        \* SQLite upload sessions, their parts and conflict markers
-    uploadReaders,  \* [Paths -> 0..Cardinality(Workers)]: active put_part read locks
-    uploadWriter,   \* [Paths -> Workers \cup {"NONE"}]: active complete write lock
+    uploadReaders,  \* [Sessions -> 0..Cardinality(Workers)]: active put_part read locks
+    uploadWriter,   \* [Sessions -> Workers \cup {"NONE"}]: active complete write lock
     storage,        \* [BlobIds -> 0..MaxSize]: 0 = absent, >0 = stored blob size
     garbage,        \* SUBSET BlobIds (SQLite `garbage` table)
     nextBlobId,     \* 1..(MaxBlobId + 1): unique blob key allocator (db::id("b"))
@@ -122,11 +125,14 @@ CurrentFileSize(F, p) == IF F[p].present THEN F[p].size ELSE 0
 SumLiveFileSizes(F) ==
     SumOver(Paths, [p \in Paths |-> CurrentFileSize(F, p)])
 
-\* db::pending_bytes(conn, exclude) (db.rs:365-372)
-PendingBytes(F, U, excludePath) ==
+SessionsAt(U, p) == {s \in Sessions : U[s].active /\ U[s].path = p}
+
+\* db::pending_bytes(conn). Only one session of a path can become its file, so a path promises
+\* the growth of its largest session.
+PendingBytes(F, U) ==
     SumOver(Paths, [p \in Paths |->
-        IF p = excludePath \/ ~U[p].active \/ U[p].conflicted THEN 0
-        ELSE Max(0, U[p].size - CurrentFileSize(F, p))])
+        MaxOf({0} \cup {Max(0, U[s].size - CurrentFileSize(F, p)) :
+                          s \in {s \in SessionsAt(U, p) : ~U[s].conflicted}})])
 
 \* Reserved::collect(&mut slots, exclude) (drive.rs:59-77)
 ReservedQuota(W, excludeW) ==
@@ -169,9 +175,9 @@ CheckDisk(free, reserved, requested) ==
 Init ==
     /\ files = [p \in Paths |-> NoFile]
     /\ usedBytes = 0
-    /\ uploads = [p \in Paths |-> NoUpload]
-    /\ uploadReaders = [p \in Paths |-> 0]
-    /\ uploadWriter = [p \in Paths |-> "NONE"]
+    /\ uploads = [s \in Sessions |-> NoUpload]
+    /\ uploadReaders = [s \in Sessions |-> 0]
+    /\ uploadWriter = [s \in Sessions |-> "NONE"]
     /\ storage = [k \in BlobIds |-> 0]
     /\ garbage = {}
     /\ nextBlobId = 1
@@ -191,7 +197,7 @@ PutReserve(w, p, sz, kind) ==
     /\ LET cond == ConditionFor(kind, files[p])
            prev == CurrentFileSize(files, p)
            growth == Max(0, sz - prev)
-           pending == PendingBytes(files, uploads, "NONE")
+           pending == PendingBytes(files, uploads)
            resQ == ReservedQuota(worker, "NONE")
            resD == ReservedDisk(worker, "NONE")
            free == DiskFree(storage, worker)
@@ -203,6 +209,7 @@ PutReserve(w, p, sz, kind) ==
        /\ worker' = [worker EXCEPT ![w] = [
               pc          |-> "put_reserved",
               path        |-> p,
+              session     |-> "NONE",
               size        |-> sz,
               condition   |-> cond,
               blobKey     |-> nextBlobId,
@@ -262,7 +269,7 @@ PutCommit(w) ==
            projected == usedBytes - oldSz + sz
            newFile == [present |-> TRUE, key |-> k, size |-> sz, version |-> cur.version + 1]
            nextFiles == [files EXCEPT ![p] = newFile]
-           pendingAfter == PendingBytes(nextFiles, uploads, "NONE")
+           pendingAfter == PendingBytes(nextFiles, uploads)
            diskOk == CheckDisk(free, resD, 0)
            casOk == PreconditionOk(cur, cond)
            quotaOk == (BUG_MODE = "skip_commit_quota_recheck")
@@ -289,44 +296,46 @@ PutCommit(w) ==
 (* (drive.rs:240-386, 490-513; db.rs:365-505)                                *)
 (* ------------------------------------------------------------------------- *)
 
-\* Drive::init_upload (atomic under reservations mutex + SQLite tx). An idle session at the
-\* same path is replaced in that transaction, and its part joins garbage. The model leaves out
-\* the idle time, so it allows a replacement whenever no request holds the session's lock.
-\* Drive::expire_idle ends old sessions under the same guard and is an AbortUpload step.
-InitUpload(w, p, sz) ==
+\* Drive::init_upload (atomic under reservations mutex + SQLite tx). Every call opens its own
+\* session, because nothing tells two devices apart. Sessions for the same path have the same
+\* size. A different one is refused with 409 until the first is idle and gets removed, which is
+\* an AbortUpload step before this one. Drive::expire_idle and the removal of abandoned parts are
+\* AbortUpload steps too. The model leaves out the idle time, so it allows them whenever no
+\* request holds the session's lock. Session ids are unique, so a slot whose session ended is
+\* free again only after the last request for the old id is gone.
+InitUpload(w, s, p, sz) ==
     /\ worker[w].pc = "idle"
-    /\ uploads[p].active => (uploadReaders[p] = 0 /\ uploadWriter[p] = "NONE")
-    /\ LET prev == CurrentFileSize(files, p)
-           growth == Max(0, sz - prev)
-           pending == PendingBytes(files, uploads, p)
-           resQ == ReservedQuota(worker, "NONE")
+    /\ ~uploads[s].active /\ uploadReaders[s] = 0 /\ uploadWriter[s] = "NONE"
+    /\ \A o \in SessionsAt(uploads, p) : uploads[o].size = sz
+    /\ LET resQ == ReservedQuota(worker, "NONE")
            resD == ReservedDisk(worker, "NONE")
            free == DiskFree(storage, worker)
-           oldPart == uploads[p].partKey
+           nextUploads == [uploads EXCEPT ![s] = [
+               active |-> TRUE, path |-> p, size |-> sz, partKey |-> 0, conflicted |-> FALSE]]
        IN
        /\ CheckDisk(free, resD, 0)
-       /\ usedBytes + pending + resQ + growth <= QuotaLimit
-       /\ uploads' = [uploads EXCEPT ![p] = [active |-> TRUE, size |-> sz, partKey |-> 0, conflicted |-> FALSE]]
-       /\ garbage' = IF oldPart /= 0 THEN garbage \cup {oldPart} ELSE garbage
+       /\ usedBytes + PendingBytes(files, nextUploads) + resQ <= QuotaLimit
+       /\ uploads' = nextUploads
        /\ UNCHANGED <<files, usedBytes, uploadReaders, uploadWriter,
-                      storage, nextBlobId, worker, openError>>
+                      storage, garbage, nextBlobId, worker, openError>>
 
 \* Drive::put_part Step 1: acquire upload_lock read guard + reserve_part + stage
-PutPartStart(w, p) ==
+PutPartStart(w, s) ==
     /\ worker[w].pc = "idle"
     /\ nextBlobId <= MaxBlobId
-    /\ uploads[p].active
-    /\ uploadWriter[p] = "NONE"
-    /\ LET sz == uploads[p].size
+    /\ uploads[s].active
+    /\ uploadWriter[s] = "NONE"
+    /\ LET sz == uploads[s].size
            resD == ReservedDisk(worker, "NONE")
            free == DiskFree(storage, worker)
        IN
        /\ CheckDisk(free, resD, sz)
-       /\ uploadReaders' = [uploadReaders EXCEPT ![p] = @ + 1]
+       /\ uploadReaders' = [uploadReaders EXCEPT ![s] = @ + 1]
        /\ nextBlobId' = nextBlobId + 1
        /\ worker' = [worker EXCEPT ![w] = [
               pc          |-> "part_staged",
-              path        |-> p,
+              path        |-> uploads[s].path,
+              session     |-> s,
               size        |-> sz,
               condition   |-> 0,
               blobKey     |-> nextBlobId,
@@ -337,26 +346,27 @@ PutPartStart(w, p) ==
           ]]
        /\ UNCHANGED <<files, usedBytes, uploads, uploadWriter, storage, garbage, openError>>
 
-\* Drive::put_part Step 2: publish part blob + db::record_part (enqueuing old part if overwritten)
+\* Drive::put_part Step 2: publish part blob + db::record_part (enqueuing old part if overwritten).
+\* Another session's completion may have ended this one meanwhile.
 PutPartCommit(w) ==
     /\ worker[w].pc = "part_staged"
-    /\ LET p == worker[w].path
+    /\ LET s == worker[w].session
            sz == worker[w].size
            k == worker[w].blobKey
            resD == ReservedDisk(worker, w)
            free == DiskFree(storage, worker)
-           oldPart == uploads[p].partKey
+           oldPart == uploads[s].partKey
        IN
        \* Publish part blob (rename staged -> storage, net disk delta 0)
        /\ storage' = [storage EXCEPT ![k] = sz]
-       /\ uploadReaders' = [uploadReaders EXCEPT ![p] = @ - 1]
-       /\ IF CheckDisk(free, resD, 0) /\ uploads[p].active THEN
-              /\ uploads' = [uploads EXCEPT ![p].partKey = k]
+       /\ uploadReaders' = [uploadReaders EXCEPT ![s] = @ - 1]
+       /\ IF CheckDisk(free, resD, 0) /\ uploads[s].active THEN
+              /\ uploads' = [uploads EXCEPT ![s].partKey = k]
               /\ garbage' = IF oldPart /= 0 THEN garbage \cup {oldPart} ELSE garbage
               /\ worker' = [worker EXCEPT ![w] = IdleWorker]
               /\ UNCHANGED <<files, usedBytes, uploadWriter, nextBlobId, openError>>
           ELSE
-              \* Disk check failed -> rollback published part blob
+              \* Disk check failed or no such session -> rollback published part blob
               /\ worker' = [worker EXCEPT ![w] = [@ EXCEPT
                      !.pc = "rollback",
                      !.stagedBytes = 0,
@@ -364,43 +374,45 @@ PutPartCommit(w) ==
               /\ UNCHANGED <<files, usedBytes, uploads, uploadWriter, garbage, nextBlobId, openError>>
 
 \* A stale condition at admission releases the promise without losing parts.
-CompleteConflict(p) ==
-    /\ uploads[p].active /\ ~uploads[p].conflicted /\ uploads[p].partKey /= 0
-    /\ uploadReaders[p] = 0 /\ uploadWriter[p] = "NONE"
-    /\ uploads' = [uploads EXCEPT ![p].conflicted = TRUE]
+CompleteConflict(s) ==
+    /\ uploads[s].active /\ ~uploads[s].conflicted /\ uploads[s].partKey /= 0
+    /\ uploadReaders[s] = 0 /\ uploadWriter[s] = "NONE"
+    /\ uploads' = [uploads EXCEPT ![s].conflicted = TRUE]
     /\ UNCHANGED <<files, usedBytes, uploadReaders, uploadWriter, storage,
                    garbage, nextBlobId, worker, openError>>
 
 \* Drive::complete Step 1: acquire upload_lock write guard + reserve_file(Some(id)) + stage from parts
-CompleteStart(w, p, kind) ==
+CompleteStart(w, s, kind) ==
     /\ worker[w].pc = "idle"
     /\ nextBlobId <= MaxBlobId
-    /\ uploads[p].active
-    /\ uploads[p].partKey /= 0
-    /\ uploadReaders[p] = 0
-    /\ uploadWriter[p] = "NONE"
-    /\ LET sz == uploads[p].size
+    /\ uploads[s].active
+    /\ uploads[s].partKey /= 0
+    /\ uploadReaders[s] = 0
+    /\ uploadWriter[s] = "NONE"
+    /\ LET p == uploads[s].path
+           sz == uploads[s].size
            cond == ConditionFor(kind, files[p])
            prev == CurrentFileSize(files, p)
-           growth == Max(0, sz - prev)
-           pendingOther == PendingBytes(files, uploads, p)
+           \* Only sessions without a conflict still have a durable quota claim.
+           growth == IF uploads[s].conflicted THEN Max(0, sz - prev) ELSE 0
+           pending == PendingBytes(files, uploads)
            resQ == ReservedQuota(worker, "NONE")
            resD == ReservedDisk(worker, "NONE")
            free == DiskFree(storage, worker)
        IN
        /\ PreconditionOk(files[p], cond)
-       /\ usedBytes + pendingOther + resQ + growth <= QuotaLimit
+       /\ usedBytes + pending + resQ + growth <= QuotaLimit
        /\ CheckDisk(free, resD, sz)
-       /\ uploadWriter' = [uploadWriter EXCEPT ![p] = w]
+       /\ uploadWriter' = [uploadWriter EXCEPT ![s] = w]
        /\ nextBlobId' = nextBlobId + 1
-       \* Only sessions without a conflict still have a durable quota claim.
        /\ worker' = [worker EXCEPT ![w] = [
               pc          |-> "complete_staged",
               path        |-> p,
+              session     |-> s,
               size        |-> sz,
               condition   |-> cond,
               blobKey     |-> nextBlobId,
-              resQuota    |-> IF uploads[p].conflicted THEN growth ELSE 0,
+              resQuota    |-> growth,
               resDisk     |-> 0,
               stagedBytes |-> sz,
               rollbackKey |-> 0
@@ -421,10 +433,12 @@ CompletePublish(w) ==
        /\ UNCHANGED <<files, usedBytes, uploads, uploadReaders, uploadWriter,
                       garbage, nextBlobId, openError>>
 
-\* Drive::complete Step 3: commit_file (remove_upload + write_file + quota/disk/precondition re-checks)
+\* Drive::complete Step 3: commit_file (finish_upload + write_file + quota/disk/precondition re-checks).
+\* The first completion ends every session of its path, so a later one cannot replace its file.
 CompleteCommit(w) ==
     /\ worker[w].pc = "complete_published"
     /\ LET p == worker[w].path
+           s == worker[w].session
            sz == worker[w].size
            k == worker[w].blobKey
            cond == worker[w].condition
@@ -434,23 +448,23 @@ CompleteCommit(w) ==
            cur == files[p]
            oldSz == CurrentFileSize(files, p)
            projected == usedBytes - oldSz + sz
-           partK == uploads[p].partKey
+           ended == SessionsAt(uploads, p)
            newFile == [present |-> TRUE, key |-> k, size |-> sz, version |-> cur.version + 1]
            nextFiles == [files EXCEPT ![p] = newFile]
-           nextUploads == [uploads EXCEPT ![p] = NoUpload]
-           pendingAfter == PendingBytes(nextFiles, nextUploads, "NONE")
+           nextUploads == [o \in Sessions |-> IF o \in ended THEN NoUpload ELSE uploads[o]]
+           pendingAfter == PendingBytes(nextFiles, nextUploads)
            diskOk == CheckDisk(free, resD, 0)
            casOk == PreconditionOk(cur, cond)
            quotaOk == (BUG_MODE = "skip_commit_quota_recheck")
                       \/ (projected <= QuotaLimit /\ projected + pendingAfter + resQ <= QuotaLimit)
        IN
-       /\ uploadWriter' = [uploadWriter EXCEPT ![p] = "NONE"]
-       /\ IF diskOk /\ casOk /\ quotaOk THEN
+       /\ uploadWriter' = [uploadWriter EXCEPT ![s] = "NONE"]
+       /\ IF diskOk /\ casOk /\ quotaOk /\ uploads[s].active THEN
               /\ files' = nextFiles
               /\ usedBytes' = projected
               /\ uploads' = nextUploads
               /\ garbage' = garbage
-                            \cup (IF partK /= 0 THEN {partK} ELSE {})
+                            \cup ({uploads[o].partKey : o \in ended} \ {0})
                             \cup (IF cur.present THEN {cur.key} ELSE {})
               /\ worker' = [worker EXCEPT ![w] = IdleWorker]
               /\ UNCHANGED <<uploadReaders, storage, nextBlobId, openError>>
@@ -459,19 +473,20 @@ CompleteCommit(w) ==
                      !.pc = "rollback",
                      !.resQuota = 0,
                      !.resDisk = 0]]
-              /\ uploads' = IF diskOk /\ ~casOk THEN [uploads EXCEPT ![p].conflicted = TRUE]
+              /\ uploads' = IF diskOk /\ ~casOk /\ uploads[s].active
+                            THEN [uploads EXCEPT ![s].conflicted = TRUE]
                             ELSE uploads
               /\ UNCHANGED <<files, usedBytes, uploadReaders,
                              storage, garbage, nextBlobId, openError>>
 
 \* Drive::abort (drive.rs:490-513): acquires upload_lock write guard + reservations mutex
-AbortUpload(p) ==
-    /\ uploads[p].active
-    /\ uploadReaders[p] = 0
-    /\ uploadWriter[p] = "NONE"
-    /\ LET partK == uploads[p].partKey
+AbortUpload(s) ==
+    /\ uploads[s].active
+    /\ uploadReaders[s] = 0
+    /\ uploadWriter[s] = "NONE"
+    /\ LET partK == uploads[s].partKey
        IN
-       /\ uploads' = [uploads EXCEPT ![p] = NoUpload]
+       /\ uploads' = [uploads EXCEPT ![s] = NoUpload]
        /\ garbage' = IF partK /= 0 THEN garbage \cup {partK} ELSE garbage
        /\ UNCHANGED <<files, usedBytes, uploadReaders, uploadWriter,
                       storage, nextBlobId, worker, openError>>
@@ -559,21 +574,22 @@ Recover ==
     /\ \E w \in Workers : worker[w].pc /= "idle"
     /\ garbage' = garbage \cup ({worker[w].rollbackKey : w \in Workers} \ {0})
     /\ worker' = [w \in Workers |-> IdleWorker]
-    /\ uploadReaders' = [p \in Paths |-> 0]
-    /\ uploadWriter' = [p \in Paths |-> "NONE"]
+    /\ uploadReaders' = [s \in Sessions |-> 0]
+    /\ uploadWriter' = [s \in Sessions |-> "NONE"]
     /\ pinned' = 0
     /\ UNCHANGED <<files, usedBytes, uploads, storage, nextBlobId, openError>>
 
 StorageStep ==
     \/ \E w \in Workers, p \in Paths, sz \in Sizes, kind \in WriteKinds : PutReserve(w, p, sz, kind)
     \/ \E w \in Workers : PutStageOk(w) \/ PutStageAbort(w) \/ PutPublish(w) \/ PutCommit(w)
-    \/ \E w \in Workers, p \in Paths, sz \in Sizes : InitUpload(w, p, sz)
-    \/ \E w \in Workers, p \in Paths : PutPartStart(w, p)
+    \/ \E w \in Workers, s \in Sessions, p \in Paths, sz \in Sizes : InitUpload(w, s, p, sz)
+    \/ \E w \in Workers, s \in Sessions : PutPartStart(w, s)
     \/ \E w \in Workers : PutPartCommit(w)
-    \/ \E p \in Paths : CompleteConflict(p)
-    \/ \E w \in Workers, p \in Paths, kind \in WriteKinds : CompleteStart(w, p, kind)
+    \/ \E s \in Sessions : CompleteConflict(s)
+    \/ \E w \in Workers, s \in Sessions, kind \in WriteKinds : CompleteStart(w, s, kind)
     \/ \E w \in Workers : CompletePublish(w) \/ CompleteCommit(w)
-    \/ \E p \in Paths : AbortUpload(p) \/ DeleteFile(p)
+    \/ \E s \in Sessions : AbortUpload(s)
+    \/ \E p \in Paths : DeleteFile(p)
     \/ \E w \in Workers : RollbackProgress(w)
     \/ \E k \in BlobIds : CollectGarbageKey(k)
     \/ IdleDone
@@ -608,14 +624,15 @@ TypeOK ==
            /\ files[p].size \in ({0} \cup Sizes)
            /\ files[p].version \in 0..MaxBlobId
     /\ usedBytes \in 0..(DiskTotal)
-    /\ \A p \in Paths :
-           /\ uploads[p].active \in BOOLEAN
-           /\ uploads[p].conflicted \in BOOLEAN
-           /\ (uploads[p].conflicted => uploads[p].active /\ uploads[p].partKey /= 0)
-           /\ uploads[p].size \in ({0} \cup Sizes)
-           /\ uploads[p].partKey \in 0..MaxBlobId
-    /\ uploadReaders \in [Paths -> 0..Cardinality(Workers)]
-    /\ uploadWriter \in [Paths -> Workers \cup {"NONE"}]
+    /\ \A s \in Sessions :
+           /\ uploads[s].active \in BOOLEAN
+           /\ uploads[s].path \in (IF uploads[s].active THEN Paths ELSE {"NONE"})
+           /\ uploads[s].conflicted \in BOOLEAN
+           /\ (uploads[s].conflicted => uploads[s].active /\ uploads[s].partKey /= 0)
+           /\ uploads[s].size \in ({0} \cup Sizes)
+           /\ uploads[s].partKey \in 0..MaxBlobId
+    /\ uploadReaders \in [Sessions -> 0..Cardinality(Workers)]
+    /\ uploadWriter \in [Sessions -> Workers \cup {"NONE"}]
     /\ storage \in [BlobIds -> ({0} \cup Sizes)]
     /\ garbage \subseteq BlobIds
     /\ nextBlobId \in 1..(MaxBlobId + 1)
@@ -647,11 +664,11 @@ NoDanglingLiveBlob ==
                /\ files[p].key \in BlobIds
                /\ storage[files[p].key] = files[p].size
                /\ files[p].key \notin garbage
-    /\ \A p \in Paths :
-           (uploads[p].active /\ uploads[p].partKey /= 0) =>
-               /\ uploads[p].partKey \in BlobIds
-               /\ storage[uploads[p].partKey] = uploads[p].size
-               /\ uploads[p].partKey \notin garbage
+    /\ \A s \in Sessions :
+           (uploads[s].active /\ uploads[s].partKey /= 0) =>
+               /\ uploads[s].partKey \in BlobIds
+               /\ storage[uploads[s].partKey] = uploads[s].size
+               /\ uploads[s].partKey \notin garbage
 
 \* Every stored blob in storage is accounted for: live file, live upload part,
 \* in-flight publish/rollback, or pending garbage (never leaked/orphaned).
@@ -659,7 +676,7 @@ NoOrphanedBlob ==
     \A k \in BlobIds :
         storage[k] > 0 =>
             \/ (\E p \in Paths : files[p].present /\ files[p].key = k)
-            \/ (\E p \in Paths : uploads[p].active /\ uploads[p].partKey = k)
+            \/ (\E s \in Sessions : uploads[s].active /\ uploads[s].partKey = k)
             \/ (\E w \in Workers : worker[w].rollbackKey = k)
             \/ (k \in garbage)
 

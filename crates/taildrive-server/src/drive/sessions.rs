@@ -1,5 +1,7 @@
-//! Resumable upload sessions. A session holds its path and reserves quota, so one whose client
-//! disappeared must be able to end without that client.
+//! Resumable upload sessions. Every `init_upload` opens its own, because nothing tells two devices
+//! apart: if they shared one, a device that gives up would end the other's upload. A session
+//! reserves quota and its parts take disk, so one whose client disappeared must be able to end
+//! without that client.
 
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
@@ -22,7 +24,7 @@ use crate::{
 const MIN_PART_SIZE: u64 = 1024 * 1024;
 const PART_SIZE: u64 = 8 * 1024 * 1024;
 const MAX_PART_SIZE: u64 = 16 * 1024 * 1024;
-/// Another upload to the same path may replace a session that has been idle this long.
+/// Another upload to the same path may end a session that has been idle this long.
 const REPLACE_AFTER: Duration = Duration::from_secs(60);
 /// After this long the session is abandoned and its quota is released.
 const EXPIRE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
@@ -38,7 +40,43 @@ pub(crate) fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
         "UPDATE uploads SET last_active = ?1 WHERE last_active = 0",
         [idle_since(Duration::ZERO)],
     )?;
-    Ok(())
+    allow_several_per_path(conn)
+}
+
+/// Older databases have one session per path, and SQLite can only drop that rule by copying the
+/// table. An older server works with the copy as well.
+fn allow_several_per_path(conn: &Connection) -> rusqlite::Result<()> {
+    let one_per_path: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_index_list('uploads') WHERE origin = 'u')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !one_per_path {
+        return Ok(());
+    }
+    // With foreign keys on, dropping the old table would delete the parts of every session.
+    // This setting cannot change inside a transaction.
+    conn.pragma_update(None, "foreign_keys", false)?;
+    let copied = (|| {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE uploads_copy (
+                id TEXT PRIMARY KEY,
+                path TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                mime TEXT NOT NULL,
+                part_size INTEGER NOT NULL,
+                last_active INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO uploads_copy
+                SELECT id, path, size_bytes, mime, part_size, last_active FROM uploads;
+            DROP TABLE uploads;
+            ALTER TABLE uploads_copy RENAME TO uploads;",
+        )?;
+        tx.commit()
+    })();
+    conn.pragma_update(None, "foreign_keys", true)?;
+    copied
 }
 
 pub(crate) fn touch(conn: &Connection, id: &str) -> rusqlite::Result<()> {
@@ -68,7 +106,7 @@ impl Drive {
             .spawn(async move {
                 let created = drive.create_session(path, size, mime, part_size).await;
                 // Blobs of a replaced or expired session.
-                drive.collect_garbage().await;
+                drive.mark_and_collect_garbage().await;
                 created
             })
             .await
@@ -92,33 +130,10 @@ impl Drive {
                 drive.expire_idle(conn)?;
                 let tx = conn.transaction()?;
                 let current = db::check_target(&tx, &path, &Precondition::default())?;
-                if let Some(existing) = db::find_upload_at(&tx, &path)? {
-                    if existing.size == size && existing.mime == mime {
-                        touch(&tx, &existing.id)?;
-                        tx.commit()?;
-                        return Ok(InitUploadResponse {
-                            upload_id: existing.id,
-                            part_size: existing.part_size,
-                        });
-                    }
-                    if !drive.is_idle(&tx, &existing.id, REPLACE_AFTER)? {
-                        return Err(ApiError::conflict(
-                            "another resumable upload exists for this path",
-                        ));
-                    }
-                    db::remove_upload(&tx, &existing.id)?;
-                    drive.has_garbage.store(true, Ordering::Release);
-                }
+                drive.end_abandoned_at(&tx, &path, size, &mime)?;
                 let used = db::used_bytes(&tx)?;
-                let promised = db::pending_bytes(&tx, None)?.saturating_add(reserved.quota);
+                let promised = db::pending_bytes(&tx)?.saturating_add(reserved.quota);
                 let growth = size.saturating_sub(current.map_or(0, |entry| entry.item.size_bytes));
-                if used
-                    .checked_add(promised)
-                    .and_then(|n| n.checked_add(growth))
-                    .is_none_or(|total| total > limit)
-                {
-                    return Err(quota_exceeded(limit, used, promised, growth));
-                }
                 let upload = Upload {
                     id: db::id("u"),
                     path,
@@ -128,6 +143,14 @@ impl Drive {
                 };
                 db::insert_upload(&tx, &upload)?;
                 touch(&tx, &upload.id)?;
+                // Sessions of one path share their claim, so ask again instead of adding.
+                if used
+                    .checked_add(db::pending_bytes(&tx)?)
+                    .and_then(|n| n.checked_add(reserved.quota))
+                    .is_none_or(|total| total > limit)
+                {
+                    return Err(quota_exceeded(limit, used, promised, growth));
+                }
                 tx.commit()?;
                 Ok(InitUploadResponse {
                     upload_id: upload.id,
@@ -135,6 +158,39 @@ impl Drive {
                 })
             })
             .await
+    }
+
+    /// Ends the sessions at `path` that a new upload of `size` bytes should not wait for.
+    fn end_abandoned_at(
+        &self,
+        tx: &Connection,
+        path: &DrivePath,
+        size: u64,
+        mime: &str,
+    ) -> ApiResult<()> {
+        let sessions: Vec<(String, bool, bool)> = tx
+            .prepare_cached(
+                "SELECT id, size_bytes = ?2 AND mime = ?3,
+                        EXISTS(SELECT 1 FROM upload_parts WHERE upload_id = uploads.id)
+                 FROM uploads WHERE path = ?1",
+            )?
+            .query_map(params![path.as_str(), size, mime], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        for (id, same_kind, has_parts) in sessions {
+            let idle = self.is_idle(tx, &id, REPLACE_AFTER)?;
+            // One without parts costs nothing, and on a slow connection its device may still be
+            // waiting to send the first.
+            if idle && (has_parts || !same_kind) {
+                db::remove_upload(tx, &id)?;
+            } else if !same_kind {
+                return Err(ApiError::conflict(
+                    "another resumable upload exists for this path",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// No part or completion has arrived for `limit`, and none is on its way. Later requests for

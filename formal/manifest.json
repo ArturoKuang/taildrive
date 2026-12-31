@@ -251,6 +251,7 @@
         "db::upload_reserved",
         "db::record_part",
         "db::remove_upload",
+        "db::finish_upload",
         "db::enqueue_garbage",
         "db::forget_garbage",
         "Spool::stage"
@@ -296,6 +297,7 @@
         "standard": {
           "Paths": 2,
           "Workers": 2,
+          "Sessions": 2,
           "Sizes": [2, 3],
           "QuotaLimit": 4,
           "DiskTotal": 12,
@@ -305,6 +307,7 @@
         "deep": {
           "Paths": 2,
           "Workers": 2,
+          "Sessions": 2,
           "Sizes": [1, 2, 3],
           "QuotaLimit": 4,
           "DiskTotal": 10,

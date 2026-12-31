@@ -14,7 +14,7 @@ use bytes::Bytes;
 use futures_util::{future::join_all, stream};
 use reqwest::{Client, Response, StatusCode};
 use taildrive_core::{
-    client::{ClientError, TailDriveClient, UploadBody},
+    client::{ClientError, TailDriveClient, UploadBody, WriteCondition},
     hash::{Sha256Hasher, sha256_hex},
     models::{
         CreateShareRequest, ErrorEnvelope, FileType, InitUploadRequest, QuotaStatus, SyncMode,
@@ -802,7 +802,6 @@ async fn resumable_upload_persists_parts_enforces_quota_and_allows_retry() {
         part_size: None,
     };
     let upload = client.init_upload(&init).await.unwrap();
-    assert_eq!(client.init_upload(&init).await.unwrap(), upload);
     let first = Bytes::from(vec![b'a'; upload.part_size as usize]);
     let last = Bytes::from_static(b"tail");
     let mut hash = Sha256Hasher::new();
@@ -859,7 +858,6 @@ async fn resumable_upload_persists_parts_enforces_quota_and_allows_retry() {
 
     let server = Server::start(config(&dir, total + 1), None).await;
     let client = server.typed();
-    assert_eq!(client.init_upload(&init).await.unwrap(), upload);
     let (a, b) = tokio::join!(
         client.put_part(&upload.upload_id, 1, UploadBody::from_bytes(first.clone())),
         client.put_part(&upload.upload_id, 2, UploadBody::from_bytes(last.clone())),
@@ -1198,31 +1196,302 @@ async fn abandoned_upload_session_gives_up_its_path_and_quota() {
 #[tokio::test]
 async fn upload_sessions_from_an_older_database_keep_working() {
     let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(config(&dir, 1000), None).await;
-    let old = server
-        .typed()
-        .init_upload(&upload_of("old.bin", 3))
-        .await
-        .unwrap();
+    let server = Server::start(config(&dir, CLIP), None).await;
+    let client = server.typed();
+    let old = client.init_upload(&clip()).await.unwrap().upload_id;
+    clip_part(&client, &old, 1, b'a').await.unwrap();
     server.stop().await;
+    // The table as released servers create it: one session per path and no activity time.
     let conn = rusqlite::Connection::open(dir.path().join("taildrive.db")).unwrap();
-    let _ = conn.execute("ALTER TABLE uploads DROP COLUMN last_active", []);
+    conn.execute_batch(
+        "PRAGMA foreign_keys = OFF;
+         CREATE TABLE released (
+             id TEXT PRIMARY KEY,
+             path TEXT NOT NULL UNIQUE,
+             size_bytes INTEGER NOT NULL,
+             mime TEXT NOT NULL,
+             part_size INTEGER NOT NULL
+         );
+         INSERT INTO released SELECT id, path, size_bytes, mime, part_size FROM uploads;
+         DROP TABLE uploads;
+         ALTER TABLE released RENAME TO uploads;",
+    )
+    .unwrap();
     drop(conn);
 
-    let server = Server::start(config(&dir, 1000), None).await;
+    // The part that was already stored survives the change, also across another restart.
+    for _ in 0..2 {
+        let server = Server::start(config(&dir, CLIP), None).await;
+        let other = server.typed().init_upload(&clip()).await.unwrap();
+        assert_ne!(other.upload_id, old);
+        server.stop().await;
+    }
+    let server = Server::start(config(&dir, CLIP), None).await;
     let client = server.typed();
+    clip_part(&client, &old, 2, b'a').await.unwrap();
     client
-        .put_part(
-            &old.upload_id,
-            1,
-            UploadBody::from_bytes(Bytes::from_static(b"abc")),
-        )
+        .complete_upload(&old, &sha256_hex(clip_of(b'a')), None)
         .await
         .unwrap();
+    assert!(read(&client, "clip.mov").await == clip_of(b'a'));
+
+    // Foreign keys are on again: ending a session forgets its parts.
+    let next = client.init_upload(&clip()).await.unwrap().upload_id;
+    clip_part(&client, &next, 1, b'b').await.unwrap();
+    client.abort_upload(&next).await.unwrap();
+    until(|| files(&dir.path().join("blobs")).len() == 1).await;
+    server.stop().await;
+    let conn = rusqlite::Connection::open(dir.path().join("taildrive.db")).unwrap();
+    let parts: i64 = conn
+        .query_row("SELECT COUNT(*) FROM upload_parts", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(parts, 0);
+}
+
+const PART: usize = 1024 * 1024;
+const CLIP: u64 = PART as u64 + 4;
+
+/// Uploads one of the two parts of a `CLIP`, filled with the device's own byte.
+async fn clip_part(
+    client: &TailDriveClient,
+    id: &str,
+    number: u64,
+    device: u8,
+) -> Result<(), ClientError> {
+    let body = vec![device; if number == 1 { PART } else { 4 }];
     client
-        .complete_upload(&old.upload_id, &sha256_hex(b"abc"), None)
+        .put_part(id, number, UploadBody::from_bytes(Bytes::from(body)))
+        .await
+}
+
+fn clip() -> InitUploadRequest {
+    InitUploadRequest {
+        part_size: Some(PART as u64),
+        ..upload_of("clip.mov", CLIP)
+    }
+}
+
+fn clip_of(device: u8) -> Vec<u8> {
+    vec![device; CLIP as usize]
+}
+
+/// Two devices save different content of the same size at one path. Whatever happens to the first
+/// upload, the second one must be able to finish with its own content.
+#[tokio::test]
+async fn a_failed_upload_leaves_another_device_s_upload_alone() {
+    for first_completes in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        // Only one of them can end up at the path, so both fit in the quota for one.
+        let server = Server::start(config(&dir, CLIP), None).await;
+        let client = server.typed();
+        let first = client.init_upload(&clip()).await.unwrap().upload_id;
+        let second = client.init_upload(&clip()).await.unwrap().upload_id;
+        clip_part(&client, &second, 1, b'b').await.unwrap();
+        clip_part(&client, &first, 1, b'a').await.unwrap();
+        if first_completes {
+            clip_part(&client, &first, 2, b'a').await.unwrap();
+            client_error(
+                client
+                    .complete_upload(&first, &sha256_hex(b"wrong"), None)
+                    .await
+                    .unwrap_err(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "ERR_CHECKSUM_MISMATCH",
+            );
+        }
+        client.abort_upload(&first).await.unwrap();
+
+        clip_part(&client, &second, 2, b'b').await.unwrap();
+        let done = client
+            .complete_upload(&second, &sha256_hex(clip_of(b'b')), None)
+            .await
+            .unwrap();
+        assert_eq!(done.quota.used_bytes, CLIP);
+        assert!(read(&client, "clip.mov").await == clip_of(b'b'));
+        assert_eq!(files(&dir.path().join("blobs")).len(), 1);
+        server.stop().await;
+    }
+}
+
+/// The hash of the whole file is the last defense if parts of different contents meet. Small files,
+/// large files and object storage each assemble their parts in a different way.
+#[tokio::test]
+async fn parts_of_different_contents_are_never_committed_together() {
+    const LARGE: usize = 8 * 1024 * 1024;
+    for (part, object_storage) in [(PART, false), (LARGE, false), (PART, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Option<Arc<dyn StorageBackend>> = if object_storage {
+            Some(DelayedStorage::new(&dir, u64::MAX / 2, false).await)
+        } else {
+            None
+        };
+        let server = Server::start(config(&dir, 100 * LARGE as u64), storage).await;
+        let client = server.typed();
+        put(&client, "clip.mov", b"before").await;
+        let request = InitUploadRequest {
+            part_size: Some(part as u64),
+            ..upload_of("clip.mov", part as u64 + 4)
+        };
+        let id = client.init_upload(&request).await.unwrap().upload_id;
+        for (number, body) in [(1, vec![b'a'; part]), (2, vec![b'b'; 4])] {
+            let body = UploadBody::from_bytes(Bytes::from(body));
+            client.put_part(&id, number, body).await.unwrap();
+        }
+        for device in *b"ab" {
+            let whole = sha256_hex(vec![device; part + 4]);
+            client_error(
+                client.complete_upload(&id, &whole, None).await.unwrap_err(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "ERR_CHECKSUM_MISMATCH",
+            );
+        }
+        assert_eq!(read(&client, "clip.mov").await, "before");
+        server.stop().await;
+    }
+}
+
+/// Clients that predate `If-Match` complete without a condition. The second one to finish must not
+/// silently replace a file it never saw.
+#[tokio::test]
+async fn the_first_finished_upload_ends_the_others_for_its_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(config(&dir, CLIP), None).await;
+    let client = server.typed();
+    let first = client.init_upload(&clip()).await.unwrap().upload_id;
+    let second = client.init_upload(&clip()).await.unwrap().upload_id;
+    clip_part(&client, &first, 1, b'a').await.unwrap();
+    clip_part(&client, &second, 1, b'b').await.unwrap();
+    clip_part(&client, &second, 2, b'b').await.unwrap();
+    clip_part(&client, &first, 2, b'a').await.unwrap();
+    client
+        .complete_upload(&first, &sha256_hex(clip_of(b'a')), None)
         .await
         .unwrap();
+
+    let late_part = clip_part(&client, &second, 2, b'b').await.unwrap_err();
+    client_error(late_part, StatusCode::NOT_FOUND, "ERR_NOT_FOUND");
+    client_error(
+        client
+            .complete_upload(&second, &sha256_hex(clip_of(b'b')), None)
+            .await
+            .unwrap_err(),
+        StatusCode::NOT_FOUND,
+        "ERR_NOT_FOUND",
+    );
+    assert!(read(&client, "clip.mov").await == clip_of(b'a'));
+    until(|| files(&dir.path().join("blobs")).len() == 1).await;
+    assert!(files(&dir.path().join("tmp")).is_empty());
+    server.stop().await;
+}
+
+/// The same rule holds when the second upload was already past its checks.
+#[tokio::test]
+async fn an_upload_that_was_completing_does_not_replace_the_first_to_finish() {
+    for create_only in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = DelayedStorage::new(&dir, 100 * CLIP, false).await;
+        let server = Server::start(config(&dir, CLIP), Some(storage.clone())).await;
+        let client = server.typed();
+        let mut ids = Vec::new();
+        for device in *b"ab" {
+            let id = client.init_upload(&clip()).await.unwrap().upload_id;
+            clip_part(&client, &id, 1, device).await.unwrap();
+            clip_part(&client, &id, 2, device).await.unwrap();
+            ids.push(id);
+        }
+        storage.block_publish.store(true, Ordering::SeqCst);
+        let slow = tokio::spawn({
+            let (client, id) = (client.clone(), ids[1].clone());
+            async move {
+                let condition = if create_only {
+                    WriteCondition::CreateOnly
+                } else {
+                    WriteCondition::Overwrite
+                };
+                client
+                    .complete_upload(&id, &sha256_hex(clip_of(b'b')), condition)
+                    .await
+            }
+        });
+        timeout(Duration::from_secs(5), storage.publish_entered.notified())
+            .await
+            .unwrap();
+        storage.block_publish.store(false, Ordering::SeqCst);
+        let hash = sha256_hex(clip_of(b'a'));
+        let first = client.complete_upload(&ids[0], &hash, None);
+        timeout(Duration::from_secs(20), first)
+            .await
+            .expect("the uploads wait for each other")
+            .unwrap();
+        storage.release_publish.notify_one();
+        let (status, code) = if create_only {
+            (StatusCode::CONFLICT, "ERR_CONFLICT")
+        } else {
+            (StatusCode::NOT_FOUND, "ERR_NOT_FOUND")
+        };
+        client_error(slow.await.unwrap().unwrap_err(), status, code);
+        assert!(read(&client, "clip.mov").await == clip_of(b'a'));
+        until(|| files(&dir.path().join("blobs")).len() == 1).await;
+        server.stop().await;
+    }
+}
+
+/// Released apps start over after a crash, and the Web UI continues with the id it kept.
+#[tokio::test]
+async fn an_interrupted_upload_can_continue_or_start_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(config(&dir, CLIP), None).await;
+    let client = server.typed();
+    let kept = client.init_upload(&clip()).await.unwrap().upload_id;
+    clip_part(&client, &kept, 1, b'a').await.unwrap();
+    server.stop().await;
+
+    // Another device's attempt at the same path does not disturb it.
+    let server = Server::start(config(&dir, CLIP), None).await;
+    let client = server.typed();
+    client.init_upload(&clip()).await.unwrap();
+    clip_part(&client, &kept, 2, b'a').await.unwrap();
+    client
+        .complete_upload(&kept, &sha256_hex(clip_of(b'a')), None)
+        .await
+        .unwrap();
+    assert!(read(&client, "clip.mov").await == clip_of(b'a'));
+
+    // A killed app never aborts. Its next attempt needs no quota beyond the first one, and
+    // finishing leaves nothing of either behind.
+    let killed = client.init_upload(&clip()).await.unwrap().upload_id;
+    clip_part(&client, &killed, 1, b'x').await.unwrap();
+    let again = client.init_upload(&clip()).await.unwrap().upload_id;
+    clip_part(&client, &again, 1, b'c').await.unwrap();
+    clip_part(&client, &again, 2, b'c').await.unwrap();
+    client
+        .complete_upload(&again, &sha256_hex(clip_of(b'c')), None)
+        .await
+        .unwrap();
+    assert!(read(&client, "clip.mov").await == clip_of(b'c'));
+    assert_eq!(files(&dir.path().join("blobs")).len(), 1);
+    server.stop().await;
+}
+
+/// An app that is killed again and again must not fill the disk with its unfinished attempts.
+#[tokio::test]
+async fn a_new_attempt_removes_the_parts_of_abandoned_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(config(&dir, CLIP), None).await;
+    let client = server.typed();
+    let waiting = client.init_upload(&clip()).await.unwrap().upload_id;
+    let killed = client.init_upload(&clip()).await.unwrap().upload_id;
+    clip_part(&client, &killed, 1, b'x').await.unwrap();
+    age_uploads(&dir, Duration::from_secs(120));
+    client.init_upload(&clip()).await.unwrap();
+    until(|| files(&dir.path().join("blobs")).is_empty()).await;
+    client_error(
+        client.abort_upload(&killed).await.unwrap_err(),
+        StatusCode::NOT_FOUND,
+        "ERR_NOT_FOUND",
+    );
+    // A session without parts takes no disk, and its device may still be waiting for its turn.
+    clip_part(&client, &waiting, 1, b'a').await.unwrap();
     server.stop().await;
 }
 

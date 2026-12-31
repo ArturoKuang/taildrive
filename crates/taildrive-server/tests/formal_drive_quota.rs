@@ -767,15 +767,21 @@ async fn drive_stateful_interleaved_phases_and_concurrent_waves() {
                     match client.init_upload(&req).await {
                         Ok(init) => {
                             stats.resumable_init_ok += 1;
-                            // Test idempotent re-init returns exact same upload_id
-                            let again = client.init_upload(&req).await.expect("idempotent re-init");
-                            assert_eq!(again, init);
-                            if !pending_uploads.iter().any(|u| u.id == init.upload_id) {
+                            // Another device gets its own session, within the same quota claim.
+                            let other = client.init_upload(&req).await.expect("second session");
+                            assert_ne!(other.upload_id, init.upload_id);
+                            let other_data = rng.payload(size);
+                            let other_sha = sha256_hex(&other_data);
+                            for (id, data, sha256) in [
+                                (init.upload_id, data, sha),
+                                (other.upload_id, other_data, other_sha),
+                            ] {
+                                assert!(!pending_uploads.iter().any(|u| u.id == id));
                                 pending_uploads.push(PendingUpload {
-                                    id: init.upload_id,
+                                    id,
                                     path: parse_path(path).unwrap().to_string(),
                                     data,
-                                    sha256: sha,
+                                    sha256,
                                     part_uploaded: false,
                                 });
                             }
