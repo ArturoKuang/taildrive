@@ -277,6 +277,43 @@ async fn pairing_tokens_follow_their_device() {
 }
 
 #[tokio::test]
+async fn pairing_again_replaces_the_earlier_token() {
+    let srv = fresh().await;
+    let first = srv.issue("mac").await["token"].as_str().unwrap().to_owned();
+    assert_eq!(srv.redeem(&first, "dev", "macos").await.0, StatusCode::OK);
+    let second = srv.issue("phone").await["token"].as_str().unwrap().to_owned();
+    assert_eq!(srv.redeem(&second, "dev", "android").await.0, StatusCode::OK);
+    // The answer was lost, so the device asks again with the token it has now.
+    let (status, paired) = srv.redeem(&second, "dev", "android").await;
+    assert_eq!(status, StatusCode::OK);
+    let credential = paired["credential"].as_str().unwrap();
+
+    assert_eq!(srv.redeem(&first, "dev", "macos").await.0, StatusCode::FORBIDDEN);
+    let (status, devices) = srv.get(credential, "/v1/devices").await;
+    assert_eq!(status, StatusCode::OK, "the current credential still works");
+    assert_eq!(devices["devices"][0]["kind"], "phone");
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn ended_tokens_stay_ended_when_the_clock_steps_back() {
+    let srv = fresh().await;
+    let mac = srv.pair("dev_mac", "macos").await;
+    let used = srv.issue("phone").await["token"].as_str().unwrap().to_owned();
+    assert_eq!(srv.redeem(&used, "dev_phone", "android").await.0, StatusCode::OK);
+    let (_, issued) = srv.send(reqwest::Method::POST, &mac, "/v1/pairing/tokens", Some(&json!({"kind": "mac"}))).await;
+    let unused = issued["token"].as_str().unwrap();
+    for device in ["dev_phone", "dev_mac"] {
+        let removed = srv.http.delete(srv.url(&format!("/v1/devices/{device}"))).header(ADMIN.0, ADMIN.1).send().await.unwrap();
+        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+    }
+    srv.app.state.reader.store.clock.advance(-300);
+    assert_eq!(srv.redeem(&used, "dev_phone", "android").await.0, StatusCode::FORBIDDEN);
+    assert_eq!(srv.redeem(unused, "dev_new", "macos").await.0, StatusCode::FORBIDDEN);
+    srv.stop().await;
+}
+
+#[tokio::test]
 async fn merge_matrix_conflicts_and_resolution_over_http() {
     let srv = fresh().await;
     let a = srv.pair("dev_a", "macos").await;

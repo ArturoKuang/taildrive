@@ -378,6 +378,11 @@ pub(crate) fn redeem(conn: &mut Connection, body: &[u8], now: OffsetDateTime) ->
         "UPDATE pairing_tokens SET redeemed_device_id = ?1, redeemed_at = ?2 WHERE token_hash = ?3",
         params![request.device_id, created, token_hash],
     )?;
+    // Only the token a device used last may answer it again.
+    tx.execute(
+        "UPDATE pairing_tokens SET expires_at = 0 WHERE redeemed_device_id = ?1 AND token_hash <> ?2",
+        params![request.device_id, token_hash],
+    )?;
     let response = wire::canonical_bytes(&json!({
         "credential": credential, "deviceId": request.device_id, "kind": kind, "serverId": server_id(&tx)?,
     }));
@@ -414,10 +419,8 @@ pub(crate) fn revoke(conn: &mut Connection, device_id: &str, now: OffsetDateTime
     if found == 0 {
         return Err(SyncError::not_found("no such device"));
     }
-    tx.execute(
-        "UPDATE pairing_tokens SET expires_at = MIN(expires_at, ?1) WHERE redeemed_device_id = ?2 OR issued_by = ?2",
-        params![now.unix_timestamp(), device_id],
-    )?;
+    // Zero, because the clock may step back.
+    tx.execute("UPDATE pairing_tokens SET expires_at = 0 WHERE redeemed_device_id = ?1 OR issued_by = ?1", [device_id])?;
     tx.commit()?;
     Ok(())
 }
