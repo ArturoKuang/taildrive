@@ -405,14 +405,20 @@ pub(crate) fn list_devices(conn: &Connection) -> SyncResult<Vec<u8>> {
     Ok(wire::canonical_bytes(&json!({ "devices": devices })))
 }
 
-pub(crate) fn revoke(conn: &Connection, device_id: &str, now: OffsetDateTime) -> SyncResult<()> {
-    let found = conn.execute(
+pub(crate) fn revoke(conn: &mut Connection, device_id: &str, now: OffsetDateTime) -> SyncResult<()> {
+    let tx = conn.transaction()?;
+    let found = tx.execute(
         "UPDATE devices SET revoked_at = COALESCE(revoked_at, ?1) WHERE id = ?2",
         params![stamp(now), device_id],
     )?;
     if found == 0 {
         return Err(SyncError::not_found("no such device"));
     }
+    tx.execute(
+        "UPDATE pairing_tokens SET expires_at = MIN(expires_at, ?1) WHERE redeemed_device_id = ?2 OR issued_by = ?2",
+        params![now.unix_timestamp(), device_id],
+    )?;
+    tx.commit()?;
     Ok(())
 }
 

@@ -257,6 +257,26 @@ async fn pairing_qr_redeem_rotation_expiry_revoke_and_rate_limit() {
 }
 
 #[tokio::test]
+async fn pairing_tokens_follow_their_device() {
+    let srv = fresh().await;
+    let mac = srv.pair("dev_mac", "macos").await;
+    let used = srv.issue("phone").await["token"].as_str().unwrap().to_owned();
+    assert_eq!(srv.redeem(&used, "dev_phone", "android").await.0, StatusCode::OK);
+    assert_eq!(srv.send(reqwest::Method::DELETE, &mac, "/v1/devices/dev_phone", None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(srv.redeem(&used, "dev_phone", "android").await.0, StatusCode::FORBIDDEN);
+
+    let (_, issued) = srv.send(reqwest::Method::POST, &mac, "/v1/pairing/tokens", Some(&json!({"kind": "mac"}))).await;
+    let unused = issued["token"].as_str().unwrap();
+    let admin = srv.http.delete(srv.url("/v1/devices/dev_mac")).header(ADMIN.0, ADMIN.1).send().await.unwrap();
+    assert_eq!(admin.status(), StatusCode::NO_CONTENT);
+    assert_eq!(srv.redeem(unused, "dev_new", "macos").await.0, StatusCode::FORBIDDEN);
+    // Pairing again needs a fresh token, and that works.
+    let again = srv.issue("phone").await["token"].as_str().unwrap().to_owned();
+    assert_eq!(srv.redeem(&again, "dev_phone", "android").await.0, StatusCode::OK);
+    srv.stop().await;
+}
+
+#[tokio::test]
 async fn merge_matrix_conflicts_and_resolution_over_http() {
     let srv = fresh().await;
     let a = srv.pair("dev_a", "macos").await;
