@@ -1641,11 +1641,6 @@
     right: 16px;
     max-width: none;
   }
-
-  .inspector {
-    width: 100%;
-    max-width: 360px;
-  }
 }
 
 .icon-btn.mobile-menu-btn {

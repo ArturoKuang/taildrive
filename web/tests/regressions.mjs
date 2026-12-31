@@ -772,6 +772,31 @@ try {
     passed++;
   }
 
+  // Regression #53: Inspector fills viewport width on 361-767px viewports when content pane is hidden.
+  {
+    const { context, page, pageErrors } = await newMockPage(
+      browser,
+      origin,
+      async (route, _req, url) => {
+        if (url.pathname.startsWith('/v1/files/thumbnail')) {
+          await route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg"/>' });
+          return true;
+        }
+        return false;
+      },
+      { viewport: { width: 700, height: 900 } },
+    );
+
+    await page.goto(origin + '/?ui_fixture=1');
+    await page.waitForFunction(() => typeof window.__SET_UI_STATE__ === 'function');
+    await page.evaluate(() => window.__SET_UI_STATE__('populated'));
+    const rect = await page.locator('.inspector').boundingBox();
+    assert.ok(rect && rect.width >= 699, `expected inspector to fill 700px viewport, got ${rect?.width}`);
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+    passed++;
+  }
+
   console.log('UI cases passed: ' + passed);
 } finally {
   await browser?.close();
