@@ -290,6 +290,7 @@ struct DbAudit {
     active_part_keys: BTreeSet<String>,
     active_upload_ids: Vec<String>,
     garbage_keys: BTreeSet<String>,
+    publishing: usize,
 }
 
 fn read_db_audit(db_path: &Path) -> DbAudit {
@@ -344,6 +345,9 @@ fn read_db_audit(db_path: &Path) -> DbAudit {
         active_part_keys,
         active_upload_ids,
         garbage_keys,
+        publishing: conn
+            .query_row("SELECT COUNT(*) FROM publishing", [], |r| r.get(0))
+            .unwrap(),
     }
 }
 
@@ -486,6 +490,9 @@ fn verify_drive_invariants(
                 "expected no active uploads after drain, found uploads={:?} parts={:?}",
                 snap.db.active_upload_ids, snap.db.active_part_keys
             ));
+        }
+        if snap.db.publishing != 0 {
+            return Err("uncommitted publication intents after drain".to_owned());
         }
         if !snap.db.garbage_keys.is_empty() {
             return Err(format!(
@@ -1407,6 +1414,7 @@ fn canary_drive_invariant_oracle_catches_violations() {
             active_part_keys: BTreeSet::new(),
             active_upload_ids: vec![],
             garbage_keys: BTreeSet::new(),
+            publishing: 0,
         },
     };
 
@@ -1443,4 +1451,9 @@ fn canary_drive_invariant_oracle_catches_violations() {
     let mut bad6 = good.clone();
     bad6.tmp_files_on_disk.push(PathBuf::from("/tmp/leaked"));
     assert!(verify_drive_invariants(&bad6, true).is_err());
+
+    // Canary 7: an intent left behind could retire live data on restart.
+    let mut bad7 = good.clone();
+    bad7.db.publishing = 1;
+    assert!(verify_drive_invariants(&bad7, true).is_err());
 }

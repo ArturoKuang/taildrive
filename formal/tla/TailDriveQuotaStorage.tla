@@ -10,7 +10,8 @@
  *       Drive::init_upload, Drive::put_part, Drive::complete,
  *       Drive::commit_file, Drive::publish, Drive::abort, Drive::delete,
  *       Drive::open_file (Drive::open), Drive::collect_garbage,
- *       Reserved::collect, BlobRollback
+ *   - drive/reads.rs, drive/rollback.rs and capacity.rs:
+ *       Lease, BlobRollback and Reserved::collect
  *   - crates/taildrive-server/src/db.rs:
  *       check_target, write_file, delete_tree, used_bytes, pending_bytes,
  *       insert_upload, record_part, remove_upload, enqueue_garbage,
@@ -24,7 +25,10 @@
  *   - Drive::upload_locks (RwLock per upload) allows concurrent put_part
  *     readers while giving complete and abort exclusive writer access.
  *   - SQLite transactions atomically update files, uploads, garbage, and
- *     usage.used_bytes (via AFTER INSERT/UPDATE/DELETE triggers).
+ *     usage.used_bytes and publication intents. DeleteFile represents a
+ *     successful in-transaction capability check. A refusal is a stutter.
+ *   - One pinned key models the lifetime of any selected overlapping GET.
+ *     Each key can be reclaimed independently once its final reader closes.
  *   - Drive::garbage_lock serializes collect_garbage independently of
  *     Drive::reservations.
  *)
@@ -96,11 +100,12 @@ VARIABLES
     garbage,        \* SUBSET BlobIds (SQLite `garbage` table)
     nextBlobId,     \* 1..(MaxBlobId + 1): unique blob key allocator (db::id("b"))
     worker,         \* [Workers -> WorkerRecord]
+    pinned,         \* Immutable key of an active response or 0
     openError       \* Ghost flag: TRUE iff open_file ever observed a missing/garbage live blob
 
 vars == <<
     files, usedBytes, uploads, uploadReaders, uploadWriter,
-    storage, garbage, nextBlobId, worker, openError
+    storage, garbage, nextBlobId, worker, openError, pinned
 >>
 
 (* ------------------------------------------------------------------------- *)
@@ -156,6 +161,7 @@ Init ==
     /\ garbage = {}
     /\ nextBlobId = 1
     /\ worker = [w \in Workers |-> IdleWorker]
+    /\ pinned = 0
     /\ openError = FALSE
 
 (* ------------------------------------------------------------------------- *)
@@ -461,6 +467,7 @@ OpenFile(p) ==
     /\ files[p].present
     /\ LET k == files[p].key
        IN
+       /\ pinned' = IF pinned = 0 THEN k ELSE pinned
        /\ openError' = (openError \/ storage[k] = 0 \/ k \in garbage)
        /\ UNCHANGED <<files, usedBytes, uploads, uploadReaders, uploadWriter,
                       storage, garbage, nextBlobId, worker>>
@@ -489,6 +496,7 @@ BlobRollbackEnqueueGarbage(w) ==
 \* Drive::collect_garbage (drive.rs:595-613): under garbage_lock (independent of reservations)
 CollectGarbageKey(k) ==
     /\ k \in garbage
+    /\ k /= pinned
     /\ storage' = [storage EXCEPT ![k] = 0]
     /\ garbage' = garbage \ {k}
     /\ UNCHANGED <<files, usedBytes, uploads, uploadReaders, uploadWriter,
@@ -505,9 +513,28 @@ IdleDone ==
 (* ------------------------------------------------------------------------- *)
 
 RollbackProgress(w) ==
-    BlobRollbackDirectDelete(w) \/ BlobRollbackEnqueueGarbage(w)
+    /\ UNCHANGED pinned
+    /\ (BlobRollbackDirectDelete(w) \/ BlobRollbackEnqueueGarbage(w))
 
-Next ==
+CloseResponse ==
+    /\ pinned /= 0
+    /\ pinned' = 0
+    /\ UNCHANGED <<files, usedBytes, uploads, uploadReaders, uploadWriter,
+                   storage, garbage, nextBlobId, worker, openError>>
+
+\* Restart after interruption. The exclusive spool sweep drops staged bytes.
+\* Published rollback keys remain durable until metadata commits. Recovery
+\* transfers these intents to garbage and retains committed multipart parts.
+Recover ==
+    /\ \E w \in Workers : worker[w].pc /= "idle"
+    /\ garbage' = garbage \cup ({worker[w].rollbackKey : w \in Workers} \ {0})
+    /\ worker' = [w \in Workers |-> IdleWorker]
+    /\ uploadReaders' = [p \in Paths |-> 0]
+    /\ uploadWriter' = [p \in Paths |-> "NONE"]
+    /\ pinned' = 0
+    /\ UNCHANGED <<files, usedBytes, uploads, storage, nextBlobId, openError>>
+
+StorageStep ==
     \/ \E w \in Workers, p \in Paths, sz \in Sizes, im \in BOOLEAN : PutReserve(w, p, sz, im)
     \/ \E w \in Workers : PutStageOk(w) \/ PutStageAbort(w) \/ PutPublish(w) \/ PutCommit(w)
     \/ \E w \in Workers, p \in Paths, sz \in Sizes : InitUpload(w, p, sz)
@@ -515,18 +542,27 @@ Next ==
     \/ \E w \in Workers : PutPartCommit(w)
     \/ \E w \in Workers, p \in Paths, im \in BOOLEAN : CompleteStart(w, p, im)
     \/ \E w \in Workers : CompletePublish(w) \/ CompleteCommit(w)
-    \/ \E p \in Paths : AbortUpload(p) \/ DeleteFile(p) \/ OpenFile(p)
+    \/ \E p \in Paths : AbortUpload(p) \/ DeleteFile(p)
     \/ \E w \in Workers : RollbackProgress(w)
     \/ \E k \in BlobIds : CollectGarbageKey(k)
     \/ IdleDone
 
+Next ==
+    \/ /\ UNCHANGED pinned
+       /\ StorageStep
+    \/ \E p \in Paths : OpenFile(p)
+    \/ CloseResponse
+    \/ Recover
+
 \* Weak fairness on GC and BlobRollback guarantees all retired/rolled-back blobs are reclaimed.
 CollectGarbageStep ==
-    \E k \in BlobIds : CollectGarbageKey(k)
+    /\ UNCHANGED pinned
+    /\ \E k \in BlobIds : CollectGarbageKey(k)
 
 Spec ==
     /\ Init
     /\ [][Next]_vars
+    /\ WF_vars(CloseResponse)
     /\ WF_vars(CollectGarbageStep)
     /\ \A w \in Workers : WF_vars(RollbackProgress(w))
 
@@ -551,6 +587,7 @@ TypeOK ==
     /\ garbage \subseteq BlobIds
     /\ nextBlobId \in 1..(MaxBlobId + 1)
     /\ \A w \in Workers : worker[w].pc \in WorkerPCs
+    /\ pinned \in 0..MaxBlobId
     /\ openError \in BOOLEAN
 
 \* Committed file bytes never exceed the configured storage quota.
@@ -571,6 +608,7 @@ DiskFloorRespected ==
 \* never encounters a missing or retired blob.
 NoDanglingLiveBlob ==
     /\ ~openError
+    /\ (pinned /= 0 => storage[pinned] > 0)
     /\ \A p \in Paths :
            files[p].present =>
                /\ files[p].key \in BlobIds
