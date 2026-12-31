@@ -2309,11 +2309,26 @@ async fn restart_reclaims_abandoned_spool_files_only() {
     let server = Server::start(config(&dir, 1000), None).await;
     assert!(!abandoned.exists());
     assert!(unrelated.exists());
+    let mut second = config(&dir, 1000);
+    second.shutdown_grace = Duration::from_millis(100);
     assert!(
-        App::new(config(&dir, 1000)).await.is_err(),
+        App::new(second).await.is_err(),
         "must not sweep an active spool"
     );
     server.stop().await;
+}
+
+/// A service manager can start the next server while the last one still finishes its responses.
+#[tokio::test]
+async fn a_restart_waits_for_the_previous_server_to_exit() {
+    let dir = TempDir::new().unwrap();
+    let old = Server::start(config(&dir, 1000), None).await;
+    let next = tokio::spawn(App::new(config(&dir, 1000)));
+    sleep(Duration::from_millis(300)).await;
+    assert!(!next.is_finished(), "gave up while the old server runs");
+    old.stop().await;
+    let next = timeout(Duration::from_secs(5), next).await.unwrap();
+    assert!(next.unwrap().is_ok());
 }
 
 #[tokio::test]

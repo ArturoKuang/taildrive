@@ -67,7 +67,8 @@ impl Drive {
     ) -> StartupResult<Arc<Self>> {
         let spool_dir = config.data_dir.join("tmp");
         let tasks = TaskTracker::new();
-        let spool = Spool::open(config.data_dir.clone(), tasks.clone()).await?;
+        let lock_wait = config.shutdown_grace * 2;
+        let spool = Spool::open(config.data_dir.clone(), tasks.clone(), lock_wait).await?;
         let db = Db::open(config.data_dir.join("taildrive.db")).await?;
         let stream = StreamEngine::new(storage.clone(), config.stream_cache_bytes);
         let drive = Arc::new(Self {

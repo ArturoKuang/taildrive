@@ -2,11 +2,13 @@ mod local;
 mod s3;
 
 use std::{
+    fs::TryLockError,
     io::{self, IoSlice, Read, Write},
     ops::Range,
     path::{Path, PathBuf},
     pin::Pin,
     sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -103,7 +105,13 @@ pub(crate) struct StagedFile {
 }
 
 impl Spool {
-    pub(crate) async fn open(data_dir: PathBuf, tasks: TaskTracker) -> io::Result<Self> {
+    /// A previous server may still be finishing its responses, so this waits up to `lock_wait` for
+    /// it to exit.
+    pub(crate) async fn open(
+        data_dir: PathBuf,
+        tasks: TaskTracker,
+        lock_wait: Duration,
+    ) -> io::Result<Self> {
         tokio::task::spawn_blocking(move || {
             let dir = data_dir.join("tmp");
             std::fs::create_dir_all(&dir)?;
@@ -114,7 +122,21 @@ impl Spool {
                 .create(true)
                 .truncate(false)
                 .open(data_dir.join("spool.lock"))?;
-            lock.try_lock().map_err(io::Error::from)?;
+            let deadline = Instant::now() + lock_wait;
+            while let Err(error) = lock.try_lock() {
+                match error {
+                    TryLockError::WouldBlock if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    TryLockError::WouldBlock => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "another TailDrive server is using this data directory",
+                        ));
+                    }
+                    TryLockError::Error(error) => return Err(error),
+                }
+            }
             for entry in std::fs::read_dir(&dir)? {
                 let entry = entry?;
                 // NamedTempFile's default names. Committed parts live in blob
