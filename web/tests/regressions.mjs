@@ -532,6 +532,58 @@ try {
     passed++;
   }
 
+  // Regression #54: MIME types with parameters (charset) are normalized before preview and thumbnail classification.
+  {
+    const thumbPaths = [];
+    const { context, page, pageErrors } = await newMockPage(browser, origin, async (route, req, url) => {
+      if (url.pathname === '/v1/health') {
+        await route.fulfill({ json: BASE_HEALTH });
+        return true;
+      }
+      if (url.pathname === '/v1/shares') {
+        await route.fulfill({ json: { items: [] } });
+        return true;
+      }
+      if (url.pathname === '/v1/files' && req.method() === 'GET') {
+        await route.fulfill({
+          json: {
+            path: '',
+            items: [
+              makeItem({ id: 'f_svg', name: 'charset-svg', path: 'charset-svg', size_bytes: 52, mime: 'image/svg+xml; charset=utf-8' }),
+              makeItem({ id: 'f_json', name: 'charset-json', path: 'charset-json', size_bytes: 16, mime: 'application/json; charset=utf-8' }),
+            ],
+            next_cursor: null,
+          },
+        });
+        return true;
+      }
+      if (url.pathname === '/v1/files/thumbnail') {
+        thumbPaths.push(url.searchParams.get('path'));
+        await route.fulfill({ status: 415, json: { error: { code: 'ERR_UNSUPPORTED_MEDIA', message: 'unsupported', retryable: false, details: {} } } });
+        return true;
+      }
+      if (url.pathname === '/v1/files/content') {
+        const p = url.searchParams.get('path');
+        const body = p === 'charset-svg' ? '<svg xmlns="http://www.w3.org/2000/svg"/>' : '{"ok":true}';
+        await route.fulfill({ status: 200, contentType: 'text/plain', body });
+        return true;
+      }
+      return false;
+    });
+
+    await page.goto(origin + '/');
+    await page.locator('.file-name-text:has-text("charset-svg")').click();
+    await page.locator('.viewer-text:has-text("<svg")').waitFor({ timeout: 2000 });
+    await page.getByRole('button', { name: 'Close viewer' }).click();
+    await page.locator('.file-name-text:has-text("charset-json")').click();
+    await page.locator('.viewer-text:has-text("ok")').waitFor({ timeout: 2000 });
+    await page.getByRole('button', { name: 'Close viewer' }).click();
+    assert.deepEqual(thumbPaths, [], 'image/svg+xml; charset=utf-8 must not request thumbnails');
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+    passed++;
+  }
+
   console.log('UI cases passed: ' + passed);
 } finally {
   await browser?.close();
