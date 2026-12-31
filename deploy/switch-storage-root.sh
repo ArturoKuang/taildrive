@@ -40,8 +40,8 @@ fi
 
 mkdir -p "$TARGET/garage/meta" "$TARGET/garage/data"
 
-launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.local.taildrive-server.plist" 2>/dev/null || true
-launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.local.garage.plist" 2>/dev/null || true
+launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.local.taildrive-server.plist"
+launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.local.garage.plist"
 
 rsync -aH "$HOME/.taildrive/garage/meta/" "$TARGET/garage/meta/"
 rsync -aH "$HOME/.taildrive/garage/data/" "$TARGET/garage/data/"
