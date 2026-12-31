@@ -1005,6 +1005,29 @@ async fn rejected_upload_reports_its_error_instead_of_a_connection_reset() {
 }
 
 #[tokio::test]
+async fn shutdown_does_not_wait_for_a_client_that_stopped_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = config(&dir, 64 << 20);
+    settings.shutdown_grace = Duration::from_millis(300);
+    let server = Server::start(settings, None).await;
+    let client = server.typed();
+    client
+        .put_file(
+            "film.bin",
+            UploadBody::from_bytes(Bytes::from(vec![b'x'; 32 << 20])),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let mut stalled = client.download("film.bin", None).await.unwrap();
+    stalled.chunk().await.unwrap().unwrap();
+    // `stop` fails when the server needs more than five seconds.
+    server.stop().await;
+    drop(stalled);
+}
+
+#[tokio::test]
 async fn public_shares_are_read_only_expire_and_can_be_revoked() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(config(&dir, 200), None).await;

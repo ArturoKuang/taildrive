@@ -15,7 +15,12 @@ mod thumbnails;
 mod tree;
 mod upload_body;
 
-use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    future::{Future, IntoFuture},
+    net::SocketAddr,
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     extract::Request,
@@ -29,7 +34,7 @@ use db::StartupResult;
 use drive::Drive;
 use storage::StorageBackend;
 use taildrive_core::hash::sha256_hex;
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::oneshot, time::sleep};
 use tower_http::{services::ServeDir, timeout::RequestBodyTimeoutLayer};
 
 #[derive(Clone)]
@@ -47,6 +52,7 @@ struct AppState {
     thumbnails: Arc<thumbnails::ThumbnailService>,
     stream_signer: auth::StreamSigner,
     body_idle_timeout: Duration,
+    shutdown_grace: Duration,
 }
 
 impl App {
@@ -78,6 +84,7 @@ impl App {
                 thumbnails,
                 stream_signer: auth::StreamSigner::new_ephemeral(),
                 body_idle_timeout: config.body_idle_timeout,
+                shutdown_grace: config.shutdown_grace,
             }),
         })
     }
@@ -106,13 +113,30 @@ impl App {
         let listener = listener.tap_io(|tcp| {
             let _ = tcp.set_nodelay(true);
         });
-        let result = axum::serve(
+        let (stopping, stopped) = oneshot::channel();
+        let server = axum::serve(
             listener,
             self.router()
                 .into_make_service_with_connect_info::<SocketAddr>(),
         )
-        .with_graceful_shutdown(shutdown)
-        .await;
+        .with_graceful_shutdown(async {
+            shutdown.await;
+            let _ = stopping.send(());
+        })
+        .into_future();
+        let grace = self.state.shutdown_grace;
+        // A client that stopped reading would otherwise keep the server from ever exiting.
+        let deadline = async {
+            let _ = stopped.await;
+            sleep(grace).await;
+        };
+        let result = tokio::select! {
+            result = server => result,
+            () = deadline => {
+                tracing::warn!(?grace, "closing connections that outlived the shutdown grace period");
+                Ok(())
+            }
+        };
         self.state.drive.drain().await;
         result
     }

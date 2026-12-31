@@ -25,6 +25,8 @@ pub struct Config {
     pub stream_cache_bytes: usize,
     /// A request body that delivers nothing for this long counts as a lost client.
     pub body_idle_timeout: Duration,
+    /// How long shutdown waits for open responses. Launchd kills the process after 20 seconds.
+    pub shutdown_grace: Duration,
 }
 
 pub const DEFAULT_READER_PUBLIC_URL: &str = "https://arturos-mac-mini.tail8dc761.ts.net";
@@ -58,6 +60,7 @@ impl Config {
             reader_book_quota_bytes: None,
             stream_cache_bytes: DEFAULT_STREAM_CACHE_BYTES,
             body_idle_timeout: Duration::from_secs(60),
+            shutdown_grace: Duration::from_secs(10),
         }
     }
 
