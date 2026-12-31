@@ -211,27 +211,37 @@ async fn authentication_uses_the_real_tcp_peer() {
             .is_none()
     );
 
-    let interface = nix::ifaddrs::getifaddrs()
+    // A VPN or inactive adapter may be listed first. Require a real non-loopback
+    // peer, but select an interface that can actually reach the loopback listener.
+    let interfaces: Vec<_> = nix::ifaddrs::getifaddrs()
         .unwrap()
-        .find_map(|interface| {
+        .filter_map(|interface| {
             let address = interface.address?.as_sockaddr_in()?.ip();
             (!address.is_loopback() && !address.is_unspecified()).then_some(address)
         })
-        .expect("live peer test requires a non-loopback IPv4 interface");
-    // Keep the listener on loopback and select a real non-loopback source on the client.
-    let remote = Client::builder()
-        .no_proxy()
-        .local_address(std::net::IpAddr::V4(interface))
-        .timeout(Duration::from_secs(10))
-        .build()
-        .unwrap();
-    let forged = remote
-        .get(&url)
-        .header("x-forwarded-for", "127.0.0.1")
-        .header("tailscale-user-login", "forged@ts.net")
-        .send()
-        .await
-        .unwrap();
+        .collect();
+    let mut connected = None;
+    for interface in interfaces {
+        let remote = Client::builder()
+            .no_proxy()
+            .local_address(std::net::IpAddr::V4(interface))
+            .connect_timeout(Duration::from_secs(1))
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let forged = remote
+            .get(&url)
+            .header("x-forwarded-for", "127.0.0.1")
+            .header("tailscale-user-login", "forged@ts.net")
+            .send()
+            .await;
+        if forged.as_ref().is_err_and(reqwest::Error::is_connect) {
+            continue;
+        }
+        connected = Some((remote, forged.unwrap()));
+        break;
+    }
+    let (remote, forged) = connected.expect("no reachable non-loopback IPv4 interface");
     assert_error(forged, StatusCode::UNAUTHORIZED, "ERR_UNAUTHORIZED").await;
     let authorized = remote
         .get(&url)
