@@ -458,5 +458,134 @@ class ReleaseServer(unittest.TestCase):
                 self.assertEqual((self.releases / "manifest.json.sig").exists(), succeeds)
 
 
+# A release store that behaves like `gh release` for the calls the workflow makes.
+STUB_GH = """
+import json, os, pathlib, sys
+store = pathlib.Path(os.environ["STUB_STORE"])
+releases = json.loads(store.read_text()) if store.exists() else {}
+command, args = sys.argv[2], sys.argv[3:]
+with open(os.environ["STUB_LOG"], "a") as log:
+    print("gh", command, *args[:1], file=log)
+tag = args[0] if args else None
+files, options = [], {}
+rest = iter(args[1:])
+for arg in rest:
+    if arg in ("--target", "--title", "--notes", "--json", "--jq", "--limit"):
+        options[arg] = next(rest)
+    elif arg.startswith("--"):
+        options[arg] = True
+    else:
+        files.append(pathlib.Path(arg).name)
+
+def add(names):
+    for name in names:
+        if name != os.environ.get("STUB_DROP"):
+            releases[tag]["assets"][name] = "uploaded"
+
+status = 0
+if command == "list":
+    print("\\n".join(releases))
+elif command == "create":
+    releases[tag] = {"tagName": tag, "targetCommitish": options.get("--target", "main"),
+                     "isDraft": False, "assets": {}}
+    if os.environ.get("STUB_INTERRUPT") == tag:
+        # Killed during the upload: a draft stays behind with a half-sent file.
+        releases[tag].update(isDraft=True, assets={files[0]: "starter"})
+        status = 1
+    else:
+        add(files)
+elif tag not in releases:
+    status = 1
+elif command == "view":
+    assets = [{"name": n, "state": v} for n, v in releases[tag]["assets"].items()]
+    print(json.dumps(dict(releases[tag], assets=assets)))
+elif command == "upload":
+    add(files)
+elif command == "edit" and "--draft=false" in options and not os.environ.get("STUB_STUCK"):
+    releases[tag]["isDraft"] = False
+store.write_text(json.dumps(releases))
+sys.exit(status)
+"""
+
+
+class PublishRelease(unittest.TestCase):
+    TAG = "main-74"
+    SHA = "436e2c2" + "0" * 33
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+        self.release = self.home / "release"
+        self.release.mkdir()
+        self.files = {"TailDrive-macos-arm64-436e2c2.zip",
+                      "taildrive-server-darwin-arm64-436e2c2.tar.gz",
+                      "manifest.json", "manifest.json.sig"}
+        for name in self.files:
+            (self.release / name).write_text(name)
+        stubs = self.home / "stubs"
+        stubs.mkdir()
+        (stubs / "gh.py").write_text(STUB_GH)
+        (stubs / "gh").write_text(
+            f'#!/bin/sh\nexec "{sys.executable}" "{stubs}/gh.py" "$@"\n')
+        (stubs / "git").write_text('#!/bin/sh\necho "git $*" >> "$STUB_LOG"\n')
+        for name in ("gh", "git"):
+            (stubs / name).chmod(0o755)
+        self.store = self.home / "releases.json"
+        self.log = self.home / "calls"
+        # Neither Homebrew's gh nor a real repository is reachable from here.
+        self.env = {"HOME": str(self.home), "PATH": f"{stubs}:/usr/bin:/bin",
+                    "STUB_STORE": str(self.store), "STUB_LOG": str(self.log),
+                    "RELEASE_DIR": str(self.release), "TAG": self.TAG, "GITHUB_SHA": self.SHA,
+                    "VERSION": NEW, "SHORT_SHA": "436e2c2", "NOTES": "notes"}
+
+    def publish(self, **stub):
+        self.log.write_text("")
+        step = ReleaseServer.release_step(self, "Publish immutable GitHub release")
+        return subprocess.run(["bash", "-e", "-c", step], cwd=self.home, capture_output=True,
+                              text=True, timeout=60, env=dict(self.env, **stub))
+
+    def assert_public(self, tag, files):
+        release = json.loads(self.store.read_text())[tag]
+        self.assertFalse(release["isDraft"], tag)
+        self.assertEqual({n for n, state in release["assets"].items() if state == "uploaded"},
+                         files)
+
+    def assert_latest_not_moved(self, result):
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("main-latest", self.log.read_text())
+
+    def test_first_run_publishes_both(self):
+        result = self.publish()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_public(self.TAG, self.files)
+        self.assert_public("main-latest", {"manifest.json", "manifest.json.sig"})
+
+    def test_rerun_after_an_interrupted_create(self):
+        for tag in (self.TAG, "main-latest"):
+            with self.subTest(tag=tag):
+                self.store.unlink(missing_ok=True)
+                self.assertNotEqual(self.publish(STUB_INTERRUPT=tag).returncode, 0)
+                result = self.publish()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_public(self.TAG, self.files)
+                self.assert_public("main-latest", {"manifest.json", "manifest.json.sig"})
+
+    def test_draft_for_another_commit_stays_unpublished(self):
+        self.publish(STUB_INTERRUPT=self.TAG)
+        result = self.publish(GITHUB_SHA="f" * 40)
+        self.assert_latest_not_moved(result)
+        self.assertTrue(json.loads(self.store.read_text())[self.TAG]["isDraft"])
+
+    def test_draft_with_a_missing_file_stays_unpublished(self):
+        self.publish(STUB_INTERRUPT=self.TAG)
+        result = self.publish(STUB_DROP="manifest.json.sig")
+        self.assert_latest_not_moved(result)
+        self.assertTrue(json.loads(self.store.read_text())[self.TAG]["isDraft"])
+
+    def test_latest_waits_until_the_release_is_public(self):
+        self.publish(STUB_INTERRUPT=self.TAG)
+        self.assert_latest_not_moved(self.publish(STUB_STUCK="1"))
+
 if __name__ == "__main__":
     unittest.main()

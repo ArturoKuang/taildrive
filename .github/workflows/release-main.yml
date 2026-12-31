@@ -324,6 +324,36 @@ jobs:
             fi
           done
 
+          # A `gh release create` killed during upload leaves a draft, which a re-run uploads
+          # into but never publishes. Publish a draft only if it is this tag's release with
+          # every expected file (and targets the commit, when one is given), then confirm it.
+          release_state() {  # tag commit-or-empty file...
+            gh release view "$1" --json tagName,targetCommitish,isDraft,assets |
+              /usr/bin/python3 -c '
+          import json, sys
+          tag, commit, *files = sys.argv[1:]
+          release = json.load(sys.stdin)
+          uploaded = {a["name"] for a in release["assets"] if a["state"] == "uploaded"}
+          if release["tagName"] != tag or not set(files) <= uploaded:
+              sys.exit(f"::error::Release {tag} does not have all expected files.")
+          if release["isDraft"] and commit and release["targetCommitish"] != commit:
+              sys.exit(f"::error::Draft release {tag} targets another commit.")
+          print("draft" if release["isDraft"] else "public")
+          ' "$@"
+          }
+          ensure_public() {
+            local state
+            state=$(release_state "$@")
+            if [ "$state" = draft ]; then
+              gh release edit "$1" --draft=false
+              state=$(release_state "$@")
+            fi
+            if [ "$state" != public ]; then
+              echo "::error::Release $1 is not public."
+              exit 1
+            fi
+          }
+
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${assets[@]}" --clobber
           else
@@ -332,6 +362,8 @@ jobs:
               --title "TailDrive ${VERSION}" \
               --notes "$NOTES"
           fi
+
+          ensure_public "$TAG" "$GITHUB_SHA" "${assets[@]##*/}"
 
           # Atomically update the rolling main-latest pointer AFTER immutable assets exist.
           git tag -f main-latest "$GITHUB_SHA"
@@ -351,6 +383,9 @@ jobs:
               --title "TailDrive main (latest: ${VERSION})" \
               --notes "$NOTES"
           fi
+
+          # No commit check: the main-latest tag was just moved to this commit.
+          ensure_public main-latest "" manifest.json manifest.json.sig
 
           # Retain the 10 most recent immutable main-<N> releases for rollback.
           old_tags=$(gh release list --limit 50 --json tagName --jq '.[].tagName' \
