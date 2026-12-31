@@ -474,6 +474,47 @@ extension TailDriveSyncKitTests {
         }
     }
 
+    func testPlaceholderMoveIsRetriedWhileAnotherUploadIsInProgress() throws {
+        try withRig { rig in
+            let content = String(repeating: "a", count: 9 * 1024 * 1024)
+            try rig.seed("cam/a.txt", content, onlineOnly: "cam")
+            let worker = try rig.worker()
+            try worker.sync { _ in }
+            try FileManager.default.moveItem(at: rig.stub("cam/a.txt"), to: rig.stub("cam/b.txt"))
+
+            func send(_ method: String, _ path: String, _ body: String? = nil) throws -> Data {
+                var request = URLRequest(url: rig.server.appendingPathComponent(path))
+                request.httpMethod = method
+                request.setValue("Bearer phase4a-test-token", forHTTPHeaderField: "Authorization")
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                request.httpBody = body.map { Data($0.utf8) }
+                let done = DispatchSemaphore(value: 0)
+                var result: Result<Data, Error> = .success(Data())
+                URLSession.shared.dataTask(with: request) { data, _, error in
+                    result = error.map { .failure($0) } ?? .success(data ?? Data())
+                    done.signal()
+                }.resume()
+                done.wait()
+                return try result.get()
+            }
+            let started = try send("POST", "v1/uploads", #"{"path":"cam/b.txt","size_bytes":10,"mime":null}"#)
+            let session = try XCTUnwrap(JSONSerialization.jsonObject(with: started) as? [String: Any])
+            let id = try XCTUnwrap(session["upload_id"] as? String)
+
+            var errors: [Error] = []
+            try worker.sync { if case .blocked("cam/b.txt", let error, _) = $0 { errors.append(error) } }
+            guard case .Http(409, "ERR_CONFLICT", _, let retryable)? = errors.first as? FfiError else {
+                return XCTFail("unexpected \(errors)")
+            }
+            XCTAssertTrue(retryable, "the app gives up on errors that are not retryable")
+            XCTAssertEqual(try rig.remotePaths(), ["cam", "cam/a.txt"])
+
+            _ = try send("DELETE", "v1/uploads/\(id)")
+            try cycles(worker)
+            XCTAssertEqual(try rig.remotePaths(), ["cam", "cam/b.txt"])
+        }
+    }
+
     func testSameContentCreatedDuringAPlaceholderMoveMakesNoCopy() throws {
         try withRig { rig in
             try rig.seed("cam/a.txt", "photo a", onlineOnly: "cam")

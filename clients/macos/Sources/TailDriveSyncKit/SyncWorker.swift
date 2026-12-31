@@ -1734,8 +1734,11 @@ final class SyncWorker: @unchecked Sendable {
                 observer: ProgressReporter(path: path, direction: .upload, control: control, deliver: deliver)
             )
         } catch let error as FfiError {
-            guard case .Http(409, "ERR_CONFLICT", _, _) = error,
-                  try remoteItem(path)?.etag != existing?.etag else { throw error }
+            guard case .Http(409, "ERR_CONFLICT", let message, _) = error else { throw error }
+            guard try remoteItem(path)?.etag != existing?.etag else {
+                // Another device is still uploading to this path. Try again later.
+                throw FfiError.Http(status: 409, code: "ERR_CONFLICT", message: message, retryable: true)
+            }
             // Another device wrote to the new path first. The next cycle moves the placeholder to a
             // conflict name, or adopts the file if it has the same content.
             deliver(.rescan)
