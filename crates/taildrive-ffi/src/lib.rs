@@ -204,8 +204,10 @@ impl TailDriveFfiClient {
 
     /// `if_match` is the ETag of the version to replace. `None` creates the file. When another
     /// device changed or created the path first, the server keeps its version and this fails with
-    /// `409 ERR_CONFLICT`. There is no unconditional overwrite. If the server's version has the
-    /// content being uploaded, as after an earlier attempt whose reply was lost, this succeeds.
+    /// `409 ERR_CONFLICT`, or `404 ERR_NOT_FOUND` if another upload to the path ended the session
+    /// of a large file. There is no unconditional overwrite. If the server's version has the
+    /// content being uploaded, as after an earlier attempt whose reply was lost, this succeeds
+    /// and returns that version.
     pub fn upload_with_progress(
         &self,
         remote_path: String,
