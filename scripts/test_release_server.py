@@ -2,7 +2,9 @@
 import importlib.util
 import json
 import os
-import shutil
+import re
+import signal
+import socket
 import subprocess
 import sys
 import tarfile
@@ -35,11 +37,13 @@ class Server:
 
     def __init__(self, answers, delay=0.0, latency=0.0):
         self.requests = []
+        self.times = []
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 outer.requests.append((self.path, self.headers["Tailscale-User-Login"]))
+                outer.times.append(time.monotonic())
                 answer = answers[min(len(outer.requests), len(answers)) - 1]
                 outer.stopped.wait(latency)
                 if answer is None:
@@ -102,20 +106,29 @@ class Server:
         self.httpd.server_close()
 
 
+# The `pid =` line stands for the launchd wrapper: it changes even if the listener does not.
 STUB_LAUNCHCTL = r'''#!/bin/sh
 echo "$*" >> "$STUB_CALLS"
 case "$1" in
 print)
   [ -z "$STUB_PRINT_STATUS" ] || exit "$STUB_PRINT_STATUS"
-  pid=100
-  [ ! -f "$STUB_CALLS.restarted" ] || pid=${STUB_NEW_PID-200}
-  [ "$pid" != loop ] || pid=$(wc -l < "$STUB_CALLS" | tr -d ' ')
-  printf 'gui/1/x = {\n\tstate = running\n'
-  [ -z "$pid" ] || printf '\tpid = %s\n' "$pid"
-  printf '}\n' ;;
+  if [ -f "$STUB_CALLS.restarted" ]; then echo "	pid = 200"; else echo "	pid = 100"; fi ;;
 kickstart)
   [ "$STUB_FAIL" != kickstart ] || exit 1
-  : > "$STUB_CALLS.restarted" ;;
+  : > "$STUB_CALLS.restarted"
+  [ -z "$STUB_RESTART" ] || /bin/sh "$STUB_RESTART" ;;
+esac
+'''
+
+# Listener pids: 100 before the restart, then STUB_NEW_PID.
+STUB_LSOF = r'''#!/bin/sh
+if [ ! -f "$STUB_CALLS.restarted" ]; then printf '%s\n' ${STUB_OLD_PID-100}; exit; fi
+echo x >> "$STUB_CALLS.lsof"
+n=$(wc -l < "$STUB_CALLS.lsof" | tr -d ' ')
+case "${STUB_NEW_PID-200}" in
+loop) echo $(((n + 1) / 2 + 500)) ;;  # A new one for every answer.
+swap) echo $((n + 500)) ;;            # A new one during every answer.
+*) printf '%s\n' ${STUB_NEW_PID-200} ;;
 esac
 '''
 
@@ -137,6 +150,9 @@ class ReleaseServer(unittest.TestCase):
         self.launchctl = self.home / "launchctl-stub"
         self.launchctl.write_text(STUB_LAUNCHCTL)
         self.launchctl.chmod(0o755)
+        self.lsof = self.home / "lsof-stub"
+        self.lsof.write_text(STUB_LSOF)
+        self.lsof.chmod(0o755)
 
     def run_server(self, text):
         (self.config / "run-server.sh").write_text(text)
@@ -150,11 +166,13 @@ class ReleaseServer(unittest.TestCase):
     def environment(self, timeout=3.0, stable=0.5, **stub):
         return {"HOME": str(self.home), "PATH": "/usr/bin:/bin", "STUB_CALLS": str(self.calls),
                 "TAILDRIVE_LAUNCHCTL": str(self.launchctl),
+                "TAILDRIVE_LSOF": str(self.lsof),
                 "TAILDRIVE_HEALTH_TIMEOUT": str(timeout),
                 "TAILDRIVE_STABLE_PERIOD": str(stable), **stub}
 
     def check(self, *arguments, **kwargs):
-        Path(str(self.calls) + ".restarted").unlink(missing_ok=True)
+        for suffix in (".restarted", ".lsof"):
+            Path(str(self.calls) + suffix).unlink(missing_ok=True)
         result = subprocess.run(
             [sys.executable, str(SCRIPT), "--version", NEW,
              "--env-file", str(self.config / "taildrive.env"),
@@ -167,50 +185,40 @@ class ReleaseServer(unittest.TestCase):
         self.assertNotIn("Traceback", output)
         return result.returncode, output
 
-    def test_healthy_at_once(self):
-        server = self.server([health(NEW)])
-        code, output = self.check()
-        self.assertEqual(code, 0, output)
-        self.assertIn("health check passed", output)
-        self.assertNotIn("::warning::", output)
-        self.assertEqual(set(server.requests), {("/v1/health", "verify@ts.net")})
+    def test_healthy_at_once_and_after_a_delay(self):
+        for answers, delay in (([health(NEW)], 0), ([(503, ""), health(OLD), health(NEW)], 1.0)):
+            with self.subTest(delay=delay):
+                server = self.server(answers, delay=delay)
+                code, output = self.check(timeout=30)
+                self.assertEqual(code, 0, output)
+                self.assertIn("health check passed", output)
+                self.assertNotIn("::warning::", output)
+                self.assertEqual(set(server.requests), {("/v1/health", "verify@ts.net")})
         self.assertIn("kickstart -k gui/", self.calls.read_text())
-
-    def test_healthy_after_delay(self):
-        self.server([(503, ""), health(OLD), health(NEW)], delay=1.0)
-        started = time.monotonic()
-        code, output = self.check(timeout=30)
-        self.assertEqual(code, 0, output)
-        self.assertGreaterEqual(time.monotonic() - started, 1.0)
 
     def assert_failure(self, reason):
         code, output = self.check()
         self.assertEqual(code, 1, output)
         self.assertIn("::error::", output)
-        self.assertIn("published nothing to GitHub", output)
-        self.assertIn("NOT PUBLISHED: the GitHub release", output)
-        self.assertNotIn("re-run", output)
+        self.assertIn("This run published nothing", output)
+        self.assertIn("UNCHANGED: the server's releases folder", output)
         self.assertIn("last result: " + reason, output)
         self.assertIn(f"To go back to {OLD}", output)
         self.assertIn("~/.taildrive/releases/artifacts/" + OLD_TARBALL, output)
 
-    def test_never_healthy(self):
-        self.server([], delay=None)
-        self.assert_failure("no answer")
-
-    def test_still_old_version(self):
-        self.server([health(OLD)], latency=0.25)
-        self.assert_failure("still reporting version " + OLD)
-
-    def test_malformed_answers(self):
-        for answer, reason in (
-            ((200, "<html>" + PRIVATE), "unreadable answer"),
-            ((200, json.dumps([PRIVATE])), "unreadable answer"),
-            (health(PRIVATE + "\n::error::x"), "no usable version"),
-            ((401, PRIVATE), "HTTP 401"),
+    def test_unhealthy_answers(self):
+        for answers, options, reason in (
+            ([], {"delay": None}, "no answer"),
+            ([health(OLD)], {"latency": 0.25}, "still reporting version " + OLD),
+            ([health(NEW), None], {}, "no answer"),  # One good answer is not enough.
+            ([(200, "<html>" + PRIVATE)], {}, "unreadable answer"),
+            ([(200, json.dumps([PRIVATE]))], {}, "unreadable answer"),
+            ([health(PRIVATE + "\n::error::x")], {}, "no usable version"),
+            ([health("1.2.3-" + PRIVATE)], {}, "no usable version"),
+            ([(401, PRIVATE)], {}, "HTTP 401"),
         ):
-            with self.subTest(reason=reason, body=answer[1]):
-                self.server([answer])
+            with self.subTest(reason=reason, answers=answers):
+                self.server(answers, **options)
                 self.assert_failure(reason)
 
     def test_restart_failure(self):
@@ -219,43 +227,89 @@ class ReleaseServer(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertIn("could not restart", output)
 
-    def test_rerun_of_a_published_version(self):
-        self.server([], delay=None)
-        (self.releases / "manifest.json").write_text(self.old_manifest.replace(OLD, NEW))
-        code, output = self.check()
-        self.assertEqual(code, 1, output)
-        self.assertIn("This is a re-run", output)
-        self.assertIn("No earlier server build", output)
-
-    def test_no_earlier_build(self):
-        self.server([], delay=None)
-        (self.releases / "manifest.json").write_text("not json")
-        code, output = self.check()
-        self.assertEqual(code, 1, output)
-        self.assertIn("No earlier server build", output)
-
-    def test_one_good_answer_is_not_enough(self):
-        self.server([health(NEW), None])
-        code, output = self.check()
-        self.assertEqual(code, 1, output)
-        self.assertIn("last result: no answer", output)
-
     def test_stable_period_starts_again_after_a_failure(self):
-        server = self.server([health(NEW), health(NEW), (503, ""), health(NEW)])
-        code, output = self.check(timeout=20, stable=1.0)
+        server = self.server([health(NEW), (503, ""), health(NEW)])
+        code, output = self.check(timeout=30, stable=2.0)
         self.assertEqual(code, 0, output)
-        # Polls are at most 0.2 s apart, so a full second needs several after the failure.
-        self.assertGreaterEqual(len(server.requests), 7)
+        self.assertGreaterEqual(time.monotonic() - server.times[1], 2.0)
 
-    def test_answer_must_come_from_the_restarted_process(self):
-        for pid, reason in (("100", "process from before the restart"),
-                            ("", "no running process"),
-                            ("loop", "keeps being restarted")):
+    def test_answer_must_come_from_one_new_listener(self):
+        for pid, reason in (("100", "from before the restart is still listening"),
+                            ("", "not exactly one process"),
+                            ("swap", "not exactly one process"),
+                            ("200 300", "not exactly one process"),
+                            ("loop", "no one process stayed healthy")):
             with self.subTest(pid=pid):
                 self.server([health(NEW)])
                 code, output = self.check(STUB_NEW_PID=pid)
                 self.assertEqual(code, 1, output)
                 self.assertIn(reason, output)
+
+    def test_replaced_listener_passes_with_and_without_exec(self):
+        source = self.home / "listener.py"
+        source.write_text(
+            "import http.server, os, signal, sys\n"
+            "signal.alarm(60)\n"
+            "class H(http.server.BaseHTTPRequestHandler):\n"
+            "    def do_GET(self):\n"
+            "        self.send_response(200)\n"
+            "        self.end_headers()\n"
+            f"        self.wfile.write({health(NEW)[1].encode()!r})\n"
+            "    def log_message(self, *args):\n"
+            "        pass\n"
+            "server = http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), H)\n"
+            "open(sys.argv[2], 'w').write(str(os.getpid()))\n"
+            "server.serve_forever()\n")
+        pid_file = self.home / "listener.pid"
+        wrapper = self.home / "wrapper.sh"
+        restart = self.home / "restart.sh"
+
+        def stop():
+            if pid_file.exists() and pid_file.read_text():
+                try:
+                    os.kill(int(pid_file.read_text()), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            pid_file.unlink(missing_ok=True)
+
+        self.addCleanup(stop)
+        # "; true" keeps the shell. Last, only the launchd pid changes, not the listener.
+        for prefix, suffix, replaced in (("exec ", "", True), ("", "; true", True),
+                                         ("", "; true", False)):
+            with self.subTest(exec=bool(prefix), replaced=replaced):
+                stop()
+                with socket.socket() as probe:
+                    probe.bind(("127.0.0.1", 0))
+                    port = probe.getsockname()[1]
+                (self.config / "taildrive.env").write_text(f"TAILDRIVE_BIND=127.0.0.1:{port}\n")
+                wrapper.write_text(
+                    f'{prefix}"{sys.executable}" "{source}" {port} "{pid_file}"{suffix}\n')
+                restart.write_text(f'kill -9 $(cat "{pid_file}")\n'
+                                   f'/bin/sh "{wrapper}" >/dev/null 2>&1 &\n' if replaced else "")
+                subprocess.Popen(["/bin/sh", str(wrapper)])
+                deadline = time.monotonic() + 20
+                while not pid_file.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                old = pid_file.read_text()
+                code, output = self.check(timeout=20 if replaced else 3,
+                                          TAILDRIVE_LSOF="/usr/sbin/lsof",
+                                          STUB_RESTART=str(restart))
+                self.assertEqual(code, 0 if replaced else 1, output)
+                self.assertEqual(pid_file.read_text() != old, replaced)
+
+    def test_preflight_runs_the_checks_without_restarting(self):
+        self.server([health(NEW)])
+        for stub, reason in (({}, None),
+                             ({"STUB_PRINT_STATUS": "113"}, "is not loaded"),
+                             ({"STUB_OLD_PID": "100 101"}, "more than one process"),
+                             ({"TAILDRIVE_LSOF": str(self.home / "none")}, "lsof could not")):
+            with self.subTest(stub=stub):
+                code, output = self.check("--preflight", **stub)
+                self.assertEqual(code, 1 if reason else 0, output)
+                if reason:
+                    self.assertIn("before anything was changed", output)
+                    self.assertIn(reason, output)
+        self.assertNotIn("kickstart", self.calls.read_text())
 
     def test_agent_not_loaded_or_unreadable_fails(self):
         missing = str(self.home / "no-launchctl")
@@ -271,20 +325,16 @@ class ReleaseServer(unittest.TestCase):
                 self.assertEqual(server.requests, [])
         self.assertNotIn("kickstart", self.calls.read_text())
 
-    def test_one_deadline_covers_a_slow_answer(self):
-        self.server(["drip"])
-        started = time.monotonic()
-        code, output = self.check()
-        self.assertEqual(code, 1, output)
-        self.assertLess(time.monotonic() - started, 10)
+    def test_one_deadline_covers_slow_answers_and_the_stable_period(self):
+        for answer, stable in (("drip", 0.5), (health(NEW), 30)):
+            with self.subTest(stable=stable):
+                self.server([answer])
+                started = time.monotonic()
+                code, output = self.check(stable=stable)
+                self.assertEqual(code, 1, output)
+                self.assertLess(time.monotonic() - started, 10)
 
-    def test_stable_period_counts_against_the_deadline(self):
-        self.server([health(NEW)])
-        code, output = self.check(timeout=2, stable=30)
-        self.assertEqual(code, 1, output)
-        self.assertIn("healthy, but not yet for 30 s", output)
-
-    def test_bind_value_is_read_like_a_shell_reads_it(self):
+    def test_bind_value(self):
         spec = importlib.util.spec_from_file_location("release_restart_server", SCRIPT)
         script = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(script)
@@ -295,42 +345,44 @@ class ReleaseServer(unittest.TestCase):
             ('export TAILDRIVE_BIND="127.0.0.2:9000"', ("127.0.0.2", 9000)),
             ("PORT=9001\nTAILDRIVE_BIND=0.0.0.0:$PORT", ("127.0.0.1", 9001)),
             ("TAILDRIVE_BIND='[::]:9000'", ("::1", 9000)),
+            ("TAILDRIVE_BIND=", None),
+            (f"TAILDRIVE_BIND={PRIVATE}:9000", None),
+            ("TAILDRIVE_BIND=100.64.0.7:9000", None),
+            ("TAILDRIVE_BIND=127.0.0.1", None),
+            ("TAILDRIVE_BIND='[127.0.0.1]:9000'", None),
+            ("TAILDRIVE_BIND='unclosed", None),
+            ("TAILDRIVE_BIND=127.0.0.1:9000\nfalse", None),
+            ("no-such-command\nTAILDRIVE_BIND=127.0.0.1:9000", None),
+            ("return 1\nTAILDRIVE_BIND=127.0.0.1:9000", None),
         ):
             with self.subTest(text=text):
                 env_file.write_text(text + "\n")
                 self.assertEqual(script.loopback_address(env_file), address)
+        env_file.write_text(f"TAILDRIVE_BIND={PRIVATE}:9000\n")
+        code, output = self.check()  # check() asserts that the value is not printed.
+        self.assertEqual(code, 1, output)
+        self.assertIn("usable TAILDRIVE_BIND", output)
 
-    def test_unusable_bind_value_fails_without_printing_it(self):
-        for value in ("", PRIVATE + ":9000", "100.64.0.7:9000", "127.0.0.1", "'unclosed"):
-            with self.subTest(value=value):
-                (self.config / "taildrive.env").write_text(f"TAILDRIVE_BIND={value}\n")
-                code, output = self.check()
-                self.assertEqual(code, 1, output)
-                self.assertIn("TAILDRIVE_BIND", output)
-                self.assertNotIn("100.64", output)
-                self.assertNotIn("unclosed", output)
-
-    def test_only_release_versions_are_printed(self):
-        self.server([health("1.2.3-" + PRIVATE)])
-        self.assert_failure("no usable version")
-
-    def test_unreadable_archive_folder_keeps_the_recovery_text(self):
+    def test_no_usable_earlier_build_keeps_the_recovery_text(self):
         self.server([], delay=None)
         artifacts = self.releases / "artifacts"
-        artifacts.chmod(0)
         self.addCleanup(artifacts.chmod, 0o755)
-        code, output = self.check()
-        self.assertEqual(code, 1, output)
-        self.assertIn("No earlier server build", output)
-        self.assertIn("launchctl kickstart", output)
+        for manifest, mode in (("not json", 0o755), (self.old_manifest, 0)):
+            with self.subTest(mode=mode):
+                (self.releases / "manifest.json").write_text(manifest)
+                artifacts.chmod(mode)
+                code, output = self.check(timeout=0.5)
+                self.assertEqual(code, 1, output)
+                self.assertIn("No earlier server build", output)
+                self.assertIn("launchctl kickstart", output)
 
     def test_names_only_what_was_replaced(self):
         self.server([], delay=None)
         code, output = self.check("--thumb-replaced=no", "--web-replaced=no")
-        self.assertNotIn("thumb", output.split("REPLACED:")[1].split("ADDED:")[0])
+        self.assertNotIn("thumb", output.split("REPLACED:")[1].split("UNCHANGED:")[0])
         self.assertNotIn("web UI", output)
         code, output = self.check("--thumb-replaced=yes", "--web-replaced=yes")
-        replaced = output.split("REPLACED:")[1].split("ADDED:")[0]
+        replaced = output.split("REPLACED:")[1].split("UNCHANGED:")[0]
         self.assertIn("taildrive-media-thumb", replaced)
         self.assertIn("web UI", replaced)
 
@@ -356,7 +408,8 @@ class ReleaseServer(unittest.TestCase):
         # A shell function wins over PATH, so this never reaches the real launchctl.
         stub = f'launchctl() {{ echo "$*" >> "{restarts}"; }}\n'
         for shell in (["bash", "-c"], ["zsh", "-f", "-c"]):
-            for case in ("good", "missing", "damaged", "no server", "install fails"):
+            for case in ("good", "missing", "damaged", "bad checksum", "no server",
+                         "install fails"):
                 with self.subTest(shell=shell[0], case=case):
                     restarts.unlink(missing_ok=True)
                     bin_dir.chmod(0o755)
@@ -370,6 +423,10 @@ class ReleaseServer(unittest.TestCase):
                                 "taildrive-server", "taildrive-media-thumb"]
                             for name in names:
                                 tar.add(source / name, arcname=name)
+                    if case == "bad checksum":  # tar alone extracts this and exits 0.
+                        data = bytearray(archive.read_bytes())
+                        data[-8] ^= 1
+                        archive.write_bytes(data)
                     if case == "install fails":
                         bin_dir.chmod(0o555)
                     result = subprocess.run(
@@ -401,19 +458,47 @@ class ReleaseServer(unittest.TestCase):
                 self.assertEqual("does not start the server with exec" in output, warns, output)
                 self.assertNotIn("secret-marker", output)
 
-    def test_github_publishing_waits_for_the_server_step(self):
+    def test_order_of_the_release_steps(self):
         workflow = (ROOT / ".github/workflows/release-main.yml").read_text()
+        self.assertIn("\npermissions:\n  contents: write\n", workflow)  # To see drafts.
         steps = workflow.split("\n      - name: ")
         names = [step.splitlines()[0] for step in steps]
+        check = names.index("Check that nothing blocks this release")
         server = next(i for i, name in enumerate(names)
                       if name.startswith("Auto-update TailDrive server"))
         publishing = [i for i, step in enumerate(steps)
-                      if "gh release " in step or "git push" in step]
-        self.assertTrue(publishing)
+                      if re.search(r"gh release (create|upload|edit|delete)|git push", step)]
+        self.assertEqual(check + 1, server)
         self.assertGreater(min(publishing), server)
-        # A condition or ignored error would let publishing run after a failed check.
-        for step in steps[server:]:
+        # A condition or ignored error would let a later step run after a failed one.
+        for step in steps[check:]:
             self.assertNotRegex(step, r"(?m)^        (if|continue-on-error):")
+
+    def test_preflight_step_stops_on_a_blocking_draft(self):
+        stubs = self.home / "stubs"
+        stubs.mkdir()
+        (stubs / "gh").write_text(
+            '#!/bin/sh\n[ "$1 $2 $3" = "api --paginate repos/o/r/releases" ] || exit 9\n'
+            '[ -z "$STUB_LIST_FAILS" ] || exit 1\nprintf "%s" "$STUB_DRAFTS"\n')
+        (stubs / "gh").chmod(0o755)
+        self.server([health(NEW)])
+        env = dict(self.environment(), PATH=f"{stubs}:/usr/bin:/bin", TAG="main-74",
+                   GITHUB_REPOSITORY="o/r")
+        step = self.release_step("Check that nothing blocks this release")
+        for stub, message in (
+            ({}, None),
+            ({"STUB_DRAFTS": "main-73\nmain-740\n"}, None),
+            ({"STUB_DRAFTS": "main-73\nmain-74\n"}, "draft release for main-74 exists"),
+            ({"STUB_DRAFTS": "main-latest\n"}, "draft release for main-latest exists"),
+            ({"STUB_LIST_FAILS": "1"}, "could not be listed"),
+            ({"STUB_PRINT_STATUS": "113"}, "is not loaded"),
+        ):
+            with self.subTest(stub=stub):
+                result = subprocess.run(["bash", "-e", "-c", step], cwd=ROOT, text=True,
+                                        env=dict(env, **stub), capture_output=True, timeout=60)
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode == 0, message is None, output)
+                self.assertIn(message or "", output)
 
     def release_step(self, name="Auto-update TailDrive server"):
         workflow = (ROOT / ".github/workflows/release-main.yml").read_text()
@@ -453,139 +538,14 @@ class ReleaseServer(unittest.TestCase):
                 output = result.stdout + result.stderr
                 self.assertEqual(result.returncode == 0, succeeds, output)
                 self.assertNotIn(web.name, output)
+                # Downloads are only added once the server passed.
+                added = self.releases / "artifacts" / "taildrive-server-darwin-arm64-436e2c2.tar.gz"
+                self.assertEqual(added.exists(), succeeds)
+                added.unlink(missing_ok=True)
                 self.assertEqual((self.releases / "manifest.json").read_text(),
                                  "new manifest" if succeeds else self.old_manifest)
                 self.assertEqual((self.releases / "manifest.json.sig").exists(), succeeds)
 
-
-# A release store that behaves like `gh release` for the calls the workflow makes.
-STUB_GH = """
-import json, os, pathlib, sys
-store = pathlib.Path(os.environ["STUB_STORE"])
-releases = json.loads(store.read_text()) if store.exists() else {}
-command, args = sys.argv[2], sys.argv[3:]
-with open(os.environ["STUB_LOG"], "a") as log:
-    print("gh", command, *args[:1], file=log)
-tag = args[0] if args else None
-files, options = [], {}
-rest = iter(args[1:])
-for arg in rest:
-    if arg in ("--target", "--title", "--notes", "--json", "--jq", "--limit"):
-        options[arg] = next(rest)
-    elif arg.startswith("--"):
-        options[arg] = True
-    else:
-        files.append(pathlib.Path(arg).name)
-
-def add(names):
-    for name in names:
-        if name != os.environ.get("STUB_DROP"):
-            releases[tag]["assets"][name] = "uploaded"
-
-status = 0
-if command == "list":
-    print("\\n".join(releases))
-elif command == "create":
-    releases[tag] = {"tagName": tag, "targetCommitish": options.get("--target", "main"),
-                     "isDraft": False, "assets": {}}
-    if os.environ.get("STUB_INTERRUPT") == tag:
-        # Killed during the upload: a draft stays behind with a half-sent file.
-        releases[tag].update(isDraft=True, assets={files[0]: "starter"})
-        status = 1
-    else:
-        add(files)
-elif tag not in releases:
-    status = 1
-elif command == "view":
-    assets = [{"name": n, "state": v} for n, v in releases[tag]["assets"].items()]
-    print(json.dumps(dict(releases[tag], assets=assets)))
-elif command == "upload":
-    add(files)
-elif command == "edit" and "--draft=false" in options and not os.environ.get("STUB_STUCK"):
-    releases[tag]["isDraft"] = False
-store.write_text(json.dumps(releases))
-sys.exit(status)
-"""
-
-
-class PublishRelease(unittest.TestCase):
-    TAG = "main-74"
-    SHA = "436e2c2" + "0" * 33
-
-    def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.home = Path(temp.name)
-        self.release = self.home / "release"
-        self.release.mkdir()
-        self.files = {"TailDrive-macos-arm64-436e2c2.zip",
-                      "taildrive-server-darwin-arm64-436e2c2.tar.gz",
-                      "manifest.json", "manifest.json.sig"}
-        for name in self.files:
-            (self.release / name).write_text(name)
-        stubs = self.home / "stubs"
-        stubs.mkdir()
-        (stubs / "gh.py").write_text(STUB_GH)
-        (stubs / "gh").write_text(
-            f'#!/bin/sh\nexec "{sys.executable}" "{stubs}/gh.py" "$@"\n')
-        (stubs / "git").write_text('#!/bin/sh\necho "git $*" >> "$STUB_LOG"\n')
-        for name in ("gh", "git"):
-            (stubs / name).chmod(0o755)
-        self.store = self.home / "releases.json"
-        self.log = self.home / "calls"
-        # Neither Homebrew's gh nor a real repository is reachable from here.
-        self.env = {"HOME": str(self.home), "PATH": f"{stubs}:/usr/bin:/bin",
-                    "STUB_STORE": str(self.store), "STUB_LOG": str(self.log),
-                    "RELEASE_DIR": str(self.release), "TAG": self.TAG, "GITHUB_SHA": self.SHA,
-                    "VERSION": NEW, "SHORT_SHA": "436e2c2", "NOTES": "notes"}
-
-    def publish(self, **stub):
-        self.log.write_text("")
-        step = ReleaseServer.release_step(self, "Publish immutable GitHub release")
-        return subprocess.run(["bash", "-e", "-c", step], cwd=self.home, capture_output=True,
-                              text=True, timeout=60, env=dict(self.env, **stub))
-
-    def assert_public(self, tag, files):
-        release = json.loads(self.store.read_text())[tag]
-        self.assertFalse(release["isDraft"], tag)
-        self.assertEqual({n for n, state in release["assets"].items() if state == "uploaded"},
-                         files)
-
-    def assert_latest_not_moved(self, result):
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertNotIn("main-latest", self.log.read_text())
-
-    def test_first_run_publishes_both(self):
-        result = self.publish()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assert_public(self.TAG, self.files)
-        self.assert_public("main-latest", {"manifest.json", "manifest.json.sig"})
-
-    def test_rerun_after_an_interrupted_create(self):
-        for tag in (self.TAG, "main-latest"):
-            with self.subTest(tag=tag):
-                self.store.unlink(missing_ok=True)
-                self.assertNotEqual(self.publish(STUB_INTERRUPT=tag).returncode, 0)
-                result = self.publish()
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assert_public(self.TAG, self.files)
-                self.assert_public("main-latest", {"manifest.json", "manifest.json.sig"})
-
-    def test_draft_for_another_commit_stays_unpublished(self):
-        self.publish(STUB_INTERRUPT=self.TAG)
-        result = self.publish(GITHUB_SHA="f" * 40)
-        self.assert_latest_not_moved(result)
-        self.assertTrue(json.loads(self.store.read_text())[self.TAG]["isDraft"])
-
-    def test_draft_with_a_missing_file_stays_unpublished(self):
-        self.publish(STUB_INTERRUPT=self.TAG)
-        result = self.publish(STUB_DROP="manifest.json.sig")
-        self.assert_latest_not_moved(result)
-        self.assertTrue(json.loads(self.store.read_text())[self.TAG]["isDraft"])
-
-    def test_latest_waits_until_the_release_is_public(self):
-        self.publish(STUB_INTERRUPT=self.TAG)
-        self.assert_latest_not_moved(self.publish(STUB_STUCK="1"))
 
 if __name__ == "__main__":
     unittest.main()

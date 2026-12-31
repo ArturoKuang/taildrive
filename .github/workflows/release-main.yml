@@ -205,6 +205,30 @@ jobs:
             --manifest "${{ runner.temp }}/release-dist/server-manifest.json" \
             --output "${{ runner.temp }}/release-dist/server-manifest.json.sig"
 
+      - name: Check that nothing blocks this release
+        # Runs before anything is replaced or published.
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set +x
+          # Drafts are listed only for tokens with push access (contents: write).
+          drafts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+              --jq '.[] | select(.draft) | .tag_name') || {
+            echo "::error::Releases could not be listed to look for drafts. Nothing was changed."
+            exit 1
+          }
+          for tag in "$TAG" main-latest; do
+            if printf '%s\n' "$drafts" | grep -qxF "$tag"; then
+              echo "::error::A draft release for $tag exists. Nothing was changed. Look at that" \
+                "draft on the releases page, delete it by hand, then re-run this job."
+              exit 1
+            fi
+          done
+          /usr/bin/python3 scripts/release-restart-server.py \
+            --preflight --env-file "$HOME/.taildrive/taildrive.env"
+
       - name: Auto-update TailDrive server and publish local releases on macmini-ci
         timeout-minutes: 10
         env:
@@ -259,7 +283,15 @@ jobs:
             rm -rf "${web_dir}.bak.$$"
           fi
 
-          # 2. Publish artifacts + signed server manifest into ~/.taildrive/releases/
+          # Restart server BEFORE publishing the new manifest pointer so clients never
+          # pull a newer client release before the matching server is running.
+          # A failure here (server not restarted, or not healthy on this version) stops the
+          # step, so neither the server manifest below nor the GitHub release is published.
+          /usr/bin/python3 scripts/release-restart-server.py \
+            --version "$VERSION" --env-file "$env_file" --releases-dir "$releases_dir" \
+            --thumb-replaced "$thumb_replaced" --web-replaced "$web_replaced"
+
+          # 2. Only now add the downloads and signed manifest to ~/.taildrive/releases/
           mkdir -p "$releases_dir/artifacts"
           for file in \
             "$RELEASE_DIR/TailDrive-macos-arm64-${SHORT_SHA}.zip" \
@@ -272,14 +304,6 @@ jobs:
               mv "$releases_dir/artifacts/.${base}.new.$$" "$releases_dir/artifacts/${base}"
             fi
           done
-
-          # Restart server BEFORE publishing the new manifest pointer so clients never
-          # pull a newer client release before the matching server is running.
-          # A failure here (server not restarted, or not healthy on this version) stops the
-          # step, so neither the server manifest below nor the GitHub release is published.
-          /usr/bin/python3 scripts/release-restart-server.py \
-            --version "$VERSION" --env-file "$env_file" --releases-dir "$releases_dir" \
-            --thumb-replaced "$thumb_replaced" --web-replaced "$web_replaced"
 
           # Atomically publish the signed server manifest pointer.
           cp "$RELEASE_DIR/server-manifest.json.sig" "$releases_dir/.manifest.json.sig.new.$$"
@@ -324,36 +348,6 @@ jobs:
             fi
           done
 
-          # A `gh release create` killed during upload leaves a draft, which a re-run uploads
-          # into but never publishes. Publish a draft only if it is this tag's release with
-          # every expected file (and targets the commit, when one is given), then confirm it.
-          release_state() {  # tag commit-or-empty file...
-            gh release view "$1" --json tagName,targetCommitish,isDraft,assets |
-              /usr/bin/python3 -c '
-          import json, sys
-          tag, commit, *files = sys.argv[1:]
-          release = json.load(sys.stdin)
-          uploaded = {a["name"] for a in release["assets"] if a["state"] == "uploaded"}
-          if release["tagName"] != tag or not set(files) <= uploaded:
-              sys.exit(f"::error::Release {tag} does not have all expected files.")
-          if release["isDraft"] and commit and release["targetCommitish"] != commit:
-              sys.exit(f"::error::Draft release {tag} targets another commit.")
-          print("draft" if release["isDraft"] else "public")
-          ' "$@"
-          }
-          ensure_public() {
-            local state
-            state=$(release_state "$@")
-            if [ "$state" = draft ]; then
-              gh release edit "$1" --draft=false
-              state=$(release_state "$@")
-            fi
-            if [ "$state" != public ]; then
-              echo "::error::Release $1 is not public."
-              exit 1
-            fi
-          }
-
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${assets[@]}" --clobber
           else
@@ -362,8 +356,6 @@ jobs:
               --title "TailDrive ${VERSION}" \
               --notes "$NOTES"
           fi
-
-          ensure_public "$TAG" "$GITHUB_SHA" "${assets[@]##*/}"
 
           # Atomically update the rolling main-latest pointer AFTER immutable assets exist.
           git tag -f main-latest "$GITHUB_SHA"
@@ -383,9 +375,6 @@ jobs:
               --title "TailDrive main (latest: ${VERSION})" \
               --notes "$NOTES"
           fi
-
-          # No commit check: the main-latest tag was just moved to this commit.
-          ensure_public main-latest "" manifest.json manifest.json.sig
 
           # Retain the 10 most recent immutable main-<N> releases for rollback.
           old_tags=$(gh release list --limit 50 --json tagName --jq '.[].tagName' \
