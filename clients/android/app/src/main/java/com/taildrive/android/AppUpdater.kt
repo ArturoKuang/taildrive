@@ -542,6 +542,7 @@ internal class AppUpdateController(
     private var permissionPromptOpen = false
     private var initialized = false
     private var failedAutoChecks = 0
+    private var missedBuildChecks = 0
     private var lastAutoCheckFailureAtMs = 0L
 
     /** Runs the automatic checks: at start, when the network changes and when the server has a newer build. */
@@ -639,14 +640,19 @@ internal class AppUpdateController(
     }
 
     fun onServerLatestBuild(remoteBuildNumber: Long?, connection: Connection?, network: NetworkState) {
-        announcedServerBuild = remoteBuildNumber ?: return
+        if (remoteBuildNumber == null) return
+        if (remoteBuildNumber != announcedServerBuild) missedBuildChecks = 0
+        announcedServerBuild = remoteBuildNumber
         if (initialized && isServerBuildDue(mutable.value)) {
             checkForUpdates(manual = false, connection = connection, network = network)
         }
     }
 
-    // Stays due until a check succeeds, so an announcement made while offline or busy is retried.
-    private fun isServerBuildDue(current: UpdateState) = shouldCheckForServerBuild(
+    // Stays due until a check finds the build. GitHub can lag behind the server's announcement,
+    // so every check that misses it makes the next one wait longer.
+    private fun isServerBuildDue(current: UpdateState) = (
+        missedBuildChecks == 0 || clockMs() - prefs.lastCheckedAtMs !in 0L until retryWaitMs(missedBuildChecks)
+        ) && shouldCheckForServerBuild(
         current.autoCheckEnabled,
         current.currentBuild,
         announcedServerBuild,
@@ -663,7 +669,7 @@ internal class AppUpdateController(
         // A newer release that was out of reach is worth another look sooner, downloaded or not.
         val newerIsOut = current.unreachableNewer != null ||
             (current.availableRelease == null && current.newestSeen != null)
-        val interval = if (newerIsOut) FAILED_CHECK_BACKOFF_MS else UPDATE_CHECK_INTERVAL_MS
+        val interval = if (newerIsOut) retryWaitMs(missedBuildChecks) else UPDATE_CHECK_INTERVAL_MS
         val scheduled = (!downloaded || newerIsOut) && shouldRunScheduledAutoCheck(
             current.autoCheckEnabled, current.currentBuild, prefs.lastCheckedAtMs, clockMs(), interval,
         )
@@ -673,10 +679,11 @@ internal class AppUpdateController(
 
     private fun isBackingOff(): Boolean {
         if (failedAutoChecks == 0) return false
-        val waitMs = (FAILED_CHECK_BACKOFF_MS shl (failedAutoChecks - 1).coerceAtMost(4))
-            .coerceAtMost(UPDATE_CHECK_INTERVAL_MS)
-        return clockMs() - lastAutoCheckFailureAtMs in 0L until waitMs
+        return clockMs() - lastAutoCheckFailureAtMs in 0L until retryWaitMs(failedAutoChecks)
     }
+
+    private fun retryWaitMs(attempts: Int): Long =
+        (FAILED_CHECK_BACKOFF_MS shl (attempts - 1).coerceIn(0, 4)).coerceAtMost(UPDATE_CHECK_INTERVAL_MS)
 
     fun checkForUpdates(manual: Boolean, connection: Connection?, network: NetworkState) {
         val current = mutable.value
@@ -703,7 +710,6 @@ internal class AppUpdateController(
             }
             // A download may start while a silent check runs; never overwrite it.
             val startPhase = mutable.value.phase
-            val serverBuild = announcedServerBuild ?: 0L
             try {
                 // Only query the TailDrive server origin when Tailscale VPN is active so
                 // non-Tailnet networks fall back to GitHub immediately without waiting on timeouts.
@@ -718,7 +724,18 @@ internal class AppUpdateController(
                 }
                 prefs.lastCheckedAtMs = clockMs()
                 failedAutoChecks = 0
-                lastObservedServerBuild = maxOf(lastObservedServerBuild, serverBuild)
+                val foundBuild = when (outcome) {
+                    is UpdateCheckOutcome.UpToDate -> outcome.current.buildNumber
+                    is UpdateCheckOutcome.Available -> outcome.release.buildNumber
+                }
+                lastObservedServerBuild = maxOf(lastObservedServerBuild, foundBuild)
+                val expectedBuild = maxOf(announcedServerBuild ?: 0L, mutable.value.newestSeen?.buildNumber ?: 0L)
+                missedBuildChecks = when {
+                    foundBuild >= expectedBuild -> 0
+                    // Tapping repeatedly must not stretch the wait for automatic checks.
+                    manual -> missedBuildChecks.coerceAtLeast(1)
+                    else -> missedBuildChecks + 1
+                }
                 when (outcome) {
                     is UpdateCheckOutcome.UpToDate -> {
                         // GitHub is published after the server, so it may not know a newer release yet.

@@ -590,6 +590,48 @@ class AppUpdateControllerTest {
         assertNull(prefs.newestSeen)
     }
 
+    // An announced build stays pending until a check finds it.
+
+    @Test fun announcedBuildIsLookedForUntilGithubHasIt() = harness {
+        prefs.lastCheckedAtMs = now
+        start()
+        checkHandler = { UpdateCheckOutcome.UpToDate(prodBuild) }
+        controller.onServerLatestBuild(50L, home, NetworkState.Connected)
+        assertEquals(1, checks)
+        // Neither resuming, nor hearing the same announcement again, polls GitHub.
+        repeat(5) { controller.maybeAutoCheck(home, NetworkState.Connected) }
+        controller.onServerLatestBuild(50L, home, NetworkState.Connected)
+        assertEquals(1, checks)
+        now += FAILED_CHECK_BACKOFF_MS
+        repeat(5) { controller.maybeAutoCheck(home, NetworkState.Connected) }
+        assertEquals(2, checks)
+        now += FAILED_CHECK_BACKOFF_MS
+        controller.maybeAutoCheck(home, NetworkState.Connected)
+        assertEquals("the wait doubles", 2, checks)
+        // An older release in between does not count as the announced one.
+        now += FAILED_CHECK_BACKOFF_MS
+        checkHandler = { available(fromGithub) }
+        controller.maybeAutoCheck(home, NetworkState.Connected)
+        assertEquals(UpdatePhase.Available(fromGithub), phase)
+        now += 4 * FAILED_CHECK_BACKOFF_MS
+        checkHandler = { available(newer) }
+        controller.maybeAutoCheck(home, NetworkState.Connected)
+        assertEquals(UpdatePhase.Available(newer), phase)
+        assertEquals(4, checks)
+        now += UPDATE_CHECK_INTERVAL_MS - 1
+        controller.maybeAutoCheck(home, NetworkState.Connected)
+        assertEquals("found, so the normal interval applies", 4, checks)
+    }
+
+    @Test fun aNewerAnnouncementIsCheckedAtOnce() = harness {
+        prefs.lastCheckedAtMs = now
+        start()
+        checkHandler = { UpdateCheckOutcome.UpToDate(prodBuild) }
+        controller.onServerLatestBuild(49L, home, NetworkState.Connected)
+        controller.onServerLatestBuild(50L, home, NetworkState.Connected)
+        assertEquals(2, checks)
+    }
+
     private fun release(build: Long, url: String) = AppUpdateRelease(
         version = "0.1.0-main.$build",
         channel = "main",
