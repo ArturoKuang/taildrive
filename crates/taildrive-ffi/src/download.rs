@@ -1,6 +1,4 @@
 use std::{
-    collections::BTreeMap,
-    io,
     path::Path,
     sync::{
         Arc,
@@ -21,6 +19,8 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
 };
 
+#[cfg(unix)]
+use crate::stripes::{Stripe, hash_stripes, write_stripes};
 use crate::{
     FfiError,
     control::StopSignal,
@@ -31,9 +31,6 @@ const DOWNLOAD_WRITE_BUF: usize = 1024 * 1024;
 /// Speculative first-stripe size: files <= 2 MiB finish in 1 RTT with ZERO HEAD request,
 /// while files > 2 MiB launch parallel workers immediately from the 206 response headers.
 const FIRST_STRIPE_BYTES: u64 = 2 * 1024 * 1024;
-/// Maximum in-RAM out-of-order bytes held by the ordered streaming hasher before spilling
-/// late-ordered stripes to disk read-back (strictly bounds peak RAM on straggler paths).
-const MAX_HASHER_BUFFER_BYTES: usize = 32 * 1024 * 1024;
 
 pub(crate) async fn download(
     client: &TailDriveClient,
@@ -230,12 +227,6 @@ fn stripe_plan(total: u64, first_end: u64) -> (Vec<(u64, u64)>, usize) {
     (stripes, workers)
 }
 
-#[cfg(unix)]
-enum HashSlice {
-    Mem(Bytes),
-    OnDisk { offset: u64, len: usize },
-}
-
 struct DownloadState {
     total: AtomicU64,
     received: AtomicU64,
@@ -309,8 +300,26 @@ async fn download_parallel_striped(
     std_file
         .set_len(meta.size)
         .map_err(|e| ParallelOutcome::Error(e.into()))?;
-    let shared_file = Arc::new(std_file);
+    let file = Arc::new(std_file);
+    fetch_stripes(client, remote, file, first_stripe, meta, permits, state).await?;
+    report(state.observer.as_deref(), meta.size, meta.size).map_err(ParallelOutcome::Error)?;
+    temp_path
+        .persist(dest)
+        .map_err(|error| ParallelOutcome::Error(error.error.into()))?;
+    Ok(())
+}
 
+/// Fills `shared_file` with verified content.
+#[cfg(unix)]
+async fn fetch_stripes(
+    client: &TailDriveClient,
+    remote: &str,
+    shared_file: Arc<std::fs::File>,
+    first_stripe: (Response, OwnedSemaphorePermit),
+    meta: &ParallelMeta,
+    permits: &Arc<Semaphore>,
+    state: &Arc<DownloadState>,
+) -> Result<(), ParallelOutcome> {
     let (stripes, worker_count) = stripe_plan(meta.size, meta.first_end);
     let total_stripes = stripes.len();
     let stripes = Arc::new(stripes);
@@ -321,75 +330,19 @@ async fn download_parallel_striped(
     // HTTP workers never wait on disk `pwrite` before fetching the next stripe; a single
     // blocking writer writes stripes via `write_at` and hands the L3-hot `Bytes` directly to
     // the ordered SHA-256 hasher (spilling to disk read-back only if out-of-order RAM > 32 MiB).
-    let (write_tx, mut write_rx) =
-        tokio::sync::mpsc::channel::<(usize, u64, Bytes)>(worker_count.clamp(2, 4));
-    let (hash_tx, hash_rx) = std_mpsc::channel::<(usize, u64, Bytes)>();
+    let (write_tx, write_rx) = tokio::sync::mpsc::channel::<Stripe>(worker_count.clamp(2, 4));
+    let (hash_tx, hash_rx) = std_mpsc::channel::<Stripe>();
 
     let writer_file = shared_file.clone();
-    let writer_handle = tokio::task::spawn_blocking(move || -> io::Result<()> {
-        use std::os::unix::fs::FileExt;
-
-        while let Some((idx, start, bytes)) = write_rx.blocking_recv() {
-            let mut written = 0usize;
-            while written < bytes.len() {
-                let n = writer_file.write_at(&bytes[written..], start + written as u64)?;
-                if n == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "failed to write download stripe",
-                    ));
-                }
-                written += n;
-            }
-            // Send after `write_at` completes so any spill-to-disk fallback always sees valid bytes.
-            let _ = hash_tx.send((idx, start, bytes));
-        }
-        Ok(())
+    let writer_state = state.clone();
+    // A failed write ends the download. The workers stop without an error of their own, so the
+    // writer's is the one reported.
+    let writer_handle = tokio::task::spawn_blocking(move || {
+        write_stripes(&writer_file, write_rx, hash_tx).inspect_err(|_| writer_state.stop.abort())
     });
 
     let hash_file = shared_file.clone();
-    let hasher_handle = tokio::task::spawn_blocking(move || -> io::Result<(usize, String)> {
-        let mut hasher = Sha256Hasher::new();
-        let mut expected_idx = 0usize;
-        let mut pending: BTreeMap<usize, HashSlice> = BTreeMap::new();
-        let mut buffered_bytes = 0usize;
-        let mut spill_buf = Vec::new();
-
-        while let Ok((idx, offset, bytes)) = hash_rx.recv() {
-            if idx == expected_idx {
-                hasher.update(&bytes);
-                expected_idx += 1;
-                while let Some(entry) = pending.remove(&expected_idx) {
-                    match entry {
-                        HashSlice::Mem(b) => {
-                            buffered_bytes = buffered_bytes.saturating_sub(b.len());
-                            hasher.update(&b);
-                        }
-                        HashSlice::OnDisk { offset, len } => {
-                            if spill_buf.len() < len {
-                                spill_buf.resize(len, 0);
-                            }
-                            read_exact_at(&hash_file, &mut spill_buf[..len], offset)?;
-                            hasher.update(&spill_buf[..len]);
-                        }
-                    }
-                    expected_idx += 1;
-                }
-            } else if buffered_bytes + bytes.len() <= MAX_HASHER_BUFFER_BYTES {
-                buffered_bytes += bytes.len();
-                pending.insert(idx, HashSlice::Mem(bytes));
-            } else {
-                pending.insert(
-                    idx,
-                    HashSlice::OnDisk {
-                        offset,
-                        len: bytes.len(),
-                    },
-                );
-            }
-        }
-        Ok((expected_idx, hasher.finish()))
-    });
+    let hasher_handle = tokio::task::spawn_blocking(move || hash_stripes(&hash_file, hash_rx));
 
     let mut handles = Vec::with_capacity(worker_count);
     let mut initial = Some(first_stripe);
@@ -413,8 +366,7 @@ async fn download_parallel_striped(
                 drop(first_permit);
                 let Some(bytes) = res.inspect_err(|_| state.stop.abort())?.flatten() else { return Ok(()); };
                 if write_tx.send((0, start, bytes)).await.is_err() {
-                    state.stop.abort();
-                    return Err(FfiError::Io { message: "download disk writer closed".into() });
+                    return Ok(());
                 }
             }
 
@@ -431,8 +383,7 @@ async fn download_parallel_striped(
                 drop(stripe_permit);
                 let Some(bytes) = res.inspect_err(|_| state.stop.abort())?.flatten() else { return Ok(()); };
                 if write_tx.send((idx, start, bytes)).await.is_err() {
-                    state.stop.abort();
-                    return Err(FfiError::Io { message: "download disk writer closed".into() });
+                    return Ok(());
                 }
             }
         }));
@@ -488,11 +439,6 @@ async fn download_parallel_striped(
             message: "download SHA-256 does not match the server checksum".into(),
         }));
     }
-    drop(shared_file);
-    report(state.observer.as_deref(), meta.size, meta.size).map_err(ParallelOutcome::Error)?;
-    temp_path
-        .persist(dest)
-        .map_err(|error| ParallelOutcome::Error(error.error.into()))?;
     Ok(())
 }
 
@@ -567,25 +513,6 @@ async fn drain_stripe(
         return Err(FfiError::Integrity { message: "partial download stripe length mismatch".into() });
     }
     Ok(buf.freeze())
-}
-
-#[cfg(unix)]
-fn read_exact_at(file: &std::fs::File, buf: &mut [u8], mut offset: u64) -> io::Result<()> {
-    use std::os::unix::fs::FileExt;
-
-    let mut filled = 0usize;
-    while filled < buf.len() {
-        let n = file.read_at(&mut buf[filled..], offset)?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "unexpected EOF while hashing spilled download stripe",
-            ));
-        }
-        filled += n;
-        offset += n as u64;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -812,5 +739,41 @@ mod tests {
             .unwrap();
         assert!(truncated_once.load(Ordering::SeqCst));
         assert_eq!(std::fs::read(&dest).unwrap(), *payload);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failed_write_is_reported_with_its_own_error() {
+        let payload = Arc::new(vec![7_u8; 32 * 1024 * 1024]);
+        let (base, _) = spawn_range_server(payload.clone(), None).await;
+        let client = TailDriveClient::new(&base, None).unwrap();
+        let first = client
+            .download("big.bin", Some("bytes=0-2097151"))
+            .await
+            .unwrap();
+        let meta = ParallelMeta {
+            size: payload.len() as u64,
+            first_end: FIRST_STRIPE_BYTES,
+            etag: header_non_empty(&first, "etag").unwrap(),
+            sha256: sha256_hex(payload.as_slice()),
+        };
+        let permits = Arc::new(Semaphore::new(8));
+        let permit = permits.clone().acquire_owned().await.unwrap();
+        let state = Arc::new(DownloadState::new(None));
+
+        // Opened for reading only, so that every write fails.
+        let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        let file = Arc::new(std::fs::File::open(&path).unwrap());
+        let expected = std::io::Write::write(&mut &*file, b"x")
+            .unwrap_err()
+            .to_string();
+
+        let first = (first, permit);
+        let result = fetch_stripes(&client, "big.bin", file, first, &meta, &permits, &state).await;
+        let Err(ParallelOutcome::Error(FfiError::Io { message })) = result else {
+            panic!("the write failure was not reported");
+        };
+        assert_eq!(message, expected);
+        assert_eq!(permits.available_permits(), 8);
     }
 }
