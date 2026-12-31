@@ -122,12 +122,17 @@
         {
           "config": "formal/tla/TailDriveSync3Way_CanaryConflictOrder.cfg",
           "expected_invariant": "ConflictMoveIsNotADelete"
+        },
+        {
+          "config": "formal/tla/TailDriveSync3Way_CanaryLostAnswer.cfg",
+          "expected_invariant": "NoResurrectionOfCleanDelete"
         }
       ],
       "covered_files": [
         "crates/taildrive-ffi/src/sync.rs",
         "clients/android/app/src/main/java/com/taildrive/android/ThreeWaySyncPlanner.kt",
         "clients/android/app/src/main/java/com/taildrive/android/OfflineSyncEngine.kt",
+        "clients/android/app/src/main/java/com/taildrive/android/UnconfirmedUploads.kt",
         "clients/macos/Sources/TailDriveSyncKit/SyncWorker.swift",
         "clients/macos/Sources/TailDriveSyncKit/LocalMirror.swift"
       ],
@@ -168,7 +173,7 @@
         },
         {
           "name": "NoResurrectionOfCleanDelete",
-          "summary": "A file cleanly deleted on one side while unchanged on the other is never planned for Upload/Download and remains absent on both sides once converged.",
+          "summary": "A file cleanly deleted on one side while unchanged on the other is never planned for Upload/Download and remains absent on both sides once converged. That includes a file this client uploaded without learning that the server saved it, if the client remembers what it sent.",
           "harm": "Zombie files reappearing after users delete them on one device."
         },
         {
@@ -201,7 +206,8 @@
       },
       "non_goals": [
         "POSIX symlink traversal rejection, .DS_Store filtering, and APFS mtime/inode hash-cache invalidation.",
-        "How Android decides that a missing file is no proof of a delete (folder marks, unreadable or refused items, names that differ only by case). StartSync models the result. RemoteDeleteEvidenceTest.kt covers the decision.",
+        "How Android decides that a missing file is no proof of a delete (folder marks, unreadable or refused items, names that differ only by case, files that moved to another storage). StartSync models the result. RemoteDeleteEvidenceTest.kt, MirrorRootChangeTest.kt and SharedPlaceTest.kt cover the decision.",
+        "An upload without an answer that the server saves only while the next sync replaces it. CancelledUploadTest.kt covers it.",
         "Network transport retries, per-path SyncControl pause/block UI state, and streaming download progress callbacks.",
         "Clients that send no precondition: older app versions, and deletes a user confirms in an app. The server still applies those unconditionally."
       ]
