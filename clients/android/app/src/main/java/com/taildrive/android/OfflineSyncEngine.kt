@@ -282,7 +282,7 @@ internal class OfflineSyncEngine(
         offline.requireMirror(accountKey, mirrorRoot)
         val localRootDir = offline.resolveMirrorPath(mirrorRoot, normalizedFolder)
         offline.followCaseChanges(accountKey, normalizedFolder, mirrorRoot, remoteItems.keys.toSet())
-        val index = offline.load(accountKey)
+        val known = offline.load(accountKey)
         val identity = offline.identifyFolder(accountKey, normalizedFolder, mirrorRoot)
         val paths = offline.mirrorPaths(accountKey, mirrorRoot, normalizedFolder, remoteItems.keys.toSet())
         val scan = if (Files.notExists(localRootDir.toPath())) {
@@ -313,6 +313,7 @@ internal class OfflineSyncEngine(
         }
         val localItems = ConcurrentHashMap(scan.entries.filterKeys { !scan.isUncertain(it) })
         remoteItems.keys.removeAll(scan::isUncertain)
+        val index = known.withArrivedUploads(remoteItems)
 
         // A remote delete needs evidence that the user removed the item. Without it, forget the item
         // was ever synced, so it is restored from the server. That is the case when
@@ -372,7 +373,7 @@ internal class OfflineSyncEngine(
         fun isGone(path: String) = isBelow(path) && path !in presentPaths && !scan.isUncertain(path)
         val updated = offline.updateIndex(accountKey, mirrorRoot) { current ->
             val nextEntries = LinkedHashMap(current.entries)
-            val nextSyncedFiles = LinkedHashMap(current.syncedFiles)
+            val nextSyncedFiles = LinkedHashMap(current.withArrivedUploads(remoteItems).syncedFiles)
             val nextSyncedFolders = LinkedHashSet(current.syncedFolders)
 
             // Prune stale baseline entries under this folder that exist nowhere.
@@ -419,11 +420,13 @@ internal class OfflineSyncEngine(
                 // A file may have moved here after the scan saw it in its old place. The next pass tells.
                 unsyncable = current.unsyncable.filterNot { it.startsWith(prefix) }.toSet() +
                     scan.unsyncable.filter { it in current.unsyncable || it in previous?.unsyncable.orEmpty() },
+                // The listing has settled these. An upload that is planned below remembers its own.
+                unconfirmedUploads = current.unconfirmedUploads.filterKeys { !isBelow(it) || scan.isUncertain(it) },
             )
         }
         // Only now, because a mark vouches for the baseline that was just saved. Before the baseline
         // changes further, mark the folder again, so a copy made until now counts as an older one.
-        if (identity != MirrorIdentity.Same || actions.isNotEmpty() || updated.syncedFiles != index.syncedFiles) {
+        if (identity != MirrorIdentity.Same || actions.isNotEmpty() || updated.syncedFiles != known.syncedFiles) {
             if (folderChanged()) return@withContext scanAgain
             offline.markFolder(accountKey, normalizedFolder, mirrorRoot)
         }
@@ -592,6 +595,11 @@ internal class OfflineSyncEngine(
 
         // Wave B: full-duplex parallel uploads AND downloads.
         val checkpoint = DownloadCheckpoint(accountKey, mirrorRoot)
+        val planned = uploadActions.mapNotNull { localItems[it.path] }.associate { local ->
+            local.path to known.unconfirmedUploads[local.path].orEmpty() + listOfNotNull(local.sha256)
+        }
+        offline.updateIndex(accountKey, mirrorRoot) { it.copy(unconfirmedUploads = it.unconfirmedUploads + planned) }
+        val unanswered = ConcurrentHashMap.newKeySet<String>()
         try { coroutineScope {
             val uploadJobs = uploadActions.map { action ->
                 async(Dispatchers.IO) {
@@ -623,6 +631,7 @@ internal class OfflineSyncEngine(
                             val mime = LocalMirrorAccess.inferMimeType(local.file.name, existingRemote?.mime)
                                 .takeUnless { it == "*/*" }
                             val digest = Digest(local.size, checkNotNull(local.sha256))
+                            unanswered += path
                             val result = repository.upload(
                                 path = path,
                                 source = UploadSource(local.file, digest, mime),
@@ -662,6 +671,7 @@ internal class OfflineSyncEngine(
                             throw cancelled
                         } catch (failure: DriveFailure) {
                             quotaBox.release(growth)
+                            if (!failure.retryable) unanswered -= path
                             if (failure.isLostRace) {
                                 runCatching {
                                     val winner = repository.find(path)
@@ -671,6 +681,13 @@ internal class OfflineSyncEngine(
                                         skip(path, "Another device is still uploading this file.")
                                     } else if (winner == null || winner.sha256.equals(local.sha256, ignoreCase = true)) {
                                         // Deleted, or the same content. The next pass uploads or records it.
+                                        unavailable += path
+                                        needsFollowUp.set(true)
+                                    } else if (known.isOwnUpload(winner)) {
+                                        // An earlier upload arrived only now. The next pass replaces it.
+                                        offline.updateIndex(accountKey, mirrorRoot) { current ->
+                                            current.copy(syncedFiles = current.syncedFiles + (path to winner.asBaseline()))
+                                        }
                                         unavailable += path
                                         needsFollowUp.set(true)
                                     } else if (validateLocalUnchanged(local)) {
@@ -770,6 +787,11 @@ internal class OfflineSyncEngine(
             (uploadJobs + downloadJobs).awaitAll()
         } } finally {
             checkpoint.flush()
+            offline.updateIndex(accountKey, mirrorRoot) { current ->
+                current.copy(
+                    unconfirmedUploads = current.unconfirmedUploads.filterKeys { it !in planned || it in unanswered },
+                )
+            }
         }
 
         // A renamed file whose new name did not reach the server yet. Until it does, the old one is the
@@ -951,6 +973,7 @@ internal class OfflineSyncEngine(
         }
 
         suspend fun uploadOrKeepBoth(path: String, localFile: File, liveSha: String, remote: DriveItem?) {
+            val known = offline.load(accountKey)
             try {
                 uploadStandalone(accountKey, repository, mirrorRoot, path, localFile, liveSha, remote, quotaBox)
                 uploaded++
@@ -961,6 +984,10 @@ internal class OfflineSyncEngine(
                 if (winner?.sha256 == null || winner.etag == remote?.etag) throw failure
                 if (winner.sha256.equals(liveSha, ignoreCase = true)) {
                     recordSyncedFile(accountKey, mirrorRoot, winner, localFile, liveSha)
+                } else if (known.isOwnUpload(winner)) {
+                    // An earlier upload arrived only now.
+                    uploadStandalone(accountKey, repository, mirrorRoot, path, localFile, liveSha, winner, quotaBox)
+                    uploaded++
                 } else {
                     keepBoth(path, localFile, liveSha, winner)
                 }
@@ -986,7 +1013,7 @@ internal class OfflineSyncEngine(
         val changed = mutableListOf<String>()
         suspend fun syncFile(path: String, lastTry: Boolean) {
             offline.requireMirror(accountKey, mirrorRoot)
-            val index = offline.load(accountKey)
+            val index = offline.load(accountKey).withArrivedUploads(remoteByPath)
             val baseline = index.syncedFiles[path]
             val remote = remoteByPath[path]?.takeUnless { it.isFolder }
             val localFile = offline.resolveMirrorPath(mirrorRoot, path)
@@ -1120,6 +1147,9 @@ internal class OfflineSyncEngine(
         try {
             if (existingRemote == null) ensureRemoteParents(repository, path)
             val mime = LocalMirrorAccess.inferMimeType(localFile.name, existingRemote?.mime).takeUnless { it == "*/*" }
+            offline.updateIndex(accountKey, mirrorRoot) {
+                it.copy(unconfirmedUploads = it.unconfirmedUploads + (path to it.unconfirmedUploads[path].orEmpty() + liveSha))
+            }
             val result = repository.upload(
                 path = path,
                 source = UploadSource(localFile, Digest(localFile.length(), liveSha), mime),
@@ -1130,6 +1160,9 @@ internal class OfflineSyncEngine(
             recordSyncedFile(accountKey, mirrorRoot, result.item, localFile, result.item.sha256 ?: liveSha)
         } catch (failure: Throwable) {
             quotaBox.release(growth)
+            if (failure is DriveFailure && !failure.retryable) {
+                offline.updateIndex(accountKey, mirrorRoot) { it.copy(unconfirmedUploads = it.unconfirmedUploads - path) }
+            }
             throw failure
         }
     }

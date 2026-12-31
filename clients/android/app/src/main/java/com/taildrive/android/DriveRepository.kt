@@ -187,6 +187,9 @@ internal interface TailDriveRepository {
      *
      * If the file changes meanwhile, this either fails with [DriveFailure.isSourceChanged] or returns
      * the item for the newer content that was stored. It never tries again with the old [source].
+     *
+     * An upload cancelled at the last moment may still succeed and return, so record the result
+     * without suspending first. After any other end without an answer, the file may be there or not.
      */
     suspend fun upload(
         path: String,

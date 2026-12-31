@@ -160,7 +160,7 @@ internal class ConnectionSessions<T : AutoCloseable>(private val open: (Connecti
 internal class FfiClientCache(private val context: Context) {
     private val loadLock = Any()
     @Volatile private var loaded = false
-    private val sessions = ConnectionSessions<TailDriveFfiClient> { connection ->
+    val sessions = ConnectionSessions<TailDriveFfiClient> { connection ->
         ensureLoaded()
         TailDriveFfiClient(connection.url, connection.token)
     }
@@ -181,9 +181,6 @@ internal class FfiClientCache(private val context: Context) {
             }
         }
     }
-
-    fun <T> withClient(connection: Connection, action: TailDriveFfiClient.() -> T): T =
-        sessions.withSession(connection) { client -> client.action() }
 
     private fun nativeLibraryFailure(failure: Throwable) = DriveFailure(
         "ERR_NATIVE",

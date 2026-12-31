@@ -91,6 +91,8 @@ internal data class OfflineIndex(
     val localNames: Set<String> = emptySet(),
     /** Folders that lost their files on the phone and got them back. Listed until the user has seen it. */
     val restoredFolders: Set<String> = emptySet(),
+    /** SHA-256 of uploads by path that may have arrived without this phone knowing, see [isOwnUpload]. */
+    val unconfirmedUploads: Map<String, Set<String>> = emptyMap(),
 ) {
     val totalBytes: Long get() = entries.values.sumOf { it.item.sizeBytes.coerceAtLeast(0L) }
     val hasPinnedTargets: Boolean get() = pinnedFolders.isNotEmpty() || pinnedFiles.isNotEmpty()
@@ -290,7 +292,7 @@ internal class OfflineStore(
     fun updateIndex(accountKey: String, transform: (OfflineIndex) -> OfflineIndex): OfflineIndex {
         synchronized(lock) {
             val current = load(accountKey)
-            val next = transform(current)
+            val next = transform(current).withoutSettledUploads(current)
             if (next != current) {
                 writeManifest(accountKey, next)
                 mutable.value = mutable.value + (accountKey to next)
@@ -522,6 +524,7 @@ internal class OfflineStore(
                     !it.startsWith(prefix) ||
                         !replaced && runCatching { resolveMirrorPath(root, it).isFile }.getOrDefault(false)
                 },
+                unconfirmedUploads = current.unconfirmedUploads.filterKeys { !it.startsWith(prefix) },
             )
         }
     }
@@ -663,6 +666,7 @@ internal class OfflineStore(
                 mirrorMarks = emptyMap(),
                 localNames = nextLocalNames,
                 pinnedFiles = nextPinnedFiles,
+                unconfirmedUploads = emptyMap(),
             )
             writeManifest(accountKey, next)
             mutable.value = mutable.value + (accountKey to next)
@@ -695,6 +699,7 @@ internal class OfflineStore(
                 entries = remaining,
                 pinnedFiles = current.pinnedFiles - path,
                 syncedFiles = current.syncedFiles - path,
+                unconfirmedUploads = current.unconfirmedUploads - path,
             )
             writeManifest(accountKey, next)
             mutable.value = mutable.value + (accountKey to next)
@@ -732,6 +737,7 @@ internal class OfflineStore(
                 unsyncable = current.unsyncable.filterNot { it.startsWith(prefix) }.toSet(),
                 localNames = current.localNames.filterNot { it.startsWith(prefix) }.toSet(),
                 restoredFolders = current.restoredFolders - folderPath,
+                unconfirmedUploads = current.unconfirmedUploads.filterKeys { !it.startsWith(prefix) },
             )
             writeManifest(accountKey, next)
             mutable.value = mutable.value + (accountKey to next)

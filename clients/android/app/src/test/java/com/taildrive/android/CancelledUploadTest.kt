@@ -1,0 +1,318 @@
+package com.taildrive.android
+
+import com.taildrive.android.OfflineMirrorAndSyncTest.InMemoryTailDriveRepository
+import com.taildrive.ffi.DeleteResponse
+import com.taildrive.ffi.FfiException
+import com.taildrive.ffi.FileItem
+import com.taildrive.ffi.FileType
+import com.taildrive.ffi.HealthResponse
+import com.taildrive.ffi.ListFilesResponse
+import com.taildrive.ffi.NoHandle
+import com.taildrive.ffi.QuotaInfo
+import com.taildrive.ffi.QuotaStatus
+import com.taildrive.ffi.SyncMode
+import com.taildrive.ffi.TailDriveFfiClient
+import com.taildrive.ffi.TransferObserver
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** The server may save an upload that the app has just cancelled. */
+class CancelledUploadTest : OfflineSyncTestCase() {
+    private val opened = mutableListOf<FakeNativeClient>()
+    private val connection = Connection.parse("http://100.64.0.1:8787", "token")
+    private val sessions = ConnectionSessions<TailDriveFfiClient> { FakeNativeClient(repo).also { opened += it } }
+    private val native get() = NativeTailDriveRepository(connection, sessions)
+    private val client get() = opened.single()
+
+    /** Cancels [action] while it uploads [path], and returns once it has ended. */
+    private suspend fun cancelDuringUpload(
+        path: String,
+        outcome: Outcome,
+        dispatcher: CoroutineDispatcher = Dispatchers.Default,
+        action: suspend () -> Unit,
+    ) {
+        native.health()
+        val sending = client.interruptUpload(path, outcome)
+        val job = CoroutineScope(dispatcher).launch { action() }
+        withTimeout(10_000) {
+            sending.await()
+            job.cancelAndJoin()
+        }
+        assertTrue(job.isCancelled)
+    }
+
+    private fun source(file: File) = UploadSource(file, file.digest(), "text/markdown")
+
+    @Test
+    fun aCancelledCallerStillGetsAnUploadThatWasSaved() = runBlocking {
+        val file = File(tempRoot, "a.md").apply { writeText("content") }
+        for (dispatcher in listOf(Dispatchers.Default, Dispatchers.IO, Dispatchers.Unconfined)) {
+            val path = "$dispatcher.md"
+            var result: UploadResult? = null
+            cancelDuringUpload(path, Outcome.Saved, dispatcher) { result = native.upload(path, source(file), {}) }
+            assertEquals("$dispatcher", repo.etag(path), result?.item?.etag)
+        }
+    }
+
+    @Test
+    fun aCancelledUploadThatWasNotSavedStaysCancelled() = runBlocking {
+        val file = File(tempRoot, "a.md").apply { writeText("content") }
+        var result: UploadResult? = null
+        cancelDuringUpload("a.md", Outcome.NotSaved) { result = native.upload("a.md", source(file), {}) }
+        assertNull(result)
+        assertFalse(repo.exists("a.md"))
+        // An upload that starts after the cancel never reaches the native client.
+        val job = CoroutineScope(Dispatchers.Default).launch {
+            cancel()
+            native.upload("late.md", source(file), {})
+        }
+        job.join()
+        assertEquals(listOf("a.md"), client.uploads)
+    }
+
+    private fun phone(path: String) = File(shared, path)
+
+    private fun conflictCopies() = shared.walk().filter { "conflict" in it.name }.toList()
+
+    private suspend fun seedPinnedNotes() {
+        seedNotes()
+        pin("Notes", native)
+    }
+
+    @Test
+    fun anUploadThatFinishedAfterTheCancelIsRecordedAtOnce() = runBlocking {
+        seedPinnedNotes()
+        phone("Notes/top.md").writeText("Top v2")
+        cancelDuringUpload("Notes/top.md", Outcome.Saved) { sync(native) }
+        val recorded = store.load("acct").syncedFiles.getValue("Notes/top.md")
+        assertEquals("Top v2", repo.readText("Notes/top.md"))
+        assertEquals(phone("Notes/top.md").digest().hex, recorded.sha256)
+        assertEquals(repo.etag("Notes/top.md"), recorded.etag)
+        assertEquals(emptyMap<String, Set<String>>(), store.load("acct").unconfirmedUploads)
+        assertEquals(OfflineSyncSummary(), sync(native))
+    }
+
+    @Test
+    fun anEditAfterACancelledUploadIsNoConflict() = runBlocking {
+        seedPinnedNotes()
+        for (outcome in Outcome.entries) {
+            for (path in listOf("Notes/top.md", "Notes/new $outcome.md")) {
+                phone(path).writeText("first $outcome")
+                cancelDuringUpload(path, outcome) { sync(native) }
+                phone(path).writeText("second $outcome")
+                // The app may have been killed in between.
+                store = openStore()
+                assertEquals("$path $outcome", OfflineSyncSummary(uploaded = 1), sync(native))
+                assertEquals("second $outcome", repo.readText(path))
+                assertEquals(OfflineSyncSummary(), sync(native))
+            }
+        }
+        assertEquals(emptyList<File>(), conflictCopies())
+        assertEquals("the client stayed open", 1, opened.size)
+    }
+
+    @Test
+    fun aFileDeletedAfterACancelledUploadStaysDeleted() = runBlocking {
+        seedPinnedNotes()
+        for (outcome in listOf(Outcome.Saved, Outcome.SavedButNotKnown)) {
+            for (path in listOf("Notes/Daily/1.md", "Notes/new.md")) {
+                repo.putFile("Notes/Daily/1.md", "Note 1")
+                sync(native)
+                phone(path).writeText("first $outcome")
+                cancelDuringUpload(path, outcome) { sync(native) }
+                assertTrue(phone(path).delete())
+                assertEquals("$path $outcome", 1, sync(native).deletedRemote)
+                assertFalse(repo.exists(path))
+                assertFalse(phone(path).exists())
+            }
+        }
+    }
+
+    @Test
+    fun anotherDevicesVersionAfterACancelledUploadIsStillKept() = runBlocking {
+        seedPinnedNotes()
+        phone("Notes/top.md").writeText("phone 1")
+        cancelDuringUpload("Notes/top.md", Outcome.SavedButNotKnown) { sync(native) }
+        repo.putFile("Notes/top.md", "mac")
+        phone("Notes/top.md").writeText("phone 2")
+        assertEquals(1, sync(native).conflicts)
+        assertEquals("mac", repo.readText("Notes/top.md"))
+        assertEquals("phone 2", conflictCopies().single().readText())
+
+        // It wrote what this phone had sent, but only after this phone had seen something else.
+        repo.putFile("Notes/top.md", "phone 1")
+        assertEquals(1, sync(native).downloaded)
+        assertEquals("phone 1", phone("Notes/top.md").readText())
+    }
+
+    @Test
+    fun anUploadThatArrivesDuringTheNextOneIsNoConflict() = runBlocking {
+        seedPinnedNotes()
+        for (path in listOf("Notes/top.md", "Notes/new.md")) {
+            phone(path).writeText("first")
+            cancelDuringUpload(path, Outcome.NotSaved) { sync(native) }
+            phone(path).writeText("second")
+            repo.onBeforeUpload = { repo.putFile(path, "first") }
+            assertEquals(OfflineSyncSummary(uploaded = 1), sync(native))
+            assertEquals("second", repo.readText(path))
+        }
+        assertEquals(emptyList<File>(), conflictCopies())
+    }
+
+    @Test
+    fun onlyUploadsWithoutAnAnswerAreRemembered() = runBlocking {
+        seedPinnedNotes()
+        // The server refuses the first file, and the second one is cancelled before the third starts.
+        for (name in listOf("1-refused", "2-cancelled", "3-waiting")) phone("Notes/$name.md").writeText(name)
+        repo.onBeforeUpload = { throw DriveFailure("ERR_FORBIDDEN", "Not allowed.", 403) }
+        cancelDuringUpload("Notes/2-cancelled.md", Outcome.NotSaved) {
+            OfflineSyncEngine(store, cacheDir, TransferCoordinator(maxUploads = 1)).syncAccount("acct", native)
+        }
+        assertEquals(setOf("Notes/2-cancelled.md"), store.load("acct").unconfirmedUploads.keys)
+
+        // So the same content from another device is not taken for an upload of this phone.
+        repo.putFile("Notes/1-refused.md", "1-refused")
+        repo.putFile("Notes/3-waiting.md", "3-waiting")
+        assertTrue(phone("Notes/1-refused.md").delete())
+        assertTrue(phone("Notes/3-waiting.md").delete())
+        assertEquals(OfflineSyncSummary(uploaded = 1, downloaded = 2), sync(native))
+        assertEquals("1-refused", phone("Notes/1-refused.md").readText())
+        assertEquals("3-waiting", repo.readText("Notes/3-waiting.md"))
+    }
+
+    @Test
+    fun aLaterFileWithTheSameContentIsNotTakenForTheCancelledUpload() = runBlocking {
+        seedPinnedNotes()
+        phone("Notes/new.md").writeText("same")
+        cancelDuringUpload("Notes/new.md", Outcome.NotSaved) { sync(native) }
+        assertTrue(phone("Notes/new.md").delete())
+        assertEquals(OfflineSyncSummary(), sync(native))
+        repo.putFile("Notes/new.md", "same")
+        assertEquals(OfflineSyncSummary(downloaded = 1), sync(native))
+        assertEquals("same", phone("Notes/new.md").readText())
+    }
+
+    @Test
+    fun aSingleOfflineFileKeepsItsNameAfterACancelledUpload() = runBlocking {
+        repo.putFile("Single.md", "v1")
+        val item = native.listAll("").single()
+        store.installPinnedFile("acct", item, File(tempRoot, "dl").apply { writeText("v1") })
+        for (outcome in Outcome.entries) {
+            phone("Single.md").writeText("first $outcome")
+            cancelDuringUpload("Single.md", outcome) { sync(native) }
+            if (outcome == Outcome.Saved) {
+                assertEquals(repo.etag("Single.md"), store.load("acct").syncedFiles.getValue("Single.md").etag)
+            }
+            phone("Single.md").writeText("second $outcome")
+            if (outcome == Outcome.NotSaved) repo.onBeforeUpload = { repo.putFile("Single.md", "first $outcome") }
+            assertEquals("$outcome", OfflineSyncSummary(uploaded = 1), sync(native))
+            assertEquals("second $outcome", repo.readText("Single.md"))
+        }
+        assertEquals(emptyList<File>(), conflictCopies())
+        assertEquals(emptyMap<String, Set<String>>(), store.load("acct").unconfirmedUploads)
+    }
+
+    @Test
+    fun aManualUploadIsNotRepeatedAfterACancel() = runBlocking {
+        val coordinator = TransferCoordinator()
+        val file = File(tempRoot, "a.md").apply { writeText("content") }
+        for (outcome in listOf(Outcome.Saved, Outcome.SavedButNotKnown)) {
+            val path = "$outcome.md"
+            var finished: DriveItem? = null
+            suspend fun send() {
+                finished = uploadToDrive(native, path, source(file), "tag", {}, coordinator = coordinator)
+            }
+            cancelDuringUpload(path, outcome) { send() }
+            assertEquals(outcome == Outcome.Saved, finished != null)
+            // WorkManager starts an unfinished transfer again, with the same file.
+            if (finished == null) send()
+            assertEquals(path, finished?.path)
+            assertEquals(listOf(path), native.listAll("").map { it.path }.filter { "$outcome" in it })
+            assertEquals(1, client.uploads.count { it == path })
+        }
+    }
+}
+
+private enum class Outcome {
+    /** The new core finds out that the server saved the file, and succeeds. */
+    Saved,
+    /** The old core gives up. So does the new one if it cannot reach the server. */
+    SavedButNotKnown,
+    NotSaved,
+}
+
+/** Stands for the Rust core. It blocks its thread, and only the observer can end a transfer early. */
+private class FakeNativeClient(private val server: InMemoryTailDriveRepository) : TailDriveFfiClient(NoHandle) {
+    val uploads: MutableList<String> = CopyOnWriteArrayList()
+    private val interrupted = ConcurrentHashMap<String, Pair<Outcome, CompletableDeferred<Unit>>>()
+
+    /** The next upload of [path] runs until it is cancelled. The result completes when it is running. */
+    fun interruptUpload(path: String, outcome: Outcome): CompletableDeferred<Unit> =
+        CompletableDeferred<Unit>().also { interrupted[path] = outcome to it }
+
+    override fun uploadWithProgress(
+        remotePath: String,
+        localFilePath: String,
+        ifMatch: String?,
+        observer: TransferObserver?,
+    ): com.taildrive.ffi.UploadResult {
+        uploads += remotePath
+        val (outcome, sending) = interrupted.remove(remotePath) ?: (null to null)
+        sending?.complete(Unit)
+        while (sending != null && observer!!.progress(1u, 2u)) Thread.sleep(2)
+        if (outcome == Outcome.NotSaved) throw FfiException.Cancelled()
+        val file = File(localFilePath)
+        val result = ask { upload(remotePath, UploadSource(file, file.digest(), null), {}, ifMatch) }
+        if (outcome == Outcome.SavedButNotKnown) throw FfiException.Cancelled()
+        return com.taildrive.ffi.UploadResult(result.item.native(), result.quota.native())
+    }
+
+    override fun health() = ask { health() }.let {
+        HealthResponse("ok", it.node, null, "memory", it.quota.native(), null, null, null)
+    }
+
+    override fun listFiles(path: String, cursor: String?, limit: UShort?) =
+        ListFilesResponse(path, ask { list(path, cursor) }.items.map { it.native() }, null)
+
+    override fun createFolder(path: String) = ask { createFolder(path) }.native()
+
+    override fun deleteUnchanged(path: String, id: String, etag: String?) =
+        ask { deleteUnchanged(DriveItem(id, path, path, "file", 0L, updatedAt = "", etag = etag)) }.let {
+            DeleteResponse(true, path, 0u, it.native())
+        }
+
+    override fun downloadWithProgress(remotePath: String, destLocalPath: String, observer: TransferObserver?) =
+        ask { download(remotePath, File(destLocalPath)) {} }
+
+    private fun <T> ask(request: suspend InMemoryTailDriveRepository.() -> T): T = runBlocking {
+        try {
+            server.request()
+        } catch (failure: DriveFailure) {
+            throw FfiException.Http((failure.status ?: 500).toUShort(), failure.code, failure.message, failure.retryable)
+        }
+    }
+
+    private fun DriveItem.native() = FileItem(
+        id, name, path, if (isFolder) FileType.FOLDER else FileType.FILE, sizeBytes.toULong(), mime, sha256,
+        1u, etag, updatedAt, SyncMode.OFFLINE, true, null, null,
+    )
+
+    private fun Quota.native() = QuotaInfo(
+        usedBytes.toULong(), limitBytes.toULong(), remainingBytes.toULong(), null, 0u, QuotaStatus.OK,
+    )
+}
