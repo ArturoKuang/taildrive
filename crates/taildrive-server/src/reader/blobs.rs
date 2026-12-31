@@ -250,9 +250,12 @@ impl Blobs {
         if self.part_len(sha).await != total {
             return Ok(None);
         }
-        let Ok(_guard) = self.lock(sha).try_lock_owned() else {
-            return Ok(None);
-        };
+        // The upload that received the last byte may still be finishing the book.
+        let _guard = self.lock(sha).lock_owned().await;
+        let key = sha.to_owned();
+        if let Some(size) = store.run(move |conn, _| Ok(store::blob_size(conn, &key)?)).await? {
+            return Ok(Some(size));
+        }
         // An upload may have restarted before the lock was taken.
         if self.part_len(sha).await != total {
             return Ok(None);

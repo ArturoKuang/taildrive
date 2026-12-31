@@ -2858,25 +2858,64 @@ async fn active_media_stream_survives_overwrite_and_releases_blob() {
     server.stop().await;
 }
 
+/// Pairs a device with Reader and returns its credential.
+async fn pair_reader(server: &Server) -> String {
+    let pairing = server.url("/v1/reader/v1/pairing");
+    let token = server
+        .http
+        .post(format!("{pairing}/tokens"))
+        .bearer_auth(TOKEN)
+        .json(&serde_json::json!({"kind": "mac"}));
+    let token: serde_json::Value = token.send().await.unwrap().json().await.unwrap();
+    let redeem = server
+        .http
+        .post(format!("{pairing}/redeem"))
+        .json(&serde_json::json!({
+            "token": token["token"], "deviceId": "reader", "platform": "macos", "name": "test"
+        }));
+    let device: serde_json::Value = redeem.send().await.unwrap().json().await.unwrap();
+    device["credential"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn a_received_book_is_recorded_after_its_client_has_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = DelayedStorage::new(&dir, 1000, true).await;
+    let server = Server::start(config(&dir, 100), Some(storage.clone())).await;
+    let device = pair_reader(&server).await;
+    let url = server.url(&format!("/v1/reader/v1/blobs/{}", sha256_hex(b"book")));
+    hang_up(
+        server
+            .http
+            .put(&url)
+            .bearer_auth(&device)
+            .body("book")
+            .send(),
+    )
+    .await;
+    storage.block_publish.store(false, Ordering::SeqCst);
+    storage.release_publish.notify_one();
+    let stored = async {
+        loop {
+            let head = server.http.head(&url).bearer_auth(&device).send().await;
+            if head.unwrap().status() == StatusCode::OK {
+                return;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(Duration::from_secs(5), stored)
+        .await
+        .expect("the book is in storage, but the server does not know it");
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn reader_book_admission_observes_inflight_drive_disk_reservations() {
     let dir = TempDir::new().unwrap();
     let storage = DelayedStorage::new(&dir, 10, false).await;
     let server = Server::start(config(&dir, 100), Some(storage)).await;
-    let pair = server
-        .http
-        .post(server.url("/v1/reader/v1/pairing/tokens"))
-        .bearer_auth(TOKEN)
-        .json(&serde_json::json!({"kind": "mac"}))
-        .send()
-        .await
-        .unwrap()
-        .json::<serde_json::Value>()
-        .await
-        .unwrap();
-    let device = server.http.post(server.url("/v1/reader/v1/pairing/redeem"))
-        .json(&serde_json::json!({"token":pair["token"],"deviceId":"reader","platform":"macos","name":"test"}))
-        .send().await.unwrap().json::<serde_json::Value>().await.unwrap();
+    let device = pair_reader(&server).await;
     let mut socket = TcpStream::connect(server.addr).await.unwrap();
     let headers = format!(
         "PUT /v1/files?path=pending HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: 8\r\nX-Content-SHA256: {}\r\n\r\nx",
@@ -2887,7 +2926,7 @@ async fn reader_book_admission_observes_inflight_drive_disk_reservations() {
     let book = server
         .http
         .put(server.url(&format!("/v1/reader/v1/blobs/{}", sha256_hex(b"book"))))
-        .bearer_auth(device["credential"].as_str().unwrap())
+        .bearer_auth(&device)
         .body("book")
         .send()
         .await
