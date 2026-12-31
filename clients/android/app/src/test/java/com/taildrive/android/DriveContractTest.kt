@@ -11,6 +11,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DriveContractTest {
+    @Test fun httpRequiresAnEntireTailnetAddress() {
+        assertThrows(IllegalArgumentException::class.java) {
+            Connection.parse("http://100.64.1.2.example.invalid", "test")
+        }
+    }
+
     @Test fun pathNormalizationMatchesTheRustContract() {
         assertEquals("docs/café.txt", DrivePaths.normalize("docs/cafe\u0301.txt"))
         assertEquals("", DrivePaths.normalize("", allowRoot = true))
