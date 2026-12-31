@@ -82,4 +82,15 @@ extension TailDriveSyncKitTests {
             XCTAssertEqual(try rig.remotePaths(), ["note.txt"])
         }
     }
+
+    func testOnlineOnlyNamesDifferingOnlyByCaseBothSurvive() throws {
+        try withRig { rig in
+            try rig.seed("cam/A.txt", "upper", onlineOnly: "cam")
+            try rig.seed("cam/a.txt", "lower")
+            let worker = try rig.worker()
+            for _ in 0..<3 { try worker.sync { _ in } }
+
+            XCTAssertEqual(try rig.remotePaths(), ["cam", "cam/A.txt", "cam/a.txt"])
+        }
+    }
 }

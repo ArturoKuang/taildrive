@@ -362,6 +362,9 @@ struct LocalMirror {
         let target = try destination(for: item.path)
         try validate(target, expected: expected, path: item.path)
         let stubURL = try placeholderDestination(for: item.path)
+        // On a case-insensitive volume this may be the placeholder of `A.txt` when writing `a.txt`.
+        // Replacing it would look like a local deletion of the other file.
+        if expected == nil, Self.lstatMode(stubURL.path) != nil { throw SyncError.changed(item.path) }
 
         if let expected, expected.kind == .file, expected.materialization == .full {
             // Double-verify live on-disk hash matches remote item right before eviction.
