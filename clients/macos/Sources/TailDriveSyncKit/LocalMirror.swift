@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import TailDriveFFI
 
@@ -60,9 +61,9 @@ struct MovedPlaceholder {
 /// nothing that is missing may be deleted from the cloud on the strength of this scan.
 struct UnexplainedItem {
     let error: Error
-    let isFolder: Bool
-    /// Nil if even its status could not be read.
-    let stamp: FileStamp?
+    /// Equal in two scans only if nothing can have been moved into or onto the item in between.
+    /// Nil if that cannot be known.
+    let fingerprint: Data?
 }
 
 /// Tells one folder from another at the same path, also after a restart or remount.
@@ -146,6 +147,39 @@ struct LocalMirror {
         }
     }
 
+    static func fingerprint(_ stamp: FileStamp) -> Data {
+        Data(SHA256.hash(data: Data("\(stamp)".utf8)))
+    }
+
+    /// Covers everything inside a folder. See `UnexplainedItem.fingerprint`.
+    private static func fingerprint(_ path: String) -> Data? {
+        var hasher = SHA256()
+        return addFingerprint(of: path, to: &hasher) ? Data(hasher.finalize()) : nil
+    }
+
+    private static func addFingerprint(of path: String, to hasher: inout SHA256) -> Bool {
+        guard let status = try? status(path) else { return false }
+        guard status.st_mode & S_IFMT == S_IFDIR else {
+            hasher.update(data: fingerprint(FileStamp(status)))
+            return true
+        }
+        if access(path, X_OK) != 0 {
+            // Nothing can enter a folder at any depth without search permission, and granting that
+            // changes the folder's own stamp. This holds only for the owner of the folder.
+            guard errno == EACCES, status.st_uid == geteuid() else { return false }
+            hasher.update(data: fingerprint(FileStamp(status)))
+            return true
+        }
+        // A folder's stamp also changes for reasons that do not matter, such as Finder's own files.
+        guard let names = try? childNames(path).filter({ !isIgnoredSystemFile($0) }).sorted() else { return false }
+        hasher.update(data: Data("folder \(status.st_ino) \(names.count)\0".utf8))
+        for name in names {
+            hasher.update(data: Data("\(name)\0".utf8))
+            guard addFingerprint(of: path + "/" + name, to: &hasher) else { return false }
+        }
+        return true
+    }
+
     private func currentIdentity() throws -> FolderIdentity {
         try requireDirectoryPath(root.path)
         guard let status = try Self.status(root.path) else { throw SyncError.changed("") }
@@ -193,18 +227,20 @@ struct LocalMirror {
         let nextIdentity = try currentIdentity()
         var nextMoved: [String: MovedPlaceholder] = [:]
         var nextDamaged: [String: String] = [:]
-        func skip(_ path: String, at filePath: String, _ error: Error) {
+        /// `stamp` is the item's status from before the check for changes during the scan.
+        func skip(_ path: String, at filePath: String, _ error: Error, stamp: FileStamp? = nil) {
+            let fingerprint: Data?
             do {
-                if let status = try Self.status(filePath) {
-                    nextUnexplained[path] = UnexplainedItem(
-                        error: error, isFolder: status.st_mode & S_IFMT == S_IFDIR, stamp: FileStamp(status)
-                    )
-                } else {
+                guard try Self.status(filePath) != nil else {
                     nextVanished.insert(path)
+                    return
                 }
+                fingerprint = stamp.map(Self.fingerprint) ?? Self.fingerprint(filePath)
             } catch {
-                nextUnexplained[path] = UnexplainedItem(error: error, isFolder: false, stamp: nil)
+                // Not even its status can be read, usually because its folder cannot be searched.
+                fingerprint = Self.fingerprint((filePath as NSString).deletingLastPathComponent)
             }
+            nextUnexplained[path] = UnexplainedItem(error: error, fingerprint: fingerprint)
         }
         func childPath(_ parent: String, _ name: String, at filePath: String) -> String? {
             do {
@@ -372,7 +408,7 @@ struct LocalMirror {
             let lock = NSLock()
             var hashedResults: [(path: String, stamp: FileStamp, hash: String)] = []
             hashedResults.reserveCapacity(uncachedFiles.count)
-            var failures: [(path: String, filePath: String, error: Error)] = []
+            var failures: [(path: String, filePath: String, stamp: FileStamp, error: Error)] = []
             let sem = DispatchSemaphore(value: workerCount)
             let group = DispatchGroup()
             let queue = DispatchQueue(label: "com.taildrive.macos.scan.hash", qos: .utility, attributes: .concurrent)
@@ -391,14 +427,14 @@ struct LocalMirror {
                             hashedResults.append((item.path, item.stamp, hash))
                         }
                     } catch {
-                        lock.withLock { failures.append((item.path, item.filePath, error)) }
+                        lock.withLock { failures.append((item.path, item.filePath, item.stamp, error)) }
                     }
                 }
             }
             group.wait()
             for failure in failures {
                 entries.removeValue(forKey: failure.path)
-                skip(failure.path, at: failure.filePath, failure.error)
+                skip(failure.path, at: failure.filePath, failure.error, stamp: failure.stamp)
             }
             for result in hashedResults {
                 nextHashes[result.path] = (result.stamp, result.hash)

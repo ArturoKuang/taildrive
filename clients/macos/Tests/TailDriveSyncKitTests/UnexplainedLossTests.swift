@@ -6,11 +6,11 @@ import XCTest
 /// A remote delete needs evidence that the user removed the item. In every test here the item is
 /// missing from its path for another reason, so its cloud copy must survive.
 extension TailDriveSyncKitTests {
-    private func cycles(_ worker: SyncWorker, _ count: Int = 2) throws {
+    func cycles(_ worker: SyncWorker, _ count: Int = 2) throws {
         for _ in 0..<count { try worker.sync { _ in } }
     }
 
-    private func chmod(_ mode: Int, _ url: URL) throws {
+    func chmod(_ mode: Int, _ url: URL) throws {
         try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
     }
 

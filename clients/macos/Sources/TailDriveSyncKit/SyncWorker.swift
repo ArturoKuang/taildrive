@@ -42,7 +42,7 @@ struct Checkpoint: Codable, Equatable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case files, folders, recent, hydratedPaths, hydratedAt, folder, pendingOnlineOnly
+        case files, folders, recent, hydratedPaths, hydratedAt, folder, pendingOnlineOnly, unexplained, heldBy
     }
 
     var files: [String: Version] = [:]
@@ -54,6 +54,10 @@ struct Checkpoint: Codable, Equatable {
     var folder: FolderIdentity?
     /// Renamed online-only folders whose new name does not have the mode on the server yet.
     var pendingOnlineOnly: Set<String> = []
+    /// Fingerprints of the items the last scan could not identify, by path.
+    var unexplained: [String: Data] = [:]
+    /// The lost items each of those may be. Their cloud copies stay while it is there.
+    var heldBy: [String: Set<String>] = [:]
 
     init(
         files: [String: Version] = [:],
@@ -79,6 +83,8 @@ struct Checkpoint: Codable, Equatable {
         hydratedAt = try container.decodeIfPresent([String: Date].self, forKey: .hydratedAt) ?? [:]
         folder = try container.decodeIfPresent(FolderIdentity.self, forKey: .folder)
         pendingOnlineOnly = try container.decodeIfPresent(Set<String>.self, forKey: .pendingOnlineOnly) ?? []
+        unexplained = try container.decodeIfPresent([String: Data].self, forKey: .unexplained) ?? [:]
+        heldBy = try container.decodeIfPresent([String: Set<String>].self, forKey: .heldBy) ?? [:]
         if let decodedFolders = try container.decodeIfPresent(Set<String>.self, forKey: .folders) {
             folders = decodedFolders
         } else {
@@ -333,9 +339,6 @@ final class SyncWorker: @unchecked Sendable {
     private var pendingThumbnailBackfill = false
     private var rootWentMissing = false
     private var reportedSkips: Set<String> = []
-    /// Unexplained items by path as the last scan saw them, and the lost items they may be.
-    private var knownUnexplained: [String: FileStamp?] = [:]
-    private var heldPaths: Set<String> = []
     private var verifiedPlaceholders: [String: FileStamp] = [:]
     private var verifiedThumbnails: [String: (stamp: FileStamp, sha256: String)] = [:]
     private var thumbnailRetryAfter: [String: (sha256: String, attempts: Int, nextAttempt: TimeInterval)] = [:]
@@ -481,7 +484,7 @@ final class SyncWorker: @unchecked Sendable {
         let blockedLinks = mirror.special.filter { state.remote[$0] != nil }
         let skippedPaths = Set(state.unexplained.keys).union(blockedLinks)
         state.unavailable.formUnion(skippedPaths.union(mirror.vanished).union(mirror.special))
-        let held = holdUnprovenRemovals(state: state)
+        let held = withFolders(holdUnprovenRemovals(state: state))
 
         let localEntries = state.local.map { path, entry in
             SyncEntry(path: path, kind: entry.kind, sha256: entry.sha256)
@@ -499,14 +502,14 @@ final class SyncWorker: @unchecked Sendable {
             return entries
         }
 
-        var withheld = false
+        var withheld: Set<String> = []
         let actions = try TailDriveFFI.planFolderSync(
             localEntries: localEntries, remoteEntries: remoteEntries, baselineEntries: baselineEntries
         ).filter {
             switch $0 {
             case .deleteRemote(let path), .upload(let path):
                 if held.contains(path) {
-                    withheld = true
+                    withheld.insert(path)
                     return false
                 }
             default: break
@@ -521,7 +524,7 @@ final class SyncWorker: @unchecked Sendable {
         let planned = actionPaths.union(skippedPaths)
         reportSkips(skippedPaths, state: state, withheld: withheld, deliver: safeDeliver)
         // Something moved while the scan ran. Nothing is wrong with the items, so just look again.
-        if withheld, mirror.unsettled { safeDeliver(.rescan) }
+        if !withheld.isEmpty, mirror.unsettled { safeDeliver(.rescan) }
         let current = Set(state.local.keys).union(state.remote.keys)
         let initialRecent: [String] = try stateLock.withLock {
             var dirty = false
@@ -772,7 +775,7 @@ final class SyncWorker: @unchecked Sendable {
         // did not mutate the server and had no skipped/unavailable paths.
         stateLock.withLock {
             if let seq = fetchedChangeSeq, !state.didMutateRemote,
-               state.unavailable.isSubset(of: skippedPaths) {
+               state.unavailable.isSubset(of: skippedPaths.union(mirror.special)) {
                 cachedRemoteSnapshot = state.remote
                 cachedRemoteChangeSeq = seq
             } else if state.didMutateRemote {
@@ -1472,41 +1475,53 @@ final class SyncWorker: @unchecked Sendable {
         checkpointDirty = true
     }
 
-    /// Returns the lost items whose cloud copy must stay, and the folders around them, because this
-    /// scan does not prove that the user removed them. An unexplained item may be any of them under a
-    /// new name. An item is lost if it is missing, or if another file took the place of its placeholder.
+    /// Returns the lost items whose cloud copy must stay, because this scan does not prove that the
+    /// user removed them. An unexplained item may be any of them under a new name. An item is lost if
+    /// it is missing, or if another file took the place of its placeholder.
     private func holdUnprovenRemovals(state: SyncCycleState) -> Set<String> {
-        let lost = stateLock.withLock {
-            Set(checkpoint.files.keys).union(checkpoint.folders).filter { path in
+        stateLock.withLock {
+            let lost = Set(checkpoint.files.keys).union(checkpoint.folders).filter { path in
                 guard let entry = state.local[path] else { return true }
                 return (entry.materialization == .full || state.moved[path] != nil)
                     && state.remote[path]?.syncMode == .onlineOnly
                     && checkpoint.files[path].map { $0.sha256 != entry.sha256 } ?? false
                     && !checkpoint.hydratedPaths.contains(path)
             }
+            var known: [String: Data] = [:]
+            var heldBy: [String: Set<String>] = [:]
+            for (path, item) in state.unexplained {
+                let isUnchanged = item.fingerprint != nil && item.fingerprint == checkpoint.unexplained[path]
+                // An item that has not changed since an earlier scan cannot hold what went missing after it.
+                let held = isUnchanged ? checkpoint.heldBy[path]?.intersection(lost) ?? [] : lost
+                if !held.isEmpty { heldBy[path] = held }
+                // If something moved during the scan, it may be in this fingerprint and in the listing of
+                // its old folder. Then this scan is no proof for the next one.
+                if isUnchanged || !mirror.unsettled { known[path] = item.fingerprint }
+            }
+            if known != checkpoint.unexplained || heldBy != checkpoint.heldBy {
+                checkpoint.unexplained = known
+                checkpoint.heldBy = heldBy
+                checkpointDirty = true
+            }
+            return mirror.unsettled ? lost : heldBy.values.reduce(into: []) { $0.formUnion($1) }
         }
-        // A file that has not changed since an earlier scan cannot be an item that went missing after
-        // it. A folder can, because an item may have moved anywhere inside it.
-        let mayBeAnything = state.unexplained.contains { path, item in
-            guard !item.isFolder, let stamp = item.stamp, let known = knownUnexplained[path] else { return true }
-            return known != stamp
-        }
-        heldPaths = state.unexplained.isEmpty ? [] : heldPaths.intersection(lost)
-        if mayBeAnything { heldPaths.formUnion(lost) }
-        knownUnexplained = state.unexplained.mapValues(\.stamp)
-        var held = mirror.unsettled ? lost : heldPaths
-        for path in held {
+    }
+
+    /// Adds the folders around each path.
+    private func withFolders(_ paths: Set<String>) -> Set<String> {
+        var result = paths
+        for path in paths {
             var parent = path[...]
             while let slash = parent.lastIndex(of: "/") {
                 parent = parent[..<slash]
-                guard held.insert(String(parent)).inserted else { break }
+                guard result.insert(String(parent)).inserted else { break }
             }
         }
-        return held
+        return result
     }
 
     private func reportSkips(
-        _ skippedPaths: Set<String>, state: SyncCycleState, withheld: Bool, deliver: (SyncUpdate) -> Void
+        _ skippedPaths: Set<String>, state: SyncCycleState, withheld: Set<String>, deliver: (SyncUpdate) -> Void
     ) {
         for path in reportedSkips.subtracting(skippedPaths) {
             control.unblock(path)
@@ -1517,7 +1532,8 @@ final class SyncWorker: @unchecked Sendable {
                 deliver(.blocked(path, SyncError.message("Sync cannot follow the symbolic link at \(path)."), .upload))
                 continue
             }
-            let error = withheld
+            let held = stateLock.withLock { checkpoint.heldBy[path] } ?? []
+            let error = !withheld.isDisjoint(with: withFolders(held))
                 ? SyncError.message(
                     "\(item.error.localizedDescription) Items you deleted or replaced stay in the cloud until this is fixed."
                 )
@@ -1536,7 +1552,7 @@ final class SyncWorker: @unchecked Sendable {
             guard state.local[path] == nil, let item = state.remote[path], item.kind == .file else {
                 state.unexplained[actual] = UnexplainedItem(
                     error: SyncError.message("This placeholder lost the name of its cloud file."),
-                    isFolder: false, stamp: empty.stamp
+                    fingerprint: empty.stamp.map(LocalMirror.fingerprint)
                 )
                 continue
             }

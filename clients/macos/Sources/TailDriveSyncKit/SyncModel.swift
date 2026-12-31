@@ -631,7 +631,7 @@ public final class SyncModel: ObservableObject {
         try TailDriveFfiClient(baseUrl: configuration.server.absoluteString, bearerToken: token.isEmpty ? nil : token)
     }
 
-    private func install(_ next: SyncWorker, configuration: DriveConfiguration) {
+    func install(_ next: SyncWorker, configuration: DriveConfiguration) {
         worker?.control.setRunning(false)
         worker = next
         next.control.setRunning(!paused)
@@ -718,7 +718,7 @@ public final class SyncModel: ObservableObject {
         }
     }
 
-    private func receive(_ update: SyncUpdate, from sender: SyncWorker) {
+    func receive(_ update: SyncUpdate, from sender: SyncWorker) {
         guard sender === worker else { return }
         switch update {
         case .health(let health):
@@ -766,7 +766,19 @@ public final class SyncModel: ObservableObject {
                 transfers.removeAll { settled.contains($0.path) }
             }
         case .blocked(let path, let error, let direction):
-            guard sender.control.permits(path) else { return }
+            guard sender.control.permits(path) else {
+                // Already blocked. Only the reason may have changed.
+                guard !cancelledPaths.contains(path), !Self.isRetryable(error),
+                      let transfer = transfers.first(where: { $0.path == path }) else { return }
+                let message = Self.message(for: error)
+                if case .failed(message) = transfer.state { return }
+                attempts.removeValue(forKey: path)
+                retryDates.removeValue(forKey: path)
+                updateTransfer(Transfer(
+                    path: path, progress: nil, bytesPerSecond: 0, state: .failed(message), direction: direction
+                ))
+                return
+            }
             let attempts = self.attempts[path, default: 0]
             let state: Transfer.State
             if Self.isRetryable(error) {
