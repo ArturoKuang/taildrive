@@ -132,6 +132,13 @@ swap) echo $((n + 500)) ;;            # A new one during every answer.
 esac
 '''
 
+# Start times for the stub pids: 100 is long-running, any other started just now.
+STUB_PS = r'''#!/bin/sh
+PATH=/usr/bin:/bin
+[ "$4" != 100 ] || { echo "Thu Jan  1 00:00:00 1970"; exit; }
+LC_ALL=C TZ=UTC date "+%a %b %e %T %Y"
+'''
+
 
 class ReleaseServer(unittest.TestCase):
     def setUp(self):
@@ -153,6 +160,9 @@ class ReleaseServer(unittest.TestCase):
         self.lsof = self.home / "lsof-stub"
         self.lsof.write_text(STUB_LSOF)
         self.lsof.chmod(0o755)
+        self.ps = self.home / "ps-stub"
+        self.ps.write_text(STUB_PS)
+        self.ps.chmod(0o755)
 
     def run_server(self, text):
         (self.config / "run-server.sh").write_text(text)
@@ -166,7 +176,7 @@ class ReleaseServer(unittest.TestCase):
     def environment(self, timeout=3.0, stable=0.5, **stub):
         return {"HOME": str(self.home), "PATH": "/usr/bin:/bin", "STUB_CALLS": str(self.calls),
                 "TAILDRIVE_LAUNCHCTL": str(self.launchctl),
-                "TAILDRIVE_LSOF": str(self.lsof),
+                "TAILDRIVE_LSOF": str(self.lsof), "TAILDRIVE_PS": str(self.ps),
                 "TAILDRIVE_HEALTH_TIMEOUT": str(timeout),
                 "TAILDRIVE_STABLE_PERIOD": str(stable), **stub}
 
@@ -244,11 +254,15 @@ class ReleaseServer(unittest.TestCase):
                 code, output = self.check(STUB_NEW_PID=pid)
                 self.assertEqual(code, 1, output)
                 self.assertIn(reason, output)
+        self.server([health(NEW)])
+        code, output = self.check(TAILDRIVE_PS=str(self.home / "no-ps"))
+        self.assertEqual(code, 1, output)
+        self.assertIn("start time could not be read", output)
 
     def test_replaced_listener_passes_with_and_without_exec(self):
         source = self.home / "listener.py"
         source.write_text(
-            "import http.server, os, signal, sys\n"
+            "import http.server, os, signal, sys, time\n"
             "signal.alarm(60)\n"
             "class H(http.server.BaseHTTPRequestHandler):\n"
             "    def do_GET(self):\n"
@@ -257,11 +271,18 @@ class ReleaseServer(unittest.TestCase):
             f"        self.wfile.write({health(NEW)[1].encode()!r})\n"
             "    def log_message(self, *args):\n"
             "        pass\n"
-            "server = http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), H)\n"
             "open(sys.argv[2], 'w').write(str(os.getpid()))\n"
+            "while len(sys.argv) > 3 and not os.path.exists(sys.argv[3]):\n"
+            "    time.sleep(0.05)\n"
+            "server = http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), H)\n"
             "server.serve_forever()\n")
         pid_file = self.home / "listener.pid"
         wrapper = self.home / "wrapper.sh"
+        go = self.home / "go"
+        blind = self.home / "lsof-blind-before-restart"
+        blind.write_text('#!/bin/sh\n[ -f "$STUB_CALLS.restarted" ] || exit 1\n'
+                         'exec /usr/sbin/lsof "$@"\n')
+        blind.chmod(0o755)
         restart = self.home / "restart.sh"
 
         def stop():
@@ -273,26 +294,34 @@ class ReleaseServer(unittest.TestCase):
             pid_file.unlink(missing_ok=True)
 
         self.addCleanup(stop)
-        # "; true" keeps the shell. Last, only the launchd pid changes, not the listener.
-        for prefix, suffix, replaced in (("exec ", "", True), ("", "; true", True),
-                                         ("", "; true", False)):
-            with self.subTest(exec=bool(prefix), replaced=replaced):
+        # "; true" keeps the shell. In the last three the old process survives the restart:
+        # plainly, with lsof missing it beforehand, and listening only afterwards.
+        for prefix, suffix, case in (("exec ", "", "replaced"), ("", "; true", "replaced"),
+                                     ("", "; true", "survives"), ("exec ", "", "unseen"),
+                                     ("exec ", "", "listens late")):
+            replaced = case == "replaced"
+            with self.subTest(exec=bool(prefix), case=case):
                 stop()
+                go.unlink(missing_ok=True)
                 with socket.socket() as probe:
                     probe.bind(("127.0.0.1", 0))
                     port = probe.getsockname()[1]
                 (self.config / "taildrive.env").write_text(f"TAILDRIVE_BIND=127.0.0.1:{port}\n")
                 wrapper.write_text(
-                    f'{prefix}"{sys.executable}" "{source}" {port} "{pid_file}"{suffix}\n')
+                    f'{prefix}"{sys.executable}" "{source}" {port} "{pid_file}"'
+                    + (f' "{go}"' if case == "listens late" else "") + f'{suffix}\n')
                 restart.write_text(f'kill -9 $(cat "{pid_file}")\n'
-                                   f'/bin/sh "{wrapper}" >/dev/null 2>&1 &\n' if replaced else "")
+                                   f'/bin/sh "{wrapper}" >/dev/null 2>&1 &\n' if replaced
+                                   else f': > "{go}"\n')
                 subprocess.Popen(["/bin/sh", str(wrapper)])
                 deadline = time.monotonic() + 20
                 while not pid_file.exists() and time.monotonic() < deadline:
                     time.sleep(0.05)
                 old = pid_file.read_text()
                 code, output = self.check(timeout=20 if replaced else 3,
-                                          TAILDRIVE_LSOF="/usr/sbin/lsof",
+                                          TAILDRIVE_LSOF=(str(blind) if case == "unseen"
+                                                          else "/usr/sbin/lsof"),
+                                          TAILDRIVE_PS="/bin/ps",
                                           STUB_RESTART=str(restart))
                 self.assertEqual(code, 0 if replaced else 1, output)
                 self.assertEqual(pid_file.read_text() != old, replaced)
@@ -510,17 +539,67 @@ class ReleaseServer(unittest.TestCase):
             block.append(line)
         return textwrap.dedent("".join(block))
 
-    def test_workflow_publishes_manifest_only_after_a_healthy_restart(self):
+    def release_fixture(self):
         release = self.home / "release"
-        release.mkdir()
+        (release / "web-dist").mkdir(parents=True)
         binary = release / "taildrive-server"
         binary.write_text("#!/bin/sh\necho stub\n")
         with tarfile.open(release / "taildrive-server-darwin-arm64-436e2c2.tar.gz", "w:gz") as tar:
             tar.add(binary, arcname="taildrive-server")
+            tar.add(release / "web-dist", arcname="web-dist")
         (release / "server-manifest.json").write_text("new manifest")
         (release / "server-manifest.json.sig").write_text("new signature")
-        env = dict(self.environment(), RELEASE_DIR=str(release), SHORT_SHA="436e2c2",
-                   VERSION=NEW, PATH=os.environ["PATH"])
+        return dict(self.environment(), RELEASE_DIR=str(release), SHORT_SHA="436e2c2",
+                    VERSION=NEW, PATH=os.environ["PATH"])
+
+    def run_release_step(self, env, web):
+        Path(str(self.calls) + ".restarted").unlink(missing_ok=True)
+        self.server([health(NEW)])
+        with (self.config / "taildrive.env").open("a") as env_file:
+            env_file.write(f"TAILDRIVE_WEB_DIR={web}\n")
+        result = subprocess.run(["bash", "-e", "-c", self.release_step()], cwd=ROOT, env=env,
+                                capture_output=True, text=True, timeout=60)
+        output = result.stdout + result.stderr
+        self.assertNotIn("private", output.replace(PRIVATE, ""))
+        self.assertNotIn(str(self.home), output)
+        return result.returncode, output
+
+    def test_failed_web_copy_names_no_path(self):
+        env = self.release_fixture()
+        locked = self.home / "private-parent"
+        locked.mkdir(mode=0o555)
+        self.addCleanup(locked.chmod, 0o755)
+        code, output = self.run_release_step(env, locked / "private-web-folder")
+        self.assertNotEqual(code, 0)
+        self.assertIn("::error::Failed to install the web UI.", output)
+
+    def test_failed_cleanup_is_a_warning_that_names_no_file(self):
+        env = self.release_fixture()
+        artifacts = self.releases / "artifacts"
+        stuck = artifacts / "TailDrive-macos-arm64-private-name"
+        stuck.mkdir()  # unlink() cannot remove a folder.
+        os.utime(stuck, (0, 0))
+        for number in range(5):
+            (artifacts / f"TailDrive-macos-arm64-{number}").write_text("newer")
+        code, output = self.run_release_step(env, self.home / "private-web-folder")
+        self.assertEqual(code, 0, output)
+        self.assertIn("::warning::Old release files could not be cleaned up.", output)
+
+    def test_failed_download_copy_says_what_state_it_leaves(self):
+        env = self.release_fixture()
+        artifacts = self.releases / "artifacts"
+        artifacts.chmod(0o555)
+        self.addCleanup(artifacts.chmod, 0o755)
+        code, output = self.run_release_step(env, self.home / "private-web-folder")
+        self.assertNotEqual(code, 0)
+        self.assertIn("health check passed", output)
+        for text in ("::error::Failed to copy the downloads.", "running and healthy",
+                     "may not match", "GitHub was not updated", "Re-running this same job"):
+            self.assertIn(text, output)
+        self.assertEqual((self.releases / "manifest.json").read_text(), self.old_manifest)
+
+    def test_workflow_publishes_manifest_only_after_a_healthy_restart(self):
+        env = self.release_fixture()
         web = self.home / "private-web-folder"
         # The step's exit status also decides whether the GitHub step after it runs.
         for version, status, succeeds in ((OLD, "", False), (NEW, "113", False), (NEW, "", True)):

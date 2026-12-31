@@ -11,6 +11,7 @@ fail: never run-server.sh, the health response, addresses or environment values.
 Must run on the system Python (3.9).
 """
 import argparse
+import calendar
 import http.client
 import ipaddress
 import json
@@ -148,7 +149,18 @@ def listeners(port):
     return set(result.stdout.split()) if result.returncode in (0, 1) else None
 
 
-def wait_for_restarted_server(old, address, expected, stable, progress):
+def started_at(pid):
+    """Second (UTC epoch) in which the process started, or None if unknown."""
+    ps = os.environ.get("TAILDRIVE_PS", "/bin/ps")
+    try:
+        result = subprocess.run([ps, "-o", "lstart=", "-p", pid], capture_output=True, text=True,
+                                timeout=10, check=False, env={"LC_ALL": "C", "TZ": "UTC"})
+        return calendar.timegm(time.strptime(result.stdout.strip(), "%a %b %d %H:%M:%S %Y"))
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def wait_for_restarted_server(issued, address, expected, stable, progress):
     """Return once one new listener has given good answers for `stable` seconds."""
     held = since = None
     while True:
@@ -158,8 +170,12 @@ def wait_for_restarted_server(old, address, expected, stable, progress):
         if problem is None:
             if not before or before != after or len(before) > 1:
                 problem = "not exactly one process was listening on the server's port"
-            elif before & old:
-                problem = "the process from before the restart is still listening"
+            else:
+                started = started_at(next(iter(before)))
+                if started is None:
+                    problem = "the listening process's start time could not be read"
+                elif started < issued:
+                    problem = "the process from before the restart is still listening"
         if problem is not None:
             held = None
         else:
@@ -243,16 +259,16 @@ def restart_and_confirm(args):
 
     status = agent_status(launchctl, target)
     address = loopback_address(args.env_file)
-    old = listeners(address[1]) if address else None
+    running = listeners(address[1]) if address else None
     reason = None
     if status != 0:
         reason = ("the server LaunchAgent is not loaded" if status == NOT_LOADED_STATUS
                   else "the state of the server LaunchAgent could not be read")
     elif address is None:
         reason = "taildrive.env could not be read for a usable TAILDRIVE_BIND"
-    elif old is None:
+    elif running is None:
         reason = "lsof could not list what listens on the server's port"
-    elif len(old) > 1:
+    elif len(running) > 1:
         reason = "more than one process is listening on the server's port"
     if reason and args.preflight:
         say(f"::error::Release stopped before anything was changed: {reason}.")
@@ -274,11 +290,16 @@ def restart_and_confirm(args):
     signal.signal(signal.SIGALRM, expire)
     signal.setitimer(signal.ITIMER_REAL, timeout)
     try:
+        # ps gives start times in whole seconds. Restarting just after a new second begins
+        # means every process started in an earlier second is from before the restart.
+        issued = int(time.time()) + 1
+        while time.time() < issued:
+            time.sleep(0.01)
         if subprocess.run([launchctl, "kickstart", "-k", target], stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL, check=False).returncode != 0:
             failure = "launchctl could not restart the server"
         else:
-            wait_for_restarted_server(old, address, args.version, stable, progress)
+            wait_for_restarted_server(issued, address, args.version, stable, progress)
     except DeadlineReached:
         failure = (f"the server was not healthy on version {args.version} within "
                    f"{timeout:g} s (last result: {progress['last']})")

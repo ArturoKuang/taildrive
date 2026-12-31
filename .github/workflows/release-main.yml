@@ -239,6 +239,11 @@ jobs:
           # This log is public: keep tracing off so private paths are never echoed.
           set +x
           set -eu
+          # The tools' own errors name private paths and files, so drop them and say
+          # which operation failed instead. fd 3 keeps the real stderr.
+          exec 3>&2 2>/dev/null
+          what="read the server settings"
+          trap 'echo "::error::Failed to $what."' ERR
           env_file="$HOME/.taildrive/taildrive.env"
           releases_dir="$HOME/.taildrive/releases"
           bin_dir="$HOME/.local/bin"
@@ -253,12 +258,14 @@ jobs:
             web_dir=""
           fi
 
+          what="unpack the new server"
           stage=$(mktemp -d)
           trap 'rm -rf "$stage"' EXIT
           tar -xzf "$RELEASE_DIR/taildrive-server-darwin-arm64-${SHORT_SHA}.tar.gz" -C "$stage"
           chmod 755 "$stage/taildrive-server"
           "$stage/taildrive-server" --version
 
+          what="install the server binaries"
           mkdir -p "$bin_dir"
           install -m 755 "$stage/taildrive-server" "$bin_dir/.taildrive-server.new.$$"
           mv "$bin_dir/.taildrive-server.new.$$" "$bin_dir/taildrive-server"
@@ -272,6 +279,7 @@ jobs:
 
           if [ -n "$web_dir" ] && [ -d "$stage/web-dist" ]; then
             web_replaced=yes
+            what="install the web UI"
             parent_web=$(dirname "$web_dir")
             mkdir -p "$parent_web"
             rm -rf "${web_dir}.new.$$" "${web_dir}.bak.$$"
@@ -289,9 +297,13 @@ jobs:
           # step, so neither the server manifest below nor the GitHub release is published.
           /usr/bin/python3 scripts/release-restart-server.py \
             --version "$VERSION" --env-file "$env_file" --releases-dir "$releases_dir" \
-            --thumb-replaced "$thumb_replaced" --web-replaced "$web_replaced"
+            --thumb-replaced "$thumb_replaced" --web-replaced "$web_replaced" 2>&3 || exit 1
 
           # 2. Only now add the downloads and signed manifest to ~/.taildrive/releases/
+          trap 'echo "::error::Failed to $what. The new server is running and healthy, but its" \
+            "local downloads or manifest may not match. GitHub was not updated by this run." \
+            "Re-running this same job repairs it, as long as no newer release has been published."' ERR
+          what="copy the downloads"
           mkdir -p "$releases_dir/artifacts"
           for file in \
             "$RELEASE_DIR/TailDrive-macos-arm64-${SHORT_SHA}.zip" \
@@ -306,6 +318,7 @@ jobs:
           done
 
           # Atomically publish the signed server manifest pointer.
+          what="publish the server manifest"
           cp "$RELEASE_DIR/server-manifest.json.sig" "$releases_dir/.manifest.json.sig.new.$$"
           mv "$releases_dir/.manifest.json.sig.new.$$" "$releases_dir/manifest.json.sig"
           cp "$RELEASE_DIR/server-manifest.json" "$releases_dir/.manifest.json.new.$$"
@@ -313,7 +326,7 @@ jobs:
 
           # Keep the 5 most recent artifacts per prefix in ~/.taildrive/releases/artifacts.
           for prefix in "TailDrive-macos-arm64-" "taildrive-server-darwin-arm64-" "TailDrive-android-arm64-"; do
-            python3 - "$releases_dir/artifacts" "$prefix" <<'PY'
+            python3 - "$releases_dir/artifacts" "$prefix" <<'PY' || echo "::warning::Old release files could not be cleaned up."
           import pathlib, sys
           root = pathlib.Path(sys.argv[1])
           prefix = sys.argv[2]
