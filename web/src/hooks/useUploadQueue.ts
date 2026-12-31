@@ -207,6 +207,7 @@ export function useUploadQueue(options: UseUploadQueueOptions) {
             });
             checkpoint = { id: init.upload_id, partSize: init.part_size, confirmedParts: [], confirmedBytes: 0 };
             updateTask(id, { checkpoint, uploadedBytes: 0, progress: 0.02 });
+            signal.throwIfAborted();
           }
 
           const { partSize, id: uploadId } = checkpoint;
@@ -235,7 +236,11 @@ export function useUploadQueue(options: UseUploadQueueOptions) {
           let firstError: unknown = null;
           const attemptController = new AbortController();
           const onParentAbort = () => attemptController.abort();
-          signal.addEventListener('abort', onParentAbort, { once: true });
+          if (signal.aborted) {
+            attemptController.abort();
+          } else {
+            signal.addEventListener('abort', onParentAbort, { once: true });
+          }
 
           // Serialized reader step ensures fullHasher always sees parts in strict 1..N order
           // while up to PART_UPLOAD_CONCURRENCY workers upload parts simultaneously.
@@ -470,10 +475,15 @@ export function useUploadQueue(options: UseUploadQueueOptions) {
         await discardCheckpoint(task.checkpoint);
       } catch (error) {
         optionsRef.current.onApiError(error);
-        updateTask(id, { errorMessage: error instanceof Error ? error.message : 'Unable to discard upload' });
+        updateTask(id, {
+          phase: 'failed',
+          errorMessage: error instanceof Error ? error.message : 'Unable to discard upload',
+        });
         return;
       } finally {
+        // Also after a failed discard, or uploads waiting for this slot would stay queued.
         controllers.current.delete(id);
+        drainPendingQueue();
       }
     }
     replaceTasks(tasksRef.current.filter((entry) => entry.id !== id));
@@ -493,11 +503,17 @@ export function useUploadQueue(options: UseUploadQueueOptions) {
     },
     cancelTask: (id: string) => {
       pendingQueue.current = pendingQueue.current.filter((queuedId) => queuedId !== id);
+      pendingRehash.current.delete(id);
       const ctrl = controllers.current.get(id);
       if (ctrl) {
         ctrl.abort();
       } else {
-        replaceTasks(tasksRef.current.filter((entry) => entry.id !== id));
+        const task = tasksRef.current.find((entry) => entry.id === id);
+        if (task?.checkpoint) {
+          void dismissTask(id);
+        } else {
+          replaceTasks(tasksRef.current.filter((entry) => entry.id !== id));
+        }
       }
     },
     dismissTask: (id: string) => { void dismissTask(id); },

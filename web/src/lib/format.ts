@@ -79,7 +79,8 @@ export function formatExpiryRemaining(iso: string): { label: string; expired: bo
 export function joinDrivePath(folder: string, name: string): string {
   const cleanFolder = folder.replace(/^\/+|\/+$/g, '');
   const cleanName = name.replace(/^\/+|\/+$/g, '');
-  return cleanFolder ? `${cleanFolder}/${cleanName}` : cleanName;
+  const joined = cleanFolder ? `${cleanFolder}/${cleanName}` : cleanName;
+  return joined.normalize('NFC');
 }
 
 export function splitBreadcrumbs(path: string): Array<{ label: string; path: string }> {
@@ -135,19 +136,23 @@ function fileExtension(name: string): string {
   return dot === -1 ? '' : base.slice(dot + 1);
 }
 
+function normalizeMime(mime: string | null): string {
+  return (mime || '').split(';')[0].trim().toLowerCase();
+}
+
 export function needsServerImagePreview(name: string, mime: string | null): boolean {
-  const m = (mime || '').toLowerCase();
+  const m = normalizeMime(mime);
   if (m === 'image/heic' || m === 'image/heif' || m === 'image/tiff') return true;
   return SERVER_PREVIEW_IMAGE_EXTENSIONS.has(fileExtension(name));
 }
 
 export function isVideoFile(name: string, mime: string | null): boolean {
-  const m = (mime || '').toLowerCase();
+  const m = normalizeMime(mime);
   return m.startsWith('video/') || VIDEO_EXTENSIONS.has(fileExtension(name));
 }
 
 export function isThumbnailable(name: string, mime: string | null): boolean {
-  const m = (mime || '').toLowerCase();
+  const m = normalizeMime(mime);
   const ext = fileExtension(name);
   if (m === 'image/svg+xml' || ext === 'svg') return false;
   if (m.startsWith('image/') || m.startsWith('video/') || m === 'application/pdf') return true;
@@ -155,7 +160,7 @@ export function isThumbnailable(name: string, mime: string | null): boolean {
 }
 
 export function getPreviewKind(name: string, mime: string | null): PreviewKind {
-  const m = (mime || '').toLowerCase();
+  const m = normalizeMime(mime);
   if (m.startsWith('image/') && m !== 'image/svg+xml') {
     return 'image';
   }

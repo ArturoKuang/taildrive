@@ -173,7 +173,11 @@ export function useDownloadQueue(options: UseDownloadQueueOptions) {
 
     const attemptController = new AbortController();
     const onParentAbort = () => attemptController.abort();
-    signal.addEventListener('abort', onParentAbort, { once: true });
+    if (signal.aborted) {
+      attemptController.abort();
+    } else {
+      signal.addEventListener('abort', onParentAbort, { once: true });
+    }
 
     const emitProgress = (force = false) => {
       const now = performance.now();
@@ -314,16 +318,17 @@ export function useDownloadQueue(options: UseDownloadQueueOptions) {
       const maxBlobBytes = isCoarsePointerDevice()
         ? MOBILE_PARALLEL_DOWNLOAD_MAX_BLOB_BYTES
         : PARALLEL_DOWNLOAD_MAX_BLOB_BYTES;
-      if (sizeBytes > maxBlobBytes) {
-        await runNativeStreamDownload(item, signal);
-        updateTask(id, { phase: 'done', downloadedBytes: sizeBytes, progress: 1 });
-        return;
-      }
 
       for (let retry = 0; ; retry++) {
         try {
           signal.throwIfAborted();
           updateTask(id, { phase: 'downloading', errorMessage: null });
+
+          if (sizeBytes > maxBlobBytes) {
+            await runNativeStreamDownload(item, signal);
+            updateTask(id, { phase: 'done', downloadedBytes: sizeBytes, progress: 1 });
+            return;
+          }
 
           let result: { blob: Blob; totalBytes: number };
           if (sizeBytes >= PARALLEL_DOWNLOAD_MIN_BYTES && Boolean(item.etag)) {

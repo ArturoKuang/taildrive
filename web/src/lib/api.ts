@@ -139,8 +139,10 @@ export function getThumbnailUrl(
   path: string,
   size: 128 | 256 | 512 | 1600 = 256,
   ticket?: string | null,
+  version?: string | null,
 ): string {
   const params = new URLSearchParams({ path, size: String(size) });
+  if (version) params.set('v', version);
   if (ticket) params.set('ticket', ticket);
   return `/v1/files/thumbnail?${params.toString()}`;
 }
@@ -190,8 +192,9 @@ export async function fetchThumbnailBlob(
   path: string,
   size: 128 | 256 | 512 | 1600 = 256,
   signal?: AbortSignal,
+  version?: string | null,
 ): Promise<Blob> {
-  const res = await fetch(getThumbnailUrl(path, size), {
+  const res = await fetch(getThumbnailUrl(path, size, null, version), {
     signal,
     headers: authHeaders(),
   });

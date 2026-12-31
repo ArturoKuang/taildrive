@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
-    "test:ui": "node tests/fixtures.mjs",
+    "test:ui": "node tests/fixtures.mjs && node tests/regressions.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

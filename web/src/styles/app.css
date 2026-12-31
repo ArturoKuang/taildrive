@@ -1446,6 +1446,7 @@
 .modal-card {
   width: 100%;
   max-width: 440px;
+  padding: 0;
   background: var(--bg-surface);
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-panel);
@@ -1640,11 +1641,6 @@
     left: 16px;
     right: 16px;
     max-width: none;
-  }
-
-  .inspector {
-    width: 100%;
-    max-width: 360px;
   }
 }
 
@@ -2006,7 +2002,12 @@
   }
 
   .file-table .col-actions {
-    width: 52px;
+    width: 56px;
+  }
+
+  .file-table tbody td:last-child {
+    padding-left: 4px;
+    padding-right: 8px;
   }
 
   .folder-toolbar {
