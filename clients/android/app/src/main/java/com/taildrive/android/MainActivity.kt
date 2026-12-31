@@ -573,6 +573,7 @@ private fun TailDriveApp(
                         updates = {
                             UpdatesSettingsCard(
                                 updateState = updateState,
+                                serverUrl = state.connection?.url,
                                 checkForUpdates = model::checkForUpdates,
                                 toggleAutoCheck = model::setAutoCheckUpdates,
                                 downloadAndInstall = model::downloadAndInstallUpdate,

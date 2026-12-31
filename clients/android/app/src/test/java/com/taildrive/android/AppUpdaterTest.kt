@@ -576,6 +576,13 @@ class AppUpdaterTest {
         sizeBytes = release.sizeBytes.toULong(),
     )
 
+    @Test fun settingsOnlyMentionTheServerWhenItCanServeUpdates() {
+        val https = Connection.parse("https://drive.example.ts.net", "tok").url
+        assertTrue(updateSourceText(https).contains("server first"))
+        assertEquals("Checks GitHub releases.", updateSourceText(Connection.parse("http://100.64.0.9:8787", "tok").url))
+        assertEquals("Checks GitHub releases.", updateSourceText(null))
+    }
+
     @Test fun nativeFailuresUseReadableMessages() {
         val checksum = formatUpdateError(FfiException.Integrity("artifact checksum mismatch (expected aa, got bb)"))
         assertEquals("The update failed its integrity check and was not installed.", checksum)

@@ -209,6 +209,7 @@ internal fun UpdateBanner(
 @Composable
 internal fun UpdatesSettingsCard(
     updateState: UpdateState,
+    serverUrl: String?,
     checkForUpdates: () -> Unit,
     toggleAutoCheck: (Boolean) -> Unit,
     downloadAndInstall: () -> Unit,
@@ -242,7 +243,7 @@ internal fun UpdatesSettingsCard(
                 Column(Modifier.weight(1f)) {
                     Text("Automatically check for updates", style = MaterialTheme.typography.bodyMedium)
                     Text(
-                        "Checks your TailDrive server first, then GitHub releases.",
+                        updateSourceText(serverUrl),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -375,6 +376,14 @@ internal fun UpdatesSettingsCard(
         }
     }
 }
+
+/** Updates are only accepted over HTTPS, so a server reached over plain HTTP is never used for them. */
+internal fun updateSourceText(serverUrl: String?): String =
+    if (serverUrl?.startsWith("https://", ignoreCase = true) == true) {
+        "Checks your TailDrive server first, then GitHub releases."
+    } else {
+        "Checks GitHub releases."
+    }
 
 /** Hands verified APKs to the system installer, asking for the install permission first if needed. */
 @Composable
