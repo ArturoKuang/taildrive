@@ -11,6 +11,7 @@ import androidx.core.content.FileProvider
 import com.taildrive.ffi.FfiException
 import com.taildrive.ffi.TransferObserver
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
@@ -419,6 +420,12 @@ internal object ApkInstaller {
     }
 }
 
+private sealed interface StagedApk {
+    data object Missing : StagedApk
+    data class Rejected(val message: String) : StagedApk
+    data class Ready(val file: File) : StagedApk
+}
+
 internal class AppUpdateController(
     private val scope: CoroutineScope,
     private val backend: UpdateBackend,
@@ -574,8 +581,7 @@ internal class AppUpdateController(
                     }
                     is UpdateCheckOutcome.Available -> {
                         val staged = withContext(ioDispatcher) {
-                            val candidate = stagedApkFile(cacheRoot, outcome.release)
-                            if (isVerifiedStagedApk(candidate, outcome.release)) candidate else null
+                            (checkStagedApk(outcome.release) as? StagedApk.Ready)?.file
                         }
                         mutable.update { existing ->
                             if (existing.phase != startPhase) return@update existing
@@ -615,90 +621,23 @@ internal class AppUpdateController(
     fun downloadAndInstall(connection: Connection?, network: NetworkState) {
         val current = mutable.value
         if (current.isBusy || downloadJob?.isActive == true) return
-        val phase = current.phase
-        when (phase) {
-            is UpdatePhase.ReadyToInstall -> {
-                if (phase.apkFile.isFile) {
-                    actions.trySend(UpdateInstallAction.InstallApk(phase.release, phase.apkFile))
-                    return
-                }
-            }
-            is UpdatePhase.NeedsInstallPermission -> {
-                if (phase.apkFile.isFile) {
-                    permissionPromptOpen = true
-                    actions.trySend(UpdateInstallAction.OpenInstallPermissionSettings(phase.release, phase.apkFile))
-                    return
-                }
-            }
-            else -> Unit
-        }
         val release = current.availableRelease ?: return
-        if (!isAbiSupported()) {
-            mutable.update {
-                it.copy(
-                    phase = UpdatePhase.Error(
-                        "This release requires an arm64-v8a Android device.",
-                        release,
-                    ),
-                )
-            }
-            return
-        }
-
+        val permissionPending = current.phase is UpdatePhase.NeedsInstallPermission
         downloadJob = scope.launch {
             val job = coroutineContext.job
-            val targetFile = stagedApkFile(cacheRoot, release)
             try {
-                val alreadyVerified = withContext(ioDispatcher) { isVerifiedStagedApk(targetFile, release) }
-                if (!alreadyVerified) {
-                    if (network == NetworkState.Offline) {
-                        mutable.update {
-                            it.copy(phase = UpdatePhase.Error("No network connection.", release))
-                        }
-                        return@launch
-                    }
-                    mutable.update {
-                        it.copy(phase = UpdatePhase.Downloading(release, 0L, release.sizeBytes))
-                    }
-                    val serverConnection = connection?.takeIf { network == NetworkState.Connected }
-                    var lastReportMs = 0L
-                    withContext(ioDispatcher) {
-                        updatesCacheDir(cacheRoot).mkdirs()
-                        if (targetFile.exists()) targetFile.delete()
-                        backend.downloadArtifact(
-                            release = release,
-                            destPath = targetFile.absolutePath,
-                            authOrigin = serverConnection?.url,
-                            bearerToken = serverConnection?.token,
-                        ) { downloaded, total ->
-                            val now = clockMs()
-                            val effectiveTotal = if (total > 0L) total else release.sizeBytes
-                            // The native call can outlive a cancel, when a retry may own the phase.
-                            if (!job.isActive) return@downloadArtifact false
-                            if (now - lastReportMs >= 100L || (effectiveTotal > 0L && downloaded >= effectiveTotal)) {
-                                lastReportMs = now
-                                mutable.update { existing ->
-                                    if (job.isActive && existing.phase is UpdatePhase.Downloading) {
-                                        existing.copy(
-                                            phase = UpdatePhase.Downloading(release, downloaded, effectiveTotal),
-                                        )
-                                    } else {
-                                        existing
-                                    }
-                                }
-                            }
-                            true
-                        }
-                    }
-                }
-                val validationError = withContext(ioDispatcher) { validateApk(targetFile) }
-                if (validationError != null) {
-                    withContext(ioDispatcher) { targetFile.delete() }
-                    mutable.update { it.copy(phase = UpdatePhase.Error(validationError, release)) }
+                val cached = checkStagedApk(release)
+                if (cached is StagedApk.Ready && permissionPending) {
+                    permissionPromptOpen = true
+                    actions.trySend(UpdateInstallAction.OpenInstallPermissionSettings(release, cached.file))
                     return@launch
                 }
-                mutable.update { it.copy(phase = UpdatePhase.ReadyToInstall(release, targetFile)) }
-                actions.trySend(UpdateInstallAction.InstallApk(release, targetFile))
+                if (cached == StagedApk.Missing && network == NetworkState.Offline) {
+                    mutable.update { it.copy(phase = UpdatePhase.Error("No network connection.", release)) }
+                    return@launch
+                }
+                val serverConnection = connection?.takeIf { network == NetworkState.Connected }
+                installStaged(release, if (cached == StagedApk.Missing) download(release, serverConnection, job) else cached)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -710,6 +649,68 @@ internal class AppUpdateController(
                 }
             }
         }
+    }
+
+    private fun installStaged(release: AppUpdateRelease, staged: StagedApk) {
+        when (staged) {
+            is StagedApk.Ready -> {
+                mutable.update { it.copy(phase = UpdatePhase.ReadyToInstall(release, staged.file)) }
+                actions.trySend(UpdateInstallAction.InstallApk(release, staged.file))
+            }
+            is StagedApk.Rejected ->
+                mutable.update { it.copy(phase = UpdatePhase.Error(staged.message, release)) }
+            StagedApk.Missing -> mutable.update { it.copy(phase = UpdatePhase.Available(release)) }
+        }
+    }
+
+    /** Every APK passes these checks right before it is offered to the installer. */
+    private suspend fun checkStagedApk(release: AppUpdateRelease): StagedApk = withContext(ioDispatcher) {
+        val file = stagedApkFile(cacheRoot, release)
+        if (!isAbiSupported()) {
+            StagedApk.Rejected("This release requires an arm64-v8a Android device.")
+        } else if (!isVerifiedStagedApk(file, release)) {
+            StagedApk.Missing
+        } else {
+            validateApk(file)?.let { problem ->
+                file.delete()
+                StagedApk.Rejected(problem)
+            } ?: StagedApk.Ready(file)
+        }
+    }
+
+    private suspend fun download(release: AppUpdateRelease, server: Connection?, job: Job): StagedApk {
+        val targetFile = stagedApkFile(cacheRoot, release)
+        mutable.update { it.copy(phase = UpdatePhase.Downloading(release, 0L, release.sizeBytes)) }
+        var lastReportMs = 0L
+        withContext(ioDispatcher) {
+            updatesCacheDir(cacheRoot).mkdirs()
+            if (targetFile.exists()) targetFile.delete()
+            backend.downloadArtifact(
+                release = release,
+                destPath = targetFile.absolutePath,
+                authOrigin = server?.url,
+                bearerToken = server?.token,
+            ) { downloaded, total ->
+                // The native call can outlive a cancel, when a retry may own the phase.
+                if (!job.isActive) return@downloadArtifact false
+                val now = clockMs()
+                val effectiveTotal = if (total > 0L) total else release.sizeBytes
+                if (now - lastReportMs >= 100L || (effectiveTotal > 0L && downloaded >= effectiveTotal)) {
+                    lastReportMs = now
+                    mutable.update { existing ->
+                        if (job.isActive && existing.phase is UpdatePhase.Downloading) {
+                            existing.copy(phase = UpdatePhase.Downloading(release, downloaded, effectiveTotal))
+                        } else {
+                            existing
+                        }
+                    }
+                }
+                true
+            }
+        }
+        val staged = checkStagedApk(release)
+        if (staged == StagedApk.Missing) throw IOException("The downloaded update could not be verified.")
+        return staged
     }
 
     fun cancelDownload() {
@@ -728,12 +729,9 @@ internal class AppUpdateController(
         permissionPromptOpen = false
         val pending = mutable.value.phase as? UpdatePhase.NeedsInstallPermission ?: return
         if (!granted) return
-        if (!pending.apkFile.isFile) {
-            mutable.update { it.copy(phase = UpdatePhase.Available(pending.release)) }
-            return
-        }
         mutable.update { it.copy(phase = UpdatePhase.ReadyToInstall(pending.release, pending.apkFile)) }
-        actions.trySend(UpdateInstallAction.InstallApk(pending.release, pending.apkFile))
+        downloadJob?.cancel()
+        downloadJob = scope.launch { installStaged(pending.release, checkStagedApk(pending.release)) }
     }
 
     fun markInstallError(release: AppUpdateRelease, message: String) {

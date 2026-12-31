@@ -136,6 +136,47 @@ class AppUpdateControllerTest {
         assertEquals(1, downloads.size)
     }
 
+    // A cached APK gets the same checks as a fresh download.
+
+    @Test fun changedCachedApkIsDownloadedAgainInsteadOfInstalled() = harness {
+        find(fromGithub)
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        nextAction()
+        staged(fromGithub).writeText("changed on disk")
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        assertEquals(2, downloads.size)
+        assertTrue(isVerifiedStagedApk(staged(fromGithub), fromGithub))
+    }
+
+    @Test fun changedApkIsNotInstalledAfterThePermissionIsGranted() = harness {
+        stage(fromGithub)
+        controller.markInstallPermissionRequired(fromGithub, staged(fromGithub))
+        staged(fromGithub).writeText("changed on disk")
+        controller.onInstallPermissionResult(granted = true)
+        assertNull(nextAction())
+        assertEquals(UpdatePhase.Available(fromGithub), phase)
+    }
+
+    @Test fun cachedApkOfAnotherPackageIsRejected() = harness {
+        stage(fromGithub)
+        apkProblem = "wrong package"
+        find(fromGithub)
+        assertEquals(UpdatePhase.Available(fromGithub), phase)
+        controller.markInstallPermissionRequired(fromGithub, stage(fromGithub))
+        controller.onInstallPermissionResult(granted = true)
+        assertNull(nextAction())
+        assertEquals(UpdatePhase.Error("wrong package", fromGithub), phase)
+    }
+
+    @Test fun cachedApkIsNotInstalledOnAnUnsupportedDevice() = harness {
+        abiSupported = false
+        stage(fromGithub)
+        find(fromGithub)
+        controller.downloadAndInstall(null, NetworkState.Disconnected)
+        assertNull(nextAction())
+        assertTrue((phase as UpdatePhase.Error).message.contains("arm64-v8a"))
+    }
+
     // Progress belongs to its own download.
 
     @Test fun lateProgressFromACancelledDownloadIsIgnored() = harness {
