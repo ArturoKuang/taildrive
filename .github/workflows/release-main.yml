@@ -205,7 +205,140 @@ jobs:
             --manifest "${{ runner.temp }}/release-dist/server-manifest.json" \
             --output "${{ runner.temp }}/release-dist/server-manifest.json.sig"
 
+      - name: Check that nothing blocks this release
+        # Runs before anything is replaced or published.
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set +x
+          # Drafts are listed only for tokens with push access (contents: write).
+          drafts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+              --jq '.[] | select(.draft) | .tag_name') || {
+            echo "::error::Releases could not be listed to look for drafts. Nothing was changed."
+            exit 1
+          }
+          for tag in "$TAG" main-latest; do
+            if printf '%s\n' "$drafts" | grep -qxF "$tag"; then
+              echo "::error::A draft release for $tag exists. Nothing was changed. Look at that" \
+                "draft on the releases page, delete it by hand, then re-run this job."
+              exit 1
+            fi
+          done
+          /usr/bin/python3 scripts/release-restart-server.py \
+            --preflight --env-file "$HOME/.taildrive/taildrive.env"
+
+      - name: Auto-update TailDrive server and publish local releases on macmini-ci
+        timeout-minutes: 10
+        env:
+          RELEASE_DIR: ${{ runner.temp }}/release-dist
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          # This log is public: keep tracing off so private paths are never echoed.
+          set +x
+          set -eu
+          # The tools' own errors name private paths and files, so drop them and say
+          # which operation failed instead. fd 3 keeps the real stderr.
+          exec 3>&2 2>/dev/null
+          what="read the server settings"
+          trap 'echo "::error::Failed to $what."' ERR
+          env_file="$HOME/.taildrive/taildrive.env"
+          releases_dir="$HOME/.taildrive/releases"
+          bin_dir="$HOME/.local/bin"
+
+          # 1. Auto-update taildrive-server + web UI first so server is ahead of clients.
+          if [ -f "$env_file" ]; then
+            if ! grep -q '^TAILDRIVE_RELEASES_DIR=' "$env_file"; then
+              printf '\nTAILDRIVE_RELEASES_DIR=%s\n' "$releases_dir" >> "$env_file"
+            fi
+            web_dir=$(awk -F= '/^TAILDRIVE_WEB_DIR=/{print substr($0, index($0, "=")+1); exit}' "$env_file" || true)
+          else
+            web_dir=""
+          fi
+
+          what="unpack the new server"
+          stage=$(mktemp -d)
+          trap 'rm -rf "$stage"' EXIT
+          tar -xzf "$RELEASE_DIR/taildrive-server-darwin-arm64-${SHORT_SHA}.tar.gz" -C "$stage"
+          chmod 755 "$stage/taildrive-server"
+          "$stage/taildrive-server" --version
+
+          what="install the server binaries"
+          mkdir -p "$bin_dir"
+          install -m 755 "$stage/taildrive-server" "$bin_dir/.taildrive-server.new.$$"
+          mv "$bin_dir/.taildrive-server.new.$$" "$bin_dir/taildrive-server"
+          thumb_replaced=no
+          web_replaced=no
+          if [ -f "$stage/taildrive-media-thumb" ]; then
+            thumb_replaced=yes
+            install -m 755 "$stage/taildrive-media-thumb" "$bin_dir/.taildrive-media-thumb.new.$$"
+            mv "$bin_dir/.taildrive-media-thumb.new.$$" "$bin_dir/taildrive-media-thumb"
+          fi
+
+          if [ -n "$web_dir" ] && [ -d "$stage/web-dist" ]; then
+            web_replaced=yes
+            what="install the web UI"
+            parent_web=$(dirname "$web_dir")
+            mkdir -p "$parent_web"
+            rm -rf "${web_dir}.new.$$" "${web_dir}.bak.$$"
+            cp -R "$stage/web-dist" "${web_dir}.new.$$"
+            if [ -e "$web_dir" ]; then
+              mv "$web_dir" "${web_dir}.bak.$$"
+            fi
+            mv "${web_dir}.new.$$" "$web_dir"
+            rm -rf "${web_dir}.bak.$$"
+          fi
+
+          # Restart server BEFORE publishing the new manifest pointer so clients never
+          # pull a newer client release before the matching server is running.
+          # A failure here (server not restarted, or not healthy on this version) stops the
+          # step, so neither the server manifest below nor the GitHub release is published.
+          /usr/bin/python3 scripts/release-restart-server.py \
+            --version "$VERSION" --env-file "$env_file" --releases-dir "$releases_dir" \
+            --thumb-replaced "$thumb_replaced" --web-replaced "$web_replaced" 2>&3 || exit 1
+
+          # 2. Only now add the downloads and signed manifest to ~/.taildrive/releases/
+          trap 'echo "::error::Failed to $what. The new server is running and healthy, but its" \
+            "local downloads or manifest may not match. GitHub was not updated by this run." \
+            "Re-running this same job repairs it, as long as no newer release has been published."' ERR
+          what="copy the downloads"
+          mkdir -p "$releases_dir/artifacts"
+          for file in \
+            "$RELEASE_DIR/TailDrive-macos-arm64-${SHORT_SHA}.zip" \
+            "$RELEASE_DIR/taildrive-server-darwin-arm64-${SHORT_SHA}.tar.gz" \
+            "$RELEASE_DIR/TailDrive-android-arm64-${SHORT_SHA}.apk"
+          do
+            if [ -f "$file" ]; then
+              base=$(basename "$file")
+              cp "$file" "$releases_dir/artifacts/.${base}.new.$$"
+              mv "$releases_dir/artifacts/.${base}.new.$$" "$releases_dir/artifacts/${base}"
+            fi
+          done
+
+          # Atomically publish the signed server manifest pointer.
+          what="publish the server manifest"
+          cp "$RELEASE_DIR/server-manifest.json.sig" "$releases_dir/.manifest.json.sig.new.$$"
+          mv "$releases_dir/.manifest.json.sig.new.$$" "$releases_dir/manifest.json.sig"
+          cp "$RELEASE_DIR/server-manifest.json" "$releases_dir/.manifest.json.new.$$"
+          mv "$releases_dir/.manifest.json.new.$$" "$releases_dir/manifest.json"
+
+          # Keep the 5 most recent artifacts per prefix in ~/.taildrive/releases/artifacts.
+          for prefix in "TailDrive-macos-arm64-" "taildrive-server-darwin-arm64-" "TailDrive-android-arm64-"; do
+            python3 - "$releases_dir/artifacts" "$prefix" <<'PY' || echo "::warning::Old release files could not be cleaned up."
+          import pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          prefix = sys.argv[2]
+          matches = sorted(root.glob(f"{prefix}*"), key=lambda p: p.stat().st_mtime, reverse=True)
+          for old_file in matches[5:]:
+              old_file.unlink(missing_ok=True)
+          PY
+          done
+
       - name: Publish immutable GitHub release and update main-latest pointer
+        # Keep this after the server update: main-latest is what clients fall back to, so
+        # nothing goes public unless that step (with its health check) succeeded.
         timeout-minutes: 10
         env:
           GH_TOKEN: ${{ github.token }}
@@ -263,90 +396,4 @@ jobs:
             | tail -n +11 || true)
           for old_tag in $old_tags; do
             gh release delete "$old_tag" --yes --cleanup-tag || true
-          done
-
-      - name: Auto-update TailDrive server and publish local releases on macmini-ci
-        timeout-minutes: 10
-        env:
-          RELEASE_DIR: ${{ runner.temp }}/release-dist
-          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
-        run: |
-          set -eu
-          env_file="$HOME/.taildrive/taildrive.env"
-          releases_dir="$HOME/.taildrive/releases"
-          bin_dir="$HOME/.local/bin"
-
-          # 1. Auto-update taildrive-server + web UI first so server is ahead of clients.
-          if [ -f "$env_file" ]; then
-            if ! grep -q '^TAILDRIVE_RELEASES_DIR=' "$env_file"; then
-              printf '\nTAILDRIVE_RELEASES_DIR=%s\n' "$releases_dir" >> "$env_file"
-            fi
-            web_dir=$(awk -F= '/^TAILDRIVE_WEB_DIR=/{print substr($0, index($0, "=")+1); exit}' "$env_file" || true)
-          else
-            web_dir=""
-          fi
-
-          stage=$(mktemp -d)
-          trap 'rm -rf "$stage"' EXIT
-          tar -xzf "$RELEASE_DIR/taildrive-server-darwin-arm64-${SHORT_SHA}.tar.gz" -C "$stage"
-          chmod 755 "$stage/taildrive-server"
-          "$stage/taildrive-server" --version
-
-          mkdir -p "$bin_dir"
-          install -m 755 "$stage/taildrive-server" "$bin_dir/.taildrive-server.new.$$"
-          mv "$bin_dir/.taildrive-server.new.$$" "$bin_dir/taildrive-server"
-          if [ -f "$stage/taildrive-media-thumb" ]; then
-            install -m 755 "$stage/taildrive-media-thumb" "$bin_dir/.taildrive-media-thumb.new.$$"
-            mv "$bin_dir/.taildrive-media-thumb.new.$$" "$bin_dir/taildrive-media-thumb"
-          fi
-
-          if [ -n "$web_dir" ] && [ -d "$stage/web-dist" ]; then
-            parent_web=$(dirname "$web_dir")
-            mkdir -p "$parent_web"
-            rm -rf "${web_dir}.new.$$" "${web_dir}.bak.$$"
-            cp -R "$stage/web-dist" "${web_dir}.new.$$"
-            if [ -e "$web_dir" ]; then
-              mv "$web_dir" "${web_dir}.bak.$$"
-            fi
-            mv "${web_dir}.new.$$" "$web_dir"
-            rm -rf "${web_dir}.bak.$$"
-          fi
-
-          # 2. Publish artifacts + signed server manifest into ~/.taildrive/releases/
-          mkdir -p "$releases_dir/artifacts"
-          for file in \
-            "$RELEASE_DIR/TailDrive-macos-arm64-${SHORT_SHA}.zip" \
-            "$RELEASE_DIR/taildrive-server-darwin-arm64-${SHORT_SHA}.tar.gz" \
-            "$RELEASE_DIR/TailDrive-android-arm64-${SHORT_SHA}.apk"
-          do
-            if [ -f "$file" ]; then
-              base=$(basename "$file")
-              cp "$file" "$releases_dir/artifacts/.${base}.new.$$"
-              mv "$releases_dir/artifacts/.${base}.new.$$" "$releases_dir/artifacts/${base}"
-            fi
-          done
-
-          # Restart server BEFORE publishing the new manifest pointer so clients never
-          # pull a newer client release before the matching server is running.
-          uid=$(id -u)
-          if launchctl print "gui/${uid}/com.local.taildrive-server" >/dev/null 2>&1; then
-            launchctl kickstart -k "gui/${uid}/com.local.taildrive-server"
-          fi
-
-          # Atomically publish the signed server manifest pointer.
-          cp "$RELEASE_DIR/server-manifest.json.sig" "$releases_dir/.manifest.json.sig.new.$$"
-          mv "$releases_dir/.manifest.json.sig.new.$$" "$releases_dir/manifest.json.sig"
-          cp "$RELEASE_DIR/server-manifest.json" "$releases_dir/.manifest.json.new.$$"
-          mv "$releases_dir/.manifest.json.new.$$" "$releases_dir/manifest.json"
-
-          # Keep the 5 most recent artifacts per prefix in ~/.taildrive/releases/artifacts.
-          for prefix in "TailDrive-macos-arm64-" "taildrive-server-darwin-arm64-" "TailDrive-android-arm64-"; do
-            python3 - "$releases_dir/artifacts" "$prefix" <<'PY'
-          import pathlib, sys
-          root = pathlib.Path(sys.argv[1])
-          prefix = sys.argv[2]
-          matches = sorted(root.glob(f"{prefix}*"), key=lambda p: p.stat().st_mtime, reverse=True)
-          for old_file in matches[5:]:
-              old_file.unlink(missing_ok=True)
-          PY
           done
