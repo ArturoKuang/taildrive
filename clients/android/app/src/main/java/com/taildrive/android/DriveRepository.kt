@@ -43,7 +43,11 @@ internal data class Connection(val url: String, val token: String) {
 }
 
 private fun String.isTailnetAddress(): Boolean {
-    val octets = split('.').mapNotNull(String::toIntOrNull)
+    val octets = split('.').map { part ->
+        val value = part.toIntOrNull() ?: return false
+        if (value.toString() != part) return false
+        value
+    }
     return octets.size == 4 && octets[0] == 100 && octets[1] in 64..127 &&
         octets.all { it in 0..255 }
 }
