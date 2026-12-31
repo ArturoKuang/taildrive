@@ -1963,7 +1963,16 @@ final class SyncWorker: @unchecked Sendable {
             guard let (localEntry, current, etag) = prep else { return }
 
             let target = try mirror.destination(for: path)
-            try mirror.validate(target, expected: localEntry, path: path)
+            do {
+                try mirror.validate(target, expected: localEntry, path: path)
+            } catch SyncError.changed where FileManager.default.fileExists(atPath: target.path) {
+                // The path is not blocked, so the next scan may upload the new version at once.
+                markUnavailable(path, in: state)
+                deliver(.transfer(Transfer(
+                    path: path, progress: nil, bytesPerSecond: 0, state: .stillChanging, direction: .upload
+                )))
+                return
+            }
             if current == nil, try remoteItem(path) != nil { throw SyncError.changed(path) }
 
             let observer = ProgressReporter(path: path, direction: .upload, control: control, deliver: deliver)

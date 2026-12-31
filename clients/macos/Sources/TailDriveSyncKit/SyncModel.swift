@@ -21,7 +21,9 @@ public struct Transfer: Identifiable {
 
     public enum State {
         case active
-        case retrying(Int)
+        case retrying(Int, reason: String)
+        /// The file changes while it is read, so it uploads after the changes stop.
+        case stillChanging
         case failed(String)
         case cancelled
     }
@@ -237,7 +239,7 @@ public final class SyncModel: ObservableObject {
         for transfer in transfers {
             guard !cancelledPaths.contains(transfer.path) else { continue }
             switch transfer.state {
-            case .failed, .retrying:
+            case .failed, .retrying, .stillChanging:
                 attempts.removeValue(forKey: transfer.path)
                 retryDates.removeValue(forKey: transfer.path)
                 worker.control.unblock(transfer.path)
@@ -787,7 +789,11 @@ public final class SyncModel: ObservableObject {
                 retryDates[path] = retryDate
                 scanDate = min(scanDate, retryDate)
                 self.attempts[path] = attempts + 1
-                state = .retrying(attempts + 1)
+                if case .Http(_, "ERR_SOURCE_CHANGED", _, _)? = error as? FfiError {
+                    state = .stillChanging
+                } else {
+                    state = .retrying(attempts + 1, reason: Self.message(for: error))
+                }
             } else {
                 state = .failed(Self.message(for: error))
             }
