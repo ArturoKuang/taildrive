@@ -48,6 +48,14 @@ struct LocalEntry: Equatable {
     }
 }
 
+/// A placeholder found somewhere other than the path it was written for, because the user renamed,
+/// moved or copied it. Its cloud content is still stored at `source`.
+struct MovedPlaceholder {
+    let source: String
+    let stub: PlaceholderStub
+    let entry: LocalEntry
+}
+
 struct LocalMirror {
     let root: URL
     private let files = FileManager.default
@@ -58,6 +66,10 @@ struct LocalMirror {
     private(set) var skipped: [String: Error] = [:]
     /// Items that disappeared during the last scan. The next scan decides what happened to them.
     private(set) var vanished: Set<String> = []
+    /// Placeholders the user moved or copied, by their new path.
+    private(set) var moved: [String: MovedPlaceholder] = [:]
+    /// Empty `<name>.taildrive` files without metadata, as actual path by the path they stand for.
+    private(set) var damaged: [String: String] = [:]
 
     init(root: URL) { self.root = root }
 
@@ -101,6 +113,8 @@ struct LocalMirror {
         var uncachedFiles: [(path: String, filePath: String, stamp: FileStamp)] = []
         var nextSkipped: [String: Error] = [:]
         var nextVanished: Set<String> = []
+        var nextMoved: [String: MovedPlaceholder] = [:]
+        var nextDamaged: [String: String] = [:]
         func skip(_ path: String, at filePath: String, _ error: Error) {
             if Self.lstatMode(filePath) == nil {
                 nextVanished.insert(path)
@@ -183,6 +197,21 @@ struct LocalMirror {
                             }
                             continue
                         }
+                        let fileURL = URL(fileURLWithPath: filePath, isDirectory: false)
+                        if let other = PlaceholderStub.read(from: fileURL),
+                           let source = try? TailDriveFFI.normalizeDrivePath(raw: other.path) {
+                            nextMoved[logicalPath] = MovedPlaceholder(
+                                source: source, stub: other,
+                                entry: LocalEntry(
+                                    kind: .file, size: other.sizeBytes, sha256: other.sha256,
+                                    materialization: .placeholder, stamp: stamp
+                                )
+                            )
+                            continue
+                        }
+                        if stamp.size == 0, let actual = try? Self.normalizeChildPath(parent: parent, name: name) {
+                            nextDamaged[logicalPath] = actual
+                        }
                     }
 
                     guard let path = childPath(parent, name, at: filePath) else { continue }
@@ -264,6 +293,8 @@ struct LocalMirror {
         placeholders = nextPlaceholders
         skipped = nextSkipped
         vanished = nextVanished
+        moved = nextMoved
+        damaged = nextDamaged
         return entries
     }
 
@@ -357,9 +388,54 @@ struct LocalMirror {
     ) throws -> String {
         let original = try destination(for: path)
         try validate(original, expected: expected, path: path)
-        let source = expected.materialization == .placeholder
-            ? PlaceholderStub.placeholderURL(for: original)
-            : original
+        let isPlaceholder = expected.materialization == .placeholder
+        return try moveToConflictName(
+            isPlaceholder ? PlaceholderStub.placeholderURL(for: original) : original,
+            path: path, isPlaceholder: isPlaceholder, occupiedRemotePaths: occupiedRemotePaths
+        )
+    }
+
+    /// Renames a moved placeholder whose new name is already taken by other content.
+    func setAside(_ moved: MovedPlaceholder, at path: String, occupiedRemotePaths: Set<String>) throws {
+        let url = try confirmedURL(of: moved, at: path)
+        _ = try moveToConflictName(url, path: path, isPlaceholder: true, occupiedRemotePaths: occupiedRemotePaths)
+    }
+
+    /// Rewrites a moved placeholder in place once its content is stored under `item.path`.
+    func adopt(_ moved: MovedPlaceholder, as item: FileItem, server: URL) throws {
+        let url = try confirmedURL(of: moved, at: item.path)
+        guard let stub = PlaceholderStub(item: item, server: server) else { throw SyncError.changed(item.path) }
+        try PlaceholderStub.write(stub, to: url)
+    }
+
+    /// Replaces a moved placeholder with its downloaded content.
+    func materialize(_ moved: MovedPlaceholder, from staged: URL, at path: String) throws {
+        let stubURL = try confirmedURL(of: moved, at: path)
+        try files.moveItem(at: staged, to: destination(for: path))
+        try files.removeItem(at: stubURL)
+    }
+
+    /// Writes fresh metadata to an empty placeholder that lost its extended attributes.
+    func repairPlaceholder(for item: FileItem, server: URL) throws {
+        let url = try placeholderDestination(for: item.path)
+        var status = stat()
+        guard let stub = PlaceholderStub(item: item, server: server),
+              try Self.lstatMode(destination(for: item.path).path) == nil,
+              lstat(url.path, &status) == 0, status.st_mode & S_IFMT == S_IFREG, status.st_size == 0 else {
+            throw SyncError.changed(item.path)
+        }
+        try PlaceholderStub.write(stub, to: url)
+    }
+
+    private func confirmedURL(of moved: MovedPlaceholder, at path: String) throws -> URL {
+        let url = try placeholderDestination(for: path)
+        guard PlaceholderStub.read(from: url) == moved.stub else { throw SyncError.changed(path) }
+        return url
+    }
+
+    private func moveToConflictName(
+        _ source: URL, path: String, isPlaceholder: Bool, occupiedRemotePaths: Set<String>
+    ) throws -> String {
         let host = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -368,7 +444,7 @@ struct LocalMirror {
             let tag = attempt == 0 ? timestamp : "\(timestamp)-\(attempt)"
             let sibling = try TailDriveFFI.formatConflictPath(path: path, host: host, ts: tag)
             let url = try destination(for: sibling)
-            let target = expected.materialization == .placeholder
+            let target = isPlaceholder
                 ? PlaceholderStub.placeholderURL(for: url)
                 : url
             if occupiedRemotePaths.contains(sibling) { continue }

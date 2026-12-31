@@ -225,4 +225,146 @@ extension TailDriveSyncKitTests {
             XCTAssertEqual(try rig.remoteText("secret.txt"), "edited")
         }
     }
+
+    func testRenamingAPlaceholderMovesItsCloudContent() throws {
+        try withRig { rig in
+            try rig.seed("cam/a.txt", "photo a", onlineOnly: "cam")
+            let worker = try rig.worker()
+            try worker.sync { _ in }
+            try FileManager.default.moveItem(at: rig.stub("cam/a.txt"), to: rig.stub("cam/b.txt"))
+
+            try worker.sync { _ in }
+            try worker.sync { _ in }
+
+            XCTAssertEqual(try rig.remotePaths(), ["cam", "cam/b.txt"])
+            XCTAssertEqual(try? rig.remoteText("cam/b.txt"), "photo a")
+            XCTAssertNotNil(PlaceholderStub.read(from: rig.stub("cam/b.txt"), expectedPath: "cam/b.txt"))
+        }
+    }
+
+    func testRenamingAnOnlineOnlyFolderKeepsItsContentOnlineOnly() throws {
+        try withRig { rig in
+            try rig.seed("cam/a.txt", "photo a", onlineOnly: "cam")
+            try rig.seed("cam/sub/b.txt", "photo b")
+            let worker = try rig.worker()
+            try worker.sync { _ in }
+            try FileManager.default.moveItem(
+                at: rig.folder.appendingPathComponent("cam"), to: rig.folder.appendingPathComponent("trip")
+            )
+
+            try worker.sync { _ in }
+            try worker.sync { _ in }
+
+            XCTAssertEqual(try rig.remotePaths(), ["trip", "trip/a.txt", "trip/sub", "trip/sub/b.txt"])
+            XCTAssertEqual(try? rig.remoteText("trip/a.txt"), "photo a")
+            XCTAssertEqual(try? rig.remoteText("trip/sub/b.txt"), "photo b")
+            XCTAssertNotNil(PlaceholderStub.read(from: rig.stub("trip/sub/b.txt"), expectedPath: "trip/sub/b.txt"))
+        }
+    }
+
+    func testDuplicatedPlaceholderCopiesCloudContentInsteadOfUploadingTheStub() throws {
+        try withRig { rig in
+            try rig.seed("cam/a.txt", "photo a", onlineOnly: "cam")
+            let worker = try rig.worker()
+            try worker.sync { _ in }
+            try FileManager.default.copyItem(at: rig.stub("cam/a.txt"), to: rig.stub("cam/copy.txt"))
+
+            try worker.sync { _ in }
+            try worker.sync { _ in }
+
+            XCTAssertEqual(try rig.remotePaths(), ["cam", "cam/a.txt", "cam/copy.txt"])
+            XCTAssertEqual(try? rig.remoteText("cam/copy.txt"), "photo a")
+        }
+    }
+
+    func testPlaceholderStrippedOfAttributesIsRepairedNotDeletedRemotely() throws {
+        try withRig { rig in
+            try rig.seed("cam/a.txt", "photo a", onlineOnly: "cam")
+            let worker = try rig.worker()
+            try worker.sync { _ in }
+            XCTAssertEqual(removexattr(rig.stub("cam/a.txt").path, PlaceholderStub.xattrName, 0), 0)
+
+            try worker.sync { _ in }
+            try worker.sync { _ in }
+
+            XCTAssertEqual(try rig.remotePaths(), ["cam", "cam/a.txt"])
+            XCTAssertNotNil(PlaceholderStub.read(from: rig.stub("cam/a.txt"), expectedPath: "cam/a.txt"))
+        }
+    }
+
+    func testSwappingTwoPlaceholdersSwapsTheirCloudContent() throws {
+        try withRig { rig in
+            let files = FileManager.default
+            try rig.seed("cam/a.txt", "photo a", onlineOnly: "cam")
+            try rig.seed("cam/b.txt", "photo b")
+            let worker = try rig.worker()
+            try worker.sync { _ in }
+            try files.moveItem(at: rig.stub("cam/a.txt"), to: rig.stub("cam/tmp"))
+            try files.moveItem(at: rig.stub("cam/b.txt"), to: rig.stub("cam/a.txt"))
+            try files.moveItem(at: rig.stub("cam/tmp"), to: rig.stub("cam/b.txt"))
+
+            for _ in 0..<2 { try worker.sync { _ in } }
+
+            XCTAssertEqual(try rig.remotePaths(), ["cam", "cam/a.txt", "cam/b.txt"])
+            XCTAssertEqual(try rig.remoteText("cam/a.txt"), "photo b")
+            XCTAssertEqual(try rig.remoteText("cam/b.txt"), "photo a")
+            XCTAssertNotNil(PlaceholderStub.read(from: rig.stub("cam/a.txt"), expectedPath: "cam/a.txt"))
+        }
+    }
+
+    func testMovedPlaceholderNeverReplacesNewerContentAtItsNewName() throws {
+        try withRig { rig in
+            let files = FileManager.default
+            try rig.seed("cam/a.txt", "photo a", onlineOnly: "cam")
+            let worker = try rig.worker()
+            try worker.sync { _ in }
+            try rig.seed("cam/b.txt", "added elsewhere")
+            try files.moveItem(at: rig.stub("cam/a.txt"), to: rig.stub("cam/b.txt"))
+
+            for _ in 0..<3 { try worker.sync { _ in } }
+
+            let paths = try rig.remotePaths().filter { $0 != "cam" }
+            XCTAssertEqual(Set(try paths.map(rig.remoteText)), ["photo a", "added elsewhere"])
+            XCTAssertEqual(try rig.remoteText("cam/b.txt"), "added elsewhere")
+            XCTAssertEqual(paths.count, 2)
+        }
+    }
+
+    func testFailedPlaceholderMoveKeepsTheOriginalCloudFile() throws {
+        try withRig { rig in
+            try rig.seed("cam/a.txt", "photo a", onlineOnly: "cam")
+            let worker = try rig.worker()
+            try worker.sync { _ in }
+            try FileManager.default.moveItem(at: rig.stub("cam/a.txt"), to: rig.stub("cam/b.txt"))
+            worker.control.block("cam/b.txt")
+            for _ in 0..<2 { try worker.sync { _ in } }
+            XCTAssertEqual(try rig.remotePaths(), ["cam", "cam/a.txt"])
+
+            worker.control.unblock("cam/b.txt")
+            try worker.sync { _ in }
+            XCTAssertEqual(try rig.remotePaths(), ["cam", "cam/b.txt"])
+            XCTAssertEqual(try rig.remoteText("cam/b.txt"), "photo a")
+        }
+    }
+
+    func testPlaceholderMovedIntoAConflictingFolderKeepsItsCloudContent() throws {
+        try withRig { rig in
+            let files = FileManager.default
+            try rig.seed("cam/a.txt", "photo a", onlineOnly: "cam")
+            let worker = try rig.worker()
+            try worker.sync { _ in }
+            try rig.seed("trip", "a file named trip")
+            try files.createDirectory(at: rig.folder.appendingPathComponent("trip"), withIntermediateDirectories: false)
+            try files.moveItem(at: rig.stub("cam/a.txt"), to: rig.stub("trip/a.txt"))
+
+            try worker.sync { _ in }
+            XCTAssertTrue(try rig.remotePaths().contains("cam/a.txt"))
+            for _ in 0..<2 { try worker.sync { _ in } }
+
+            let moved = try XCTUnwrap(rig.remotePaths().first { $0.hasSuffix("/a.txt") })
+            XCTAssertTrue(moved.hasPrefix("trip (conflict "))
+            XCTAssertEqual(try rig.remoteText(moved), "photo a")
+            XCTAssertEqual(try rig.remoteText("trip"), "a file named trip")
+        }
+    }
 }

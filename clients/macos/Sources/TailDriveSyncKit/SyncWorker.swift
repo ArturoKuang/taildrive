@@ -264,6 +264,7 @@ private final class SyncCycleState: @unchecked Sendable {
     var reservedUploadGrowth: UInt64 = 0
     var didMutateRemote = false
     var transportError: FfiError?
+    var moved: [String: MovedPlaceholder] = [:]
 
     init(local: [String: LocalEntry], remote: [String: FileItem], quota: QuotaInfo) {
         self.local = local
@@ -474,6 +475,8 @@ final class SyncWorker: @unchecked Sendable {
             mirror.removeStalePlaceholderIfPresent(for: path)
         }
 
+        prepareDisplacedPlaceholders(state: state, deliver: safeDeliver)
+
         let localEntries = state.local.map { path, entry in
             SyncEntry(path: path, kind: entry.kind, sha256: entry.sha256)
         }
@@ -494,6 +497,10 @@ final class SyncWorker: @unchecked Sendable {
             localEntries: localEntries, remoteEntries: remoteEntries, baselineEntries: baselineEntries
         ).filter { !state.unavailable.contains($0.path) && !hasAncestor($0.path, in: state.unavailable) }
         let planned = Set(actions.map(\.path)).union(skippedPaths)
+        for (path, moved) in state.moved where !planned.contains(path) {
+            // Inside a conflicting folder that is about to be renamed. Keep the content until then.
+            state.unavailable.insert(moved.source)
+        }
         let current = Set(state.local.keys).union(state.remote.keys)
         let initialRecent: [String] = try stateLock.withLock {
             var dirty = false
@@ -537,8 +544,13 @@ final class SyncWorker: @unchecked Sendable {
         var uploadActions: [SyncAction] = []
         var downloadActions: [SyncAction] = []
         var deletesByDepth: [Int: [SyncAction]] = [:]
+        var relocations: [String] = []
 
         for action in actions {
+            if state.moved[action.path] != nil {
+                relocations.append(action.path)
+                continue
+            }
             switch action {
             case .createLocalFolder, .conflict:
                 localStructural.append(action)
@@ -564,6 +576,14 @@ final class SyncWorker: @unchecked Sendable {
             guard control.permits() else { return }
             try runParallelRemoteFolderWave(remoteFoldersByDepth[depth] ?? [], state: state, deliver: safeDeliver)
         }
+
+        // Wave A3: move cloud content to follow placeholders the user renamed, moved or copied.
+        // This runs before uploads and deletes can touch the paths that content still lives at.
+        guard control.permits() else { return }
+        uploadActions += try relocateMovedPlaceholders(
+            relocations, newFolders: Set(remoteFoldersByDepth.values.joined().map(\.path)),
+            state: state, deliver: safeDeliver
+        )
 
         // Wave B: full-duplex parallel file uploads AND downloads.
         guard control.permits() else { return }
@@ -1405,6 +1425,196 @@ final class SyncWorker: @unchecked Sendable {
         }
     }
 
+    /// Reconciles placeholders that do not match their path before planning, so none of them is
+    /// mistaken for an empty user file or makes its cloud copy look deleted.
+    private func prepareDisplacedPlaceholders(state: SyncCycleState, deliver: (SyncUpdate) -> Void) {
+        for (path, actual) in mirror.damaged {
+            guard state.local[path] == nil, state.remote[actual] == nil,
+                  let item = state.remote[path], item.kind == .file else { continue }
+            state.local.removeValue(forKey: actual)
+            do {
+                try mirror.repairPlaceholder(for: item, server: serverURL)
+                state.local[path] = LocalEntry(
+                    kind: .file, size: item.sizeBytes, sha256: item.sha256, materialization: .placeholder
+                )
+            } catch {
+                state.unavailable.formUnion([path, actual])
+            }
+        }
+        for (path, moved) in mirror.moved {
+            do {
+                if state.local[path] != nil {
+                    // A real item already has this name. Keep both and follow the placeholder next time.
+                    state.unavailable.insert(moved.source)
+                    try mirror.setAside(moved, at: path, occupiedRemotePaths: Set(state.remote.keys))
+                    deliver(.rescan)
+                } else if let item = state.remote[path], item.kind == .file, item.sha256 == moved.stub.sha256 {
+                    // The content is already here, for example after quitting mid-move.
+                    try mirror.adopt(moved, as: item, server: serverURL)
+                    state.local[path] = LocalEntry(
+                        kind: .file, size: item.sizeBytes, sha256: item.sha256, materialization: .placeholder
+                    )
+                } else {
+                    state.local[path] = moved.entry
+                    state.moved[path] = moved
+                }
+            } catch {
+                state.unavailable.formUnion([path, moved.source])
+            }
+        }
+    }
+
+    /// Copies cloud content to the new path of each moved placeholder. The planner then deletes the
+    /// old path only if the user really moved it. A failure keeps the old path untouched.
+    /// Returns uploads for content that had to be brought back to disk first.
+    private func relocateMovedPlaceholders(
+        _ paths: [String],
+        newFolders: Set<String>,
+        state: SyncCycleState,
+        deliver: @escaping (SyncUpdate) -> Void
+    ) throws -> [SyncAction] {
+        guard !paths.isEmpty else { return [] }
+        // Swapped or chained names overwrite each other's source, so those go through local disk.
+        let targets = Set(paths)
+        let needsLocalCopy = Set(paths.filter { state.moved[$0].map { targets.contains($0.source) } ?? false })
+        restoreOnlineOnlyMode(for: paths, newFolders: newFolders, state: state)
+
+        for wave in [paths.filter(needsLocalCopy.contains), paths.filter { !needsLocalCopy.contains($0) }] {
+            let queue = DispatchQueue(label: "com.taildrive.macos.relocate", qos: .utility, attributes: .concurrent)
+            let sem = DispatchSemaphore(value: maxConcurrentDownloads)
+            let group = DispatchGroup()
+            for path in wave {
+                guard let moved = state.moved[path] else { continue }
+                sem.wait()
+                group.enter()
+                queue.async { [self] in
+                    defer {
+                        sem.signal()
+                        group.leave()
+                    }
+                    do {
+                        try relocate(
+                            moved, to: path, keepLocal: needsLocalCopy.contains(path), state: state, deliver: deliver
+                        )
+                        deliver(.finished(path))
+                    } catch {
+                        stateLock.withLock {
+                            state.unavailable.formUnion([path, moved.source])
+                            if let ffi = error as? FfiError, case .Transport = ffi, state.transportError == nil {
+                                state.transportError = ffi
+                            }
+                        }
+                        switch error {
+                        case SyncError.changed: deliver(.finished(path))
+                        case FfiError.Cancelled: break
+                        default: deliver(.blocked(path, error, .upload))
+                        }
+                    }
+                }
+            }
+            group.wait()
+            if let transport = stateLock.withLock({ state.transportError }) { throw transport }
+        }
+        return needsLocalCopy.filter { !state.unavailable.contains($0) }.sorted().map { .upload(path: $0) }
+    }
+
+    /// A renamed online-only folder arrives as a new folder. Carry its mode over before filling it.
+    private func restoreOnlineOnlyMode(for paths: [String], newFolders: Set<String>, state: SyncCycleState) {
+        var checked: Set<String> = []
+        for path in paths {
+            guard let source = state.moved[path]?.source else { continue }
+            var old = source.split(separator: "/").dropLast()
+            var new = path.split(separator: "/").dropLast()
+            while !old.isEmpty, !new.isEmpty {
+                let folder = new.joined(separator: "/")
+                let origin = old.joined(separator: "/")
+                if newFolders.contains(folder), !state.unavailable.contains(folder), state.local[origin] == nil,
+                   let item = state.remote[origin], item.syncMode == .onlineOnly, !item.syncModeInherited,
+                   checked.insert(folder).inserted {
+                    do {
+                        state.remote[folder] = try client.setSyncMode(path: folder, syncMode: .onlineOnly).item
+                    } catch {
+                        // Without the mode everything inside would download. Retry the folder next cycle.
+                        state.unavailable.insert(folder)
+                    }
+                }
+                guard old.last == new.last else { break }
+                old.removeLast()
+                new.removeLast()
+            }
+        }
+    }
+
+    private func relocate(
+        _ moved: MovedPlaceholder,
+        to path: String,
+        keepLocal: Bool,
+        state: SyncCycleState,
+        deliver: @escaping (SyncUpdate) -> Void
+    ) throws {
+        let (origin, existing, ready) = stateLock.withLock {
+            (state.remote[moved.source], state.remote[path],
+             state.transportError == nil && control.permits(path) && !state.unavailable.contains(path)
+                 && !hasAncestor(path, in: state.unavailable))
+        }
+        guard ready else { throw FfiError.Cancelled }
+        guard let origin, origin.kind == .file, let hash = origin.sha256 else {
+            throw SyncError.message("The cloud copy of \(moved.source) no longer exists.")
+        }
+        let baseline = stateLock.withLock { checkpoint.files[path]?.sha256 }
+        if let existing, existing.kind != .file || existing.sha256 != baseline {
+            // Someone else's content is at the new name. Use a conflict name and retry.
+            try mirror.setAside(moved, at: path, occupiedRemotePaths: stateLock.withLock { Set(state.remote.keys) })
+            deliver(.rescan)
+            throw SyncError.changed(path)
+        }
+
+        let files = FileManager.default
+        let work = try files.url(
+            for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: mirror.root, create: true
+        )
+        defer { try? files.removeItem(at: work) }
+        let staged = work.appendingPathComponent("content")
+        try client.downloadWithProgress(
+            remotePath: moved.source, destLocalPath: staged.path,
+            observer: ProgressReporter(path: path, direction: .download, control: control, deliver: deliver)
+        )
+        guard try TailDriveFFI.hashFileSha256(localPath: staged.path) == hash else { throw SyncError.changed(path) }
+
+        if keepLocal {
+            try mirror.materialize(moved, from: staged, at: path)
+            stateLock.withLock {
+                state.local[path] = LocalEntry(kind: .file, size: origin.sizeBytes, sha256: hash)
+            }
+            return
+        }
+
+        if existing == nil, try remoteItem(path) != nil { throw SyncError.changed(path) }
+        let result = try client.uploadWithProgress(
+            remotePath: path, localFilePath: staged.path, ifMatch: existing?.etag,
+            observer: ProgressReporter(path: path, direction: .upload, control: control, deliver: deliver)
+        )
+        var item = result.item
+        stateLock.withLock {
+            state.didMutateRemote = true
+            state.quota = result.quota
+            state.remote[path] = item
+        }
+        if origin.syncMode == .onlineOnly, !origin.syncModeInherited, item.syncMode != .onlineOnly {
+            item = try client.setSyncMode(path: path, syncMode: .onlineOnly).item
+        }
+        try mirror.adopt(moved, as: item, server: serverURL)
+        try stateLock.withLock {
+            state.remote[path] = item
+            state.local[path] = LocalEntry(
+                kind: .file, size: item.sizeBytes, sha256: item.sha256, materialization: .placeholder
+            )
+            checkpoint.record(item)
+            checkpointDirty = true
+            try saveIfDirtyLocked(force: false)
+        }
+    }
+
     private func runFullDuplexTransferWave(
         uploads: [SyncAction],
         downloads: [SyncAction],
@@ -1463,7 +1673,8 @@ final class SyncWorker: @unchecked Sendable {
         for action in uploads {
             let path = action.path
             let blocked = stateLock.withLock {
-                !control.permits(path) || hasAncestor(path, in: state.unavailable)
+                !control.permits(path) || state.unavailable.contains(path)
+                    || hasAncestor(path, in: state.unavailable)
             }
             if blocked {
                 markUnavailable(path, in: state)
@@ -1698,7 +1909,8 @@ final class SyncWorker: @unchecked Sendable {
             guard control.permits() else { return }
             let path = action.path
             let blocked = stateLock.withLock {
-                !control.permits(path) || hasDescendant(path, in: state.unavailable)
+                !control.permits(path) || state.unavailable.contains(path)
+                    || hasDescendant(path, in: state.unavailable)
             }
             if blocked {
                 markUnavailable(path, in: state)
