@@ -111,4 +111,16 @@ extension TailDriveSyncKitTests {
             XCTAssertEqual(try? rig.remoteText("docs/Note.txt"), "text")
         }
     }
+
+    func testUserFinderCommentOnAFolderIsKept() throws {
+        try withRig { rig in
+            try rig.seed("docs/note.txt", "text")
+            let worker = try rig.worker()
+            try worker.sync { _ in }
+            let docs = rig.folder.appendingPathComponent("docs")
+            FinderDecoration.setFinderComment("tax papers 2026", at: docs)
+            try worker.sync { _ in }
+            XCTAssertNotNil(FinderDecoration.readDataXattr("com.apple.metadata:kMDItemFinderComment", at: docs))
+        }
+    }
 }
