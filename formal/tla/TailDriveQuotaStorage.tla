@@ -25,7 +25,8 @@
  *   - Drive::reservations (tokio::sync::RwLock) serializes reservation checks,
  *     metadata commits, deletes and aborts against read-side open_file lookups.
  *   - Drive::upload_locks (RwLock per upload) allows concurrent put_part
- *     readers while giving complete and abort exclusive writer access.
+ *     readers while giving complete exclusive writer access. Aborts and other
+ *     completions of the path can end a session regardless of its lock.
  *   - SQLite transactions atomically update files, uploads, garbage, and
  *     usage.used_bytes and publication intents. DeleteFile represents a
  *     successful in-transaction capability check. A refusal is a stutter.
@@ -300,9 +301,10 @@ PutCommit(w) ==
 \* session, because nothing tells two devices apart. Sessions for the same path have the same
 \* size. A different one is refused with 409 until the first is idle and gets removed, which is
 \* an AbortUpload step before this one. Drive::expire_idle and the removal of abandoned parts are
-\* AbortUpload steps too. The model leaves out the idle time, so it allows them whenever no
-\* request holds the session's lock. Session ids are unique, so a slot whose session ended is
-\* free again only after the last request for the old id is gone.
+\* AbortUpload steps too. Those two wait until no request holds the session's lock, which the
+\* model leaves out along with the idle time, so it allows more than the server does. Session ids
+\* are unique, so a slot whose session ended is free again only after the last request for the old
+\* id is gone.
 InitUpload(w, s, p, sz) ==
     /\ worker[w].pc = "idle"
     /\ ~uploads[s].active /\ uploadReaders[s] = 0 /\ uploadWriter[s] = "NONE"
@@ -479,11 +481,10 @@ CompleteCommit(w) ==
               /\ UNCHANGED <<files, usedBytes, uploadReaders,
                              storage, garbage, nextBlobId, openError>>
 
-\* Drive::abort (drive.rs:490-513): acquires upload_lock write guard + reservations mutex
+\* Drive::abort: reservations mutex + SQLite tx, without the upload_lock. A part or completion
+\* that is still running finds the session inactive when it commits, and rolls back.
 AbortUpload(s) ==
     /\ uploads[s].active
-    /\ uploadReaders[s] = 0
-    /\ uploadWriter[s] = "NONE"
     /\ LET partK == uploads[s].partKey
        IN
        /\ uploads' = [uploads EXCEPT ![s] = NoUpload]

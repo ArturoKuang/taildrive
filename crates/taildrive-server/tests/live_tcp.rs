@@ -1495,6 +1495,119 @@ async fn a_new_attempt_removes_the_parts_of_abandoned_ones() {
     server.stop().await;
 }
 
+/// Sends a request and hangs up before the server can answer it.
+async fn hang_up<T>(request: impl Future<Output = T>) {
+    let _ = timeout(Duration::from_millis(300), request).await;
+    // Let the server notice that the connection is gone.
+    sleep(Duration::from_millis(200)).await;
+}
+
+/// A part can take longer to publish than a client waits for its abort.
+#[tokio::test]
+async fn an_abort_does_not_depend_on_a_part_or_a_waiting_client() {
+    for client_waits in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = DelayedStorage::new(&dir, 100 * CLIP, true).await;
+        let server = Server::start(config(&dir, CLIP + 1), Some(storage.clone())).await;
+        let client = server.typed();
+        let id = client.init_upload(&clip()).await.unwrap().upload_id;
+        let part = tokio::spawn({
+            let (client, id) = (client.clone(), id.clone());
+            async move { clip_part(&client, &id, 1, b'a').await }
+        });
+        storage.publish_entered.notified().await;
+        let other_size = upload_of("clip.mov", CLIP + 1);
+        if client_waits {
+            let abort = timeout(Duration::from_secs(5), client.abort_upload(&id));
+            abort.await.expect("waited for the part").unwrap();
+            // Neither the path nor the quota waits for the cancelled upload.
+            client.init_upload(&other_size).await.unwrap();
+        } else {
+            hang_up(client.abort_upload(&id)).await;
+        }
+        storage.block_publish.store(false, Ordering::SeqCst);
+        storage.release_publish.notify_one();
+        let _ = part.await.unwrap();
+        until(|| files(&dir.path().join("blobs")).is_empty()).await;
+        if !client_waits {
+            client.init_upload(&other_size).await.unwrap();
+        }
+        server.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn an_abort_stops_a_completion_that_has_not_committed() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = DelayedStorage::new(&dir, 100 * CLIP, false).await;
+    let server = Server::start(config(&dir, 10 * CLIP), Some(storage.clone())).await;
+    let client = server.typed();
+    put(&client, "clip.mov", b"before").await;
+    let id = client.init_upload(&clip()).await.unwrap().upload_id;
+    clip_part(&client, &id, 1, b'a').await.unwrap();
+    clip_part(&client, &id, 2, b'a').await.unwrap();
+    storage.block_publish.store(true, Ordering::SeqCst);
+    let complete = tokio::spawn({
+        let (client, id) = (client.clone(), id.clone());
+        async move {
+            let hash = sha256_hex(clip_of(b'a'));
+            client.complete_upload(&id, &hash, None).await
+        }
+    });
+    storage.publish_entered.notified().await;
+    client.abort_upload(&id).await.unwrap();
+    storage.block_publish.store(false, Ordering::SeqCst);
+    storage.release_publish.notify_one();
+    client_error(
+        complete.await.unwrap().unwrap_err(),
+        StatusCode::NOT_FOUND,
+        "ERR_NOT_FOUND",
+    );
+    assert_eq!(read(&client, "clip.mov").await, "before");
+    until(|| files(&dir.path().join("blobs")).len() == 1).await;
+    server.stop().await;
+}
+
+/// Either the upload finishes and the abort finds nothing, or the abort wins and no file appears.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_abort_never_removes_a_finished_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(config(&dir, 1_000_000), None).await;
+    let client = server.typed();
+    let mut finished = 0;
+    for round in 0..200 {
+        let path = format!("race-{round}");
+        let id = client
+            .init_upload(&upload_of(&path, 4))
+            .await
+            .unwrap()
+            .upload_id;
+        let body = UploadBody::from_bytes(Bytes::from_static(b"race"));
+        client.put_part(&id, 1, body).await.unwrap();
+        let hash = sha256_hex(b"race");
+        let (complete, abort) = tokio::join!(client.complete_upload(&id, &hash, None), async {
+            sleep(Duration::from_micros(round * 50)).await;
+            client.abort_upload(&id).await
+        });
+        let lost = if complete.is_ok() {
+            finished += 1;
+            assert_eq!(read(&client, &path).await, "race");
+            abort.unwrap_err()
+        } else {
+            abort.unwrap();
+            client_error(
+                client.download(&path, None).await.unwrap_err(),
+                StatusCode::NOT_FOUND,
+                "ERR_NOT_FOUND",
+            );
+            complete.unwrap_err()
+        };
+        client_error(lost, StatusCode::NOT_FOUND, "ERR_NOT_FOUND");
+    }
+    until(|| files(&dir.path().join("blobs")).len() == finished).await;
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn public_shares_are_read_only_expire_and_can_be_revoked() {
     let dir = tempfile::tempdir().unwrap();

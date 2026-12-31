@@ -230,8 +230,10 @@ impl Drive {
         self.upload_locks[hasher.finish() as usize % UPLOAD_LOCKS].clone()
     }
 
+    /// Never waits for the session's lock: a part can take longer to publish than its client waits
+    /// for this answer. A part or completion that is still running finds the session gone when it
+    /// commits, and rolls back. The task finishes even if the client disconnects.
     pub(crate) async fn abort(self: &Arc<Self>, id: String) -> ApiResult<()> {
-        let session = self.upload_lock(&id).write_owned().await;
         let drive = self.clone();
         self.tasks
             .spawn(async move {
@@ -247,7 +249,6 @@ impl Drive {
                         })
                         .await?;
                 }
-                drop(session);
                 drive.mark_and_collect_garbage().await;
                 Ok(())
             })
