@@ -1,0 +1,85 @@
+import Foundation
+import TailDriveFFI
+@testable import TailDriveSyncKit
+import XCTest
+
+/// Regressions for local states that must never delete or hide cloud content.
+extension TailDriveSyncKitTests {
+    private struct Rig {
+        let client: TailDriveFfiClient
+        let server: URL
+        let root: URL
+        var folder: URL { root.appendingPathComponent("mirror", isDirectory: true) }
+
+        func worker() throws -> SyncWorker {
+            let worker = try SyncWorker(
+                configuration: DriveConfiguration(server: server, folder: folder), client: client,
+                stateDirectory: root.appendingPathComponent("state")
+            )
+            worker.control.setRunning(true)
+            return worker
+        }
+
+        func seed(_ path: String, _ text: String, onlineOnly folderPath: String? = nil) throws {
+            var parents = path.split(separator: "/").map(String.init)
+            parents.removeLast()
+            var current = ""
+            for part in parents {
+                current = current.isEmpty ? part : current + "/" + part
+                _ = try? client.createFolder(path: current)
+            }
+            let staged = root.appendingPathComponent(UUID().uuidString)
+            try Data(text.utf8).write(to: staged)
+            _ = try client.uploadFile(remotePath: path, localFilePath: staged.path, ifMatch: nil)
+            if let folderPath { _ = try client.setSyncMode(path: folderPath, syncMode: .onlineOnly) }
+        }
+
+        func remotePaths() throws -> [String] {
+            try client.listTree(cursor: nil, limit: 1000).items.map(\.path).sorted()
+        }
+
+        func remoteText(_ path: String) throws -> String {
+            let staged = root.appendingPathComponent(UUID().uuidString)
+            try client.downloadFile(remotePath: path, destLocalPath: staged.path)
+            return try String(contentsOf: staged, encoding: .utf8)
+        }
+
+        func stub(_ path: String) -> URL {
+            PlaceholderStub.placeholderURL(for: folder.appendingPathComponent(path))
+        }
+    }
+
+    private func withRig(_ body: (Rig) throws -> Void) throws {
+        try withTestServer { server, root in
+            try body(Rig(client: try makeClient(server), server: server, root: root))
+        }
+    }
+
+    func testMissingMirrorFolderAtLaunchNeverDeletesTheCloud() throws {
+        try withRig { rig in
+            try rig.seed("docs/note.txt", "keep me")
+            try rig.worker().sync { _ in }
+            try FileManager.default.removeItem(at: rig.folder)
+
+            try rig.worker().sync { _ in }
+
+            XCTAssertEqual(try rig.remotePaths(), ["docs", "docs/note.txt"])
+            XCTAssertEqual(
+                try String(contentsOf: rig.folder.appendingPathComponent("docs/note.txt"), encoding: .utf8), "keep me"
+            )
+        }
+    }
+
+    func testMirrorFolderRecreatedEmptyWhileRunningNeverDeletesTheCloud() throws {
+        try withRig { rig in
+            try rig.seed("note.txt", "keep me")
+            let worker = try rig.worker()
+            try worker.sync { _ in }
+            try FileManager.default.removeItem(at: rig.folder)
+            XCTAssertThrowsError(try worker.sync { _ in })
+            try FileManager.default.createDirectory(at: rig.folder, withIntermediateDirectories: false)
+            try worker.sync { _ in }
+            XCTAssertEqual(try rig.remotePaths(), ["note.txt"])
+        }
+    }
+}

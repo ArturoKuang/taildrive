@@ -315,6 +315,7 @@ final class SyncWorker: @unchecked Sendable {
     private var lastLocalScanUptime: TimeInterval = -.infinity
     private var lastEvictionCheckUptime: TimeInterval = -.infinity
     private var pendingThumbnailBackfill = false
+    private var rootWentMissing = false
     private var verifiedPlaceholders: [String: FileStamp] = [:]
     private var verifiedThumbnails: [String: (stamp: FileStamp, sha256: String)] = [:]
     private var thumbnailRetryAfter: [String: (sha256: String, attempts: Int, nextAttempt: TimeInterval)] = [:]
@@ -342,6 +343,7 @@ final class SyncWorker: @unchecked Sendable {
         self.maxConcurrentDownloads = max(1, maxConcurrentDownloads)
         let files = FileManager.default
         let folder = configuration.folder.standardizedFileURL
+        let folderWasMissing = !files.fileExists(atPath: folder.path)
         try files.createDirectory(at: folder, withIntermediateDirectories: true)
         mirror = LocalMirror(root: folder.resolvingSymlinksInPath())
         self.serverURL = configuration.server
@@ -353,6 +355,11 @@ final class SyncWorker: @unchecked Sendable {
         let digest = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
         stateFile = state.appendingPathComponent(digest + ".json")
         try files.createDirectory(at: state, withIntermediateDirectories: true)
+        // An empty folder we just created is not a user deleting everything. Drop the old baseline
+        // on disk too, so a relaunch before the first sync cannot turn it into remote deletes.
+        if folderWasMissing, files.fileExists(atPath: stateFile.path) {
+            try files.removeItem(at: stateFile)
+        }
         if files.fileExists(atPath: stateFile.path) {
             checkpoint = try JSONDecoder().decode(Checkpoint.self, from: Data(contentsOf: stateFile))
         } else {
@@ -422,7 +429,23 @@ final class SyncWorker: @unchecked Sendable {
             fetchedChangeSeq = fetched.changeSeq
         }
 
-        let localSnap = try mirror.scan()
+        let localSnap: [String: LocalEntry]
+        do {
+            localSnap = try mirror.scan()
+        } catch {
+            if !mirror.rootExists { rootWentMissing = true }
+            throw error
+        }
+        if rootWentMissing {
+            // The folder vanished while running and came back empty: download again, never delete.
+            if localSnap.isEmpty {
+                stateLock.withLock {
+                    checkpoint = Checkpoint()
+                    checkpointDirty = true
+                }
+            }
+            rootWentMissing = false
+        }
         lastLocalScanUptime = ProcessInfo.processInfo.systemUptime
         let state = SyncCycleState(local: localSnap, remote: remoteSnap, quota: health.quota)
 

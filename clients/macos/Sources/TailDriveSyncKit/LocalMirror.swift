@@ -268,6 +268,8 @@ struct LocalMirror {
         return stubURL
     }
 
+    var rootExists: Bool { Self.lstatMode(root.path) == S_IFDIR }
+
     private func requireDirectoryPath(_ path: String) throws {
         guard Self.lstatMode(path) == S_IFDIR else {
             throw SyncError.message("Sync folder is no longer a directory at \(path).")

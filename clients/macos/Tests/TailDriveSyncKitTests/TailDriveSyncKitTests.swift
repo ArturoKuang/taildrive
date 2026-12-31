@@ -618,18 +618,18 @@ final class TailDriveSyncKitTests: XCTestCase {
         }
     }
 
-    private func makeClient(_ server: URL) throws -> TailDriveFfiClient {
+    func makeClient(_ server: URL) throws -> TailDriveFfiClient {
         try TailDriveFfiClient(baseUrl: server.absoluteString, bearerToken: "phase4a-test-token")
     }
 
-    private func withTemporaryDirectory(_ body: (URL) throws -> Void) throws {
+    func withTemporaryDirectory(_ body: (URL) throws -> Void) throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }
         try body(root)
     }
 
-    private func withTestServer(_ run: (URL, URL) throws -> Void) throws {
+    func withTestServer(_ run: (URL, URL) throws -> Void) throws {
         try withTemporaryDirectory { root in
             let repository = URL(fileURLWithPath: #filePath)
                 .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
