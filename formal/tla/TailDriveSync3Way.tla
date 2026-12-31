@@ -70,7 +70,8 @@ CONSTANTS
 ASSUME BUG_MODE \in {"none", "drop_keep_folder_guard", "delete_overwrites_edit",
                      "unconditional_delete_race",   \* deletes without If-Match
                      "unconditional_create_race",   \* new-file uploads without If-None-Match
-                     "conflict_move_before_baseline"} \* rename first, then drop the baseline
+                     "conflict_move_before_baseline", \* rename first, then drop the baseline
+                     "conflict_move_keeps_children"} \* drop only the folder, not what is in it
 ASSUME {"a", "a/f", "b"} \subseteq BasePaths
 ASSUME BasePaths \subseteq {"a", "a/f", "a/g", "b"}
 
@@ -420,6 +421,27 @@ UserReplaceFolderWithFile(side, v) ==
           /\ editsLeft' = editsLeft - 1
           /\ UNCHANGED <<baseline, phase, snapLocal, snapRemote, plan, unavailable>>
 
+\* Kind change back on "a": replace a file "a" with a folder that holds "a/f" = v, for example
+\* by restoring what UserReplaceFolderWithFile removed. One edit, like the other subtree edits.
+UserReplaceFileWithFolder(side, v) ==
+    /\ phase = "idle"
+    /\ editsLeft > 0
+    /\ v \in ContentVals
+    /\ LET S == IF side = "local" THEN local ELSE remote
+           O == IF side = "local" THEN remote ELSE local
+       IN
+       /\ IsFile(S["a"])
+       /\ LET newS == [S EXCEPT !["a"] = "DIR", !["a/f"] = v]
+              req1 == RemoveOld(requiredSurviving, "a", S["a"], O["a"], baseline["a"])
+              req2 == AddNew(req1, "a/f", v, O["a/f"], baseline["a/f"])
+          IN
+          /\ local' = IF side = "local" THEN newS ELSE local
+          /\ remote' = IF side = "remote" THEN newS ELSE remote
+          /\ requiredSurviving' = req2
+          /\ cleanDeleted' = cleanDeleted \ {"a", "a/f"}
+          /\ editsLeft' = editsLeft - 1
+          /\ UNCHANGED <<baseline, phase, snapLocal, snapRemote, plan, unavailable>>
+
 \* Another client edits an existing remote file while this client's Upload or
 \* DeleteRemote of it is pending.
 MidSyncRemoteEdit(p, v) ==
@@ -576,6 +598,15 @@ PreserveConflictLocal(L, R, p) ==
     ELSE
         [L EXCEPT ![ConflictOf(p)] = L[p], ![p] = "NONE"]
 
+\* The baseline after p is forgotten for a conflict move (Checkpoint.remove, preserveLocalConflict).
+\* A folder takes its contents along. Below a file that replaced a folder, the user deleted them.
+ForgetMoved(p) ==
+    [q \in AllPaths |->
+        IF q = p \/ (/\ p \in Ancestors(q)
+                    /\ IsFolder(local[p])
+                    /\ BUG_MODE /= "conflict_move_keeps_children")
+        THEN "NONE" ELSE baseline[q]]
+
 \* The server refuses an upload of p because of If-Match or If-None-Match: *.
 UploadRefused(p) ==
     IF IsPresent(snapRemote[p])
@@ -633,7 +664,7 @@ ApplyNextAction ==
                ELSE IF UploadRefused(p) THEN
                    \* 409 ERR_CONFLICT -> saveConflict preserves local copy as sibling
                    /\ local' = PreserveConflictLocal(local, remote, p)
-                   /\ baseline' = [baseline EXCEPT ![p] = "NONE"]
+                   /\ baseline' = ForgetMoved(p)
                    /\ plan' = [plan EXCEPT ![p] = "None"]
                    /\ UNCHANGED <<remote, phase, snapLocal, snapRemote, unavailable,
                                   editsLeft, requiredSurviving, cleanDeleted>>
@@ -680,9 +711,9 @@ ApplyNextAction ==
                                   editsLeft, requiredSurviving, cleanDeleted>>
              [] act = "Conflict" ->
                \* SyncWorker.saveConflict (SyncWorker.swift:324-340): moves local copy
-               \* to sibling path and clears baseline[p], leaving rescan to converge.
+               \* to sibling path and forgets it in the baseline, leaving rescan to converge.
                /\ local' = PreserveConflictLocal(local, remote, p)
-               /\ baseline' = [baseline EXCEPT ![p] = "NONE"]
+               /\ baseline' = ForgetMoved(p)
                /\ plan' = [plan EXCEPT ![p] = "None"]
                /\ UNCHANGED <<remote, phase, snapLocal, snapRemote, unavailable,
                               editsLeft, requiredSurviving, cleanDeleted>>
@@ -700,7 +731,7 @@ Crash ==
                 \/ (plan[p] = "Upload" /\ UploadRefused(p) /\ ~UploadDeferred(p))
              /\ IF BUG_MODE = "conflict_move_before_baseline"
                 THEN local' = PreserveConflictLocal(local, remote, p) /\ UNCHANGED baseline
-                ELSE baseline' = [baseline EXCEPT ![p] = "NONE"] /\ UNCHANGED local
+                ELSE baseline' = ForgetMoved(p) /\ UNCHANGED local
     /\ phase' = "idle"
     /\ plan' = [q \in AllPaths |-> "None"]
     /\ unavailable' = {}
@@ -726,13 +757,16 @@ ConvergedIdle ==
 (* Next-state relation and fairness                                          *)
 (* ------------------------------------------------------------------------- *)
 
-\* Only a conflict move empties a path whose plan is Upload or Conflict. The path stays in the
-\* ghost set until it holds something again. Every step updates it here, from local and local'.
+\* Only a conflict move empties a path whose plan is Upload or Conflict, or a path in a folder
+\* whose plan is Conflict. The path stays in the ghost set until it holds something again. Every step updates it here, from local and local'.
 TrackMoves ==
     movedAside' = {p \in AllPaths :
         /\ ~IsPresent(local'[p])
         /\ \/ p \in movedAside
-           \/ phase = "syncing" /\ plan[p] \in {"Upload", "Conflict"} /\ IsPresent(local[p])}
+           \/ /\ phase = "syncing"
+              /\ IsPresent(local[p])
+              /\ \/ plan[p] \in {"Upload", "Conflict"}
+                 \/ \E anc \in Ancestors(p) : plan[anc] = "Conflict"}
 
 SyncProgress == (StartSync \/ ApplyNextAction \/ FinishSync) /\ TrackMoves
 
@@ -742,6 +776,7 @@ EnvironmentStep ==
     \/ \E s \in {"local", "remote"} : UserCreateFolder(s)
     \/ \E s \in {"local", "remote"} : UserDeleteFolderSubtree(s)
     \/ \E s \in {"local", "remote"}, v \in ContentVals : UserReplaceFolderWithFile(s, v)
+    \/ \E s \in {"local", "remote"}, v \in ContentVals : UserReplaceFileWithFolder(s, v)
     \/ \E p \in BasePaths, v \in ContentVals : MidSyncRemoteEdit(p, v)
     \/ \E p \in BasePaths, e \in ContentVals \cup {"DIR"} : MidSyncRemoteCreate(p, e)
     \/ \E p \in BasePaths : MidSyncRemoteDelete(p)

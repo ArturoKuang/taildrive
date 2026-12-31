@@ -122,6 +122,10 @@
         {
           "config": "formal/tla/TailDriveSync3Way_CanaryConflictOrder.cfg",
           "expected_invariant": "ConflictMoveIsNotADelete"
+        },
+        {
+          "config": "formal/tla/TailDriveSync3Way_CanaryConflictFolder.cfg",
+          "expected_invariant": "ConflictMoveIsNotADelete"
         }
       ],
       "covered_files": [
@@ -179,7 +183,7 @@
         },
         {
           "name": "ConflictMoveIsNotADelete",
-          "summary": "A path that is empty only because the client moved its file to a conflict copy is never planned for DeleteRemote, even when the client stopped between the two steps of the move.",
+          "summary": "A path that is empty only because the client moved its file to a conflict copy is never planned for DeleteRemote. This includes everything in a moved folder, and holds even when the client stopped between the two steps of the move.",
           "harm": "The next sync takes an interrupted conflict move for a deletion by the user and deletes the other device's version from the server."
         },
         {
