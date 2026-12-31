@@ -5,12 +5,12 @@ description: Run and maintain TailDrive's formal verification suite — TLA+/TLC
 
 # Formal Verification Skill: `taildrive`
 
-Synchronized to commit **`1f6d017`** (`1f6d017616a1e19597ce2c23481dbb48e2451fda`).
+Synchronized to commit **`1308988`** (`13089881ad1b89ba87ca9823c88331295cf36281`).
 Manifest source of truth: `formal/manifest.json` (pinned `tla2tools.jar` SHA-256 `18e0d9caa517a6553ef50c7105191b1bfcfe5cc630bdbceefc087093e0520ce3`).
 
 ---
 
-## 1. Coverage Map (`sync_commit: 1f6d017`)
+## 1. Coverage Map (`sync_commit: 1308988`)
 
 ### TLA+ Protocol & Concurrency Models (Gate G1)
 
