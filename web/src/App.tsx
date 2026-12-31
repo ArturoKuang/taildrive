@@ -70,20 +70,13 @@ export function App() {
     activeProbe.current = controller;
     setBusy(true);
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]);
-    let token: string | null = enteredToken ?? null;
+    const token: string | null = enteredToken ?? getStoredToken();
     try {
-      let health: HealthResponse;
-      try {
-        health = await probeHealth(token, signal);
-      } catch (error) {
-        if (!(error instanceof ApiClientError) || error.status !== 401 || enteredToken) throw error;
-        token = getStoredToken();
-        if (!token) throw error;
-        health = await probeHealth(token, signal);
-      }
+      const health = await probeHealth(token, signal);
       if (controller.signal.aborted) return;
-      setStoredToken(token);
-      setSession({ kind: 'ready', health, token });
+      const effectiveToken = health.tailnet_user ? null : token;
+      setStoredToken(effectiveToken);
+      setSession({ kind: 'ready', health, token: effectiveToken });
       setConnection('connected');
     } catch (error) {
       if (controller.signal.aborted) return;

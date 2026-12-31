@@ -653,6 +653,44 @@ try {
     passed++;
   }
 
+  // Regression #51: Reconnecting or refreshing Storage Status in Bearer mode uses stored token directly without a spurious 401.
+  {
+    const healthStatuses = [];
+    const { context, page, pageErrors } = await newMockPage(browser, origin, async (route, req, url) => {
+      if (url.pathname === '/v1/health') {
+        if (req.headers()['authorization'] === 'Bearer valid-tok') {
+          healthStatuses.push(200);
+          await route.fulfill({ json: { ...BASE_HEALTH, tailnet_user: null } });
+        } else {
+          healthStatuses.push(401);
+          await route.fulfill({ status: 401, json: { error: { code: 'ERR_UNAUTHORIZED', message: 'auth required', retryable: false, details: {} } } });
+        }
+        return true;
+      }
+      if (url.pathname === '/v1/shares') {
+        await route.fulfill({ json: { items: [] } });
+        return true;
+      }
+      if (url.pathname === '/v1/files' && req.method() === 'GET') {
+        await route.fulfill({ json: { path: '', items: [], next_cursor: null } });
+        return true;
+      }
+      return false;
+    });
+
+    await page.addInitScript(() => localStorage.setItem('taildrive_bearer_token', 'valid-tok'));
+    await page.goto(origin + '/');
+    await page.locator('text=This folder is empty').waitFor();
+    await page.locator('.rail-nav button:has-text("Storage Status")').click();
+    await page.getByRole('button', { name: 'Refresh' }).click();
+    await page.waitForTimeout(200);
+    assert.ok(healthStatuses.length >= 2, 'expected initial probe + refresh probe');
+    assert.equal(healthStatuses.includes(401), false, `expected zero 401 probes, got ${JSON.stringify(healthStatuses)}`);
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+    passed++;
+  }
+
   console.log('UI cases passed: ' + passed);
 } finally {
   await browser?.close();
