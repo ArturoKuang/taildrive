@@ -547,6 +547,7 @@ struct LocalMirror {
     /// Replaces a moved placeholder with its downloaded content.
     func materialize(_ moved: MovedPlaceholder, from staged: URL, at path: String) throws {
         let stubURL = try confirmedURL(of: moved, at: path)
+        Self.setPermissions(of: staged, replacing: nil)
         try files.moveItem(at: staged, to: destination(for: path))
         try files.removeItem(at: stubURL)
     }
@@ -591,10 +592,31 @@ struct LocalMirror {
         throw SyncError.message("Could not find an available conflict name for \(path).")
     }
 
+    /// Downloads arrive with mode 0600. Gives one the permissions of the file it replaces, or those of
+    /// any new file. Best effort, because some volumes have no permissions.
+    private static func setPermissions(of staged: URL, replacing existing: URL?) {
+        var status = stat()
+        if let existing {
+            guard lstat(existing.path, &status) == 0 else { return }
+        } else {
+            // Creating a file is the only way to learn the umask without changing it for every thread.
+            let probe = staged.path + ".mode"
+            let descriptor = open(probe, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o666)
+            guard descriptor >= 0 else { return }
+            defer {
+                close(descriptor)
+                unlink(probe)
+            }
+            guard fstat(descriptor, &status) == 0 else { return }
+        }
+        _ = chmod(staged.path, status.st_mode & 0o777)
+    }
+
     func install(_ staged: URL, expected: LocalEntry?, path: String) throws {
         let destination = try destination(for: path)
         try validate(destination, expected: expected, path: path)
         let hadRealFile = expected?.materialization == .full
+        Self.setPermissions(of: staged, replacing: hadRealFile ? destination : nil)
         if !hadRealFile {
             try files.moveItem(at: staged, to: destination)
         } else if rename(staged.path, destination.path) != 0 {
