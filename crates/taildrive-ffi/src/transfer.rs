@@ -5,7 +5,6 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
 };
 
 use bytes::Bytes;
@@ -15,12 +14,15 @@ use taildrive_core::{
     hash::{Sha256Hasher, sha256_hex},
     models::{InitUploadRequest, InitUploadResponse, UploadResponse},
 };
-use tokio::{
-    sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc},
-    time::timeout,
-};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
 
-use crate::{FfiError, UploadResult, control::StopSignal, source::UploadSource};
+use crate::{
+    FfiError, UploadResult,
+    commit::Uploaded,
+    control::StopSignal,
+    leftovers::{Leftovers, Session},
+    source::UploadSource,
+};
 
 /// Files at or below 4 MiB upload in a single `PUT /v1/files` (1 RTT, zero session overhead).
 const SINGLE_UPLOAD_LIMIT: u64 = 4 * 1024 * 1024;
@@ -30,12 +32,18 @@ const MAX_ACCEPTED_PART_SIZE: u64 = 32 * 1024 * 1024;
 const PROGRESS_CHUNK: usize = 256 * 1024;
 /// Concurrent TCP upload workers for multipart uploads (saturates Wi-Fi, Tailscale, LAN, and NVMe).
 const UPLOAD_CONCURRENCY: usize = 8;
-/// How long a cancelled upload may spend telling the server to drop its parts.
-const CANCELLED_ABORT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Return false to cancel. Also called with unchanged values while no bytes move, so that a
 /// stalled transfer can be cancelled. During upload, bytes represent body data sent;
 /// completion still depends on the server verifying and committing the file.
+///
+/// An upload that is cancelled when the server may already be saving the file takes up to a few
+/// seconds to find out. If the file was saved, the upload succeeds, and the result must be
+/// recorded like any other. `Cancelled` means that it was not saved, with one exception: the
+/// server could not be asked in that time. So after a cancelled upload, read the remote file
+/// again before the next sync decision. If its SHA-256 is that of the content being uploaded,
+/// this upload saved it, and it is not a change made elsewhere.
+///
 /// Dispatch UI updates to the platform's UI thread. Do not invoke blocking
 /// TailDrive client operations from this callback.
 #[uniffi::export(callback_interface)]
@@ -94,11 +102,15 @@ impl UploadTracker {
         Ok(())
     }
 
-    fn build_body(&self, bytes: Bytes, digest: String) -> (UploadBody, Arc<AtomicU64>) {
+    /// `commits` tells that the server saves the file once it has this body.
+    fn build_body(
+        &self,
+        bytes: Bytes,
+        digest: String,
+        commits: bool,
+    ) -> (UploadBody, Arc<AtomicU64>) {
         let attempt_sent = Arc::new(AtomicU64::new(0));
-        let Some(observer) = self.observer.clone().filter(|_| !bytes.is_empty()) else {
-            return (UploadBody::with_sha256(bytes, digest), attempt_sent);
-        };
+        let observer = self.observer.clone();
         let size = bytes.len() as u64;
         let sent_global = self.sent.clone();
         let attempt_counter = attempt_sent.clone();
@@ -117,10 +129,14 @@ impl UploadTracker {
                 let len = chunk.len() as u64;
                 attempt_counter.fetch_add(len, Ordering::Relaxed);
                 let done = sent_global.fetch_add(len, Ordering::Relaxed) + len;
-                if observer.progress(done.min(total), total) {
+                let mut go_on = report(observer.as_deref(), done.min(total), total)
+                    .inspect_err(|_| stop.cancel());
+                if commits && remaining.is_empty() {
+                    go_on = go_on.and_then(|()| stop.begin_commit());
+                }
+                if go_on.is_ok() {
                     Some((Ok(chunk), remaining))
                 } else {
-                    stop.cancel();
                     Some((
                         Err(io::Error::from(io::ErrorKind::Interrupted)),
                         Bytes::new(),
@@ -151,6 +167,7 @@ pub(crate) async fn upload(
     if_match: Option<&str>,
     observer: Option<Arc<dyn TransferObserver>>,
     permits: &Arc<Semaphore>,
+    leftovers: &Arc<Leftovers>,
 ) -> Result<UploadResult, FfiError> {
     let path_buf = local.to_path_buf();
     let source = tokio::task::spawn_blocking(move || UploadSource::open(&path_buf))
@@ -165,7 +182,21 @@ pub(crate) async fn upload(
     tracker.report_exact(0)?;
 
     let sent = || (tracker.sent.load(Ordering::Relaxed).min(size), size);
-    let sending = send_file(client, remote, source, if_match, mime, &tracker, permits);
+    let sending = async {
+        let clearing = async { Ok(leftovers.clear(client, remote).await?) };
+        tracker.stop.guard(clearing).await?;
+        if size <= SINGLE_UPLOAD_LIMIT {
+            send_whole(client, remote, source, if_match, mime, &tracker, permits).await
+        } else {
+            let session = InitUploadRequest {
+                path: remote.to_owned(),
+                size_bytes: size,
+                mime: mime.map(str::to_owned),
+                part_size: Some(preferred_part_size(size)),
+            };
+            send_parts(client, &session, source, if_match, &tracker, permits, leftovers).await
+        }
+    };
     let response = tracker
         .stop
         .watch(tracker.observer.as_deref(), sent, sending)
@@ -177,55 +208,82 @@ pub(crate) async fn upload(
     })
 }
 
-async fn send_file(
+/// Uploads a small file in one request.
+async fn send_whole(
     client: &TailDriveClient,
     remote: &str,
     mut source: UploadSource,
     if_match: Option<&str>,
     mime: Option<&str>,
-    tracker: &Arc<UploadTracker>,
+    tracker: &UploadTracker,
     permits: &Arc<Semaphore>,
 ) -> Result<UploadResponse, FfiError> {
+    let _permit = tracker.stop.acquire(permits).await?;
     let size = tracker.total;
-    if size <= SINGLE_UPLOAD_LIMIT {
-        let _permit = tracker.stop.acquire(permits).await?;
-        let stop = tracker.stop.clone();
-        let (bytes, digest) =
-            tokio::task::spawn_blocking(move || -> Result<(Bytes, String), FfiError> {
-                let bytes = source.read(size as usize)?;
-                let digest = sha256_hex(&bytes);
-                source.confirm(&digest, &stop)?;
-                Ok((bytes, digest))
-            })
-            .await
-            .map_err(|e| FfiError::Io {
-                message: e.to_string(),
-            })??;
-        tracker.report_exact(0)?;
-        let (body, _) = tracker.build_body(bytes, digest);
-        let put = async { Ok(client.put_file(remote, body, mime, if_match).await?) };
-        tracker.stop.guard(put).await?.ok_or(FfiError::Cancelled)
-    } else {
-        let session = client
-            .init_upload(&InitUploadRequest {
-                path: remote.to_owned(),
-                size_bytes: size,
-                mime: mime.map(str::to_owned),
-                part_size: Some(preferred_part_size(size)),
-            })
-            .await?;
-        let result =
-            upload_parts_parallel(client, &session, source, if_match, tracker, permits).await;
-        if result.is_err() {
-            let abort = client.abort_upload(&session.upload_id);
-            if tracker.stop.is_cancelled() {
-                let _ = timeout(CANCELLED_ABORT_TIMEOUT, abort).await;
-            } else {
-                let _ = abort.await;
-            }
-        }
-        result
+    let stop = tracker.stop.clone();
+    let (bytes, digest) = tokio::task::spawn_blocking(move || -> Result<(Bytes, String), FfiError> {
+        let bytes = source.read(size as usize)?;
+        let digest = sha256_hex(&bytes);
+        source.confirm(&digest, &stop)?;
+        Ok((bytes, digest))
+    })
+    .await
+    .map_err(|e| FfiError::Io {
+        message: e.to_string(),
+    })??;
+    tracker.report_exact(0)?;
+    if bytes.is_empty() {
+        tracker.stop.begin_commit()?;
     }
+    let (body, _) = tracker.build_body(bytes, digest.clone(), true);
+    let put = client.put_file(remote, body, mime, if_match);
+    let uploaded = Uploaded {
+        client,
+        remote,
+        sha256: &digest,
+    };
+    uploaded.settle(&tracker.stop, put).await
+}
+
+/// Uploads a file in parts and then has the server save it.
+async fn send_parts(
+    client: &TailDriveClient,
+    request: &InitUploadRequest,
+    source: UploadSource,
+    if_match: Option<&str>,
+    tracker: &Arc<UploadTracker>,
+    permits: &Arc<Semaphore>,
+    leftovers: &Arc<Leftovers>,
+) -> Result<UploadResponse, FfiError> {
+    let session = client.init_upload(request).await?;
+    let mut sha256 = String::new();
+    let sending = async {
+        sha256 = upload_parts_parallel(client, &session, source, tracker, permits).await?;
+        tracker.report_exact(tracker.total)?;
+        tracker.stop.begin_commit()?;
+        let complete = client.complete_upload(&session.upload_id, &sha256, if_match);
+        let committed = tracker.stop.guard(async { Ok(complete.await?) }).await?;
+        committed.ok_or(FfiError::Cancelled)
+    };
+    let result = sending.await;
+    if result.is_ok() {
+        return result;
+    }
+    // The server cannot save the file once it has dropped the session, and it removes the session
+    // when it saves the file, so its answer also tells which of the two happened.
+    let remote = request.path.as_str();
+    let left = leftovers.discard(client, remote, &session.upload_id).await;
+    if left == Session::Gone && tracker.stop.may_have_committed() {
+        let uploaded = Uploaded {
+            client,
+            remote,
+            sha256: &sha256,
+        };
+        if let Some(response) = uploaded.look_up().await {
+            return Ok(response);
+        }
+    }
+    result
 }
 
 /// Pipelined parallel multipart uploader:
@@ -234,14 +292,15 @@ async fn send_file(
 ///   SHA-256 hasher.
 /// - Up to `UPLOAD_CONCURRENCY` (8) concurrent workers compute per-part SHA-256 in parallel and
 ///   upload parts over independent HTTP/1.1 TCP connections with automatic per-part retry.
+///
+/// Returns the SHA-256 of the whole file.
 async fn upload_parts_parallel(
     client: &TailDriveClient,
     session: &InitUploadResponse,
     mut source: UploadSource,
-    if_match: Option<&str>,
     tracker: &Arc<UploadTracker>,
     permits: &Arc<Semaphore>,
-) -> Result<UploadResponse, FfiError> {
+) -> Result<String, FfiError> {
     if !(1..=MAX_ACCEPTED_PART_SIZE).contains(&session.part_size) {
         return Err(FfiError::Integrity {
             message: "server returned an unsupported upload part size".into(),
@@ -341,7 +400,7 @@ async fn upload_parts_parallel(
                     let digest = part_digest.clone();
                     let tracker = tracker.clone();
                     async move {
-                        let (body, attempt_sent) = tracker.build_body(bytes, digest);
+                        let (body, attempt_sent) = tracker.build_body(bytes, digest, false);
                         let res = client.put_part(&upload_id, part_num, body).await;
                         if res.is_err() {
                             tracker.rollback_attempt(&attempt_sent);
@@ -414,17 +473,12 @@ async fn upload_parts_parallel(
         return Err(err);
     }
     let stop = tracker.stop.clone();
-    let full_sha256 = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         source.confirm(&full_sha256, &stop)?;
-        Ok::<_, FfiError>(full_sha256)
+        Ok(full_sha256)
     })
     .await
     .map_err(|e| FfiError::Io {
         message: e.to_string(),
-    })??;
-
-    tracker.report_exact(total)?;
-    let complete = client.complete_upload(&session.upload_id, &full_sha256, if_match);
-    let committed = tracker.stop.guard(async { Ok(complete.await?) }).await?;
-    committed.ok_or(FfiError::Cancelled)
+    })?
 }

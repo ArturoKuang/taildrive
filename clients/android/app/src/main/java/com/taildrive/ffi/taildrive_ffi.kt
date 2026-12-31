@@ -3221,6 +3221,14 @@ public object FfiConverterTypeUpdateCheck : FfiConverterRustBuffer<UpdateCheck>{
  * Return false to cancel. Also called with unchanged values while no bytes move, so that a
  * stalled transfer can be cancelled. During upload, bytes represent body data sent;
  * completion still depends on the server verifying and committing the file.
+ *
+ * An upload that is cancelled when the server may already be saving the file takes up to a few
+ * seconds to find out. If the file was saved, the upload succeeds, and the result must be
+ * recorded like any other. `Cancelled` means that it was not saved, with one exception: the
+ * server could not be asked in that time. So after a cancelled upload, read the remote file
+ * again before the next sync decision. If its SHA-256 is that of the content being uploaded,
+ * this upload saved it, and it is not a change made elsewhere.
+ *
  * Dispatch UI updates to the platform's UI thread. Do not invoke blocking
  * TailDrive client operations from this callback.
  */

@@ -2,7 +2,7 @@
 
 use std::{
     io::{Read, Write},
-    net::{TcpListener, TcpStream},
+    net::{Shutdown, TcpListener, TcpStream},
     path::Path,
     sync::{Arc, Mutex, Once},
     thread,
@@ -67,6 +67,13 @@ impl<'a> Request<'a> {
         let read = std::io::copy(&mut body, &mut std::io::sink());
         read.is_ok_and(|read| read == std::mem::take(&mut self.body_left))
     }
+
+    fn client_is_waiting(&self) -> bool {
+        self.socket.set_nonblocking(true).expect("non-blocking");
+        let closed = matches!(self.socket.peek(&mut [0]), Ok(0));
+        self.socket.set_nonblocking(false).expect("blocking");
+        !closed
+    }
 }
 
 fn response(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
@@ -112,6 +119,8 @@ fn serve(
 #[derive(Default)]
 struct Store {
     session: Mutex<bool>,
+    /// Held while the server uses the session. Dropping the session waits for it.
+    busy: Mutex<()>,
     saved: Mutex<Option<String>>,
 }
 
@@ -134,6 +143,7 @@ impl Store {
     }
 
     fn drop_session(&self) -> Vec<u8> {
+        let _idle = self.busy.lock().expect("busy");
         if std::mem::take(&mut *self.session.lock().expect("session")) {
             return response("204 No Content", "", b"");
         }
@@ -192,6 +202,15 @@ struct Stop(Arc<Mutex<Option<Instant>>>);
 impl Stop {
     fn after(delay: Duration) -> Self {
         Self(Arc::new(Mutex::new(Some(Instant::now() + delay))))
+    }
+
+    fn when_told() -> Self {
+        Self(Arc::new(Mutex::new(None)))
+    }
+
+    fn now(&self) {
+        let mut at = self.0.lock().expect("stop time");
+        at.get_or_insert_with(Instant::now);
     }
 
     fn observer(&self) -> Option<Box<dyn TransferObserver>> {
@@ -335,6 +354,128 @@ fn cancelling_a_small_upload_does_not_wait_for_a_stalled_body() {
         late < Duration::from_secs(1),
         "nothing to wait for: {late:?}"
     );
+}
+
+/// What the server does once it has the whole file, which is also when the upload is cancelled.
+#[derive(Clone, Copy)]
+enum Saving {
+    /// Saves the file and replies a second later.
+    Slowly,
+    /// Saves the file, but the reply is lost.
+    Unheard,
+    /// Never gets to it.
+    Never,
+}
+
+fn cancel_while_saving(
+    size: usize,
+    saving: Saving,
+) -> (Result<UploadResult, FfiError>, Arc<Store>) {
+    let store = Arc::new(Store::default());
+    let server = store.clone();
+    let stop = Stop::when_told();
+    let cancel = stop.clone();
+    let client = serve(move |request| {
+        if !request.is("PUT /v1/files?") && !request.is("POST /v1/uploads/u1/complete ") {
+            return Reply::Send(server.answer(request));
+        }
+        request.read_body();
+        cancel.now();
+        match saving {
+            Saving::Slowly => {
+                let _busy = server.busy.lock().expect("busy");
+                thread::sleep(Duration::from_secs(1));
+                Reply::Send(server.save(request))
+            }
+            Saving::Unheard => {
+                server.save(request);
+                Reply::Stall(Vec::new())
+            }
+            Saving::Never => Reply::Stall(Vec::new()),
+        }
+    });
+    let source = source(size);
+    let result = client.upload_with_progress(
+        "file.bin".into(),
+        source.path.clone(),
+        None,
+        stop.observer(),
+    );
+    stop.assert_prompt();
+    (result, store)
+}
+
+#[test]
+fn an_upload_that_the_server_saved_is_not_reported_as_cancelled() {
+    for size in [SMALL, LARGE] {
+        for saving in [Saving::Slowly, Saving::Unheard] {
+            let (result, store) = cancel_while_saving(size, saving);
+            let item = result.expect("the server has the file").item;
+            assert_eq!(item.path, "file.bin");
+            assert!(item.sha256.is_some() && item.sha256 == store.saved());
+        }
+    }
+}
+
+#[test]
+fn an_upload_whose_reply_is_lost_succeeds_if_the_server_saved_it() {
+    for size in [SMALL, LARGE] {
+        let store = Arc::new(Store::default());
+        let server = store.clone();
+        let client = serve(move |request| {
+            let reply = server.answer(request);
+            if request.is("PUT /v1/files?") || request.is("POST /v1/uploads/u1/complete ") {
+                request.socket.shutdown(Shutdown::Both).expect("hang up");
+            }
+            Reply::Send(reply)
+        });
+        let source = source(size);
+        let result = client.upload_file("file.bin".into(), source.path.clone(), None);
+        let item = result.expect("the server has the file").item;
+        assert!(item.sha256.is_some() && item.sha256 == store.saved());
+    }
+}
+
+#[test]
+fn cancelling_while_the_server_does_not_get_to_saving_the_file_is_bounded() {
+    for size in [SMALL, LARGE] {
+        let (result, store) = cancel_while_saving(size, Saving::Never);
+        assert!(matches!(result, Err(FfiError::Cancelled)));
+        let left = *store.session.lock().expect("session");
+        assert!(!left, "the server must be told to drop the parts");
+    }
+}
+
+#[test]
+fn a_cancelled_upload_does_not_block_the_next_one() {
+    let store = Arc::new(Store::default());
+    let server = store.clone();
+    let stop = Stop::when_told();
+    let cancel = stop.clone();
+    let client = serve(move |request| {
+        if request.is("PUT /v1/uploads/u1/parts/") && cancel.progress(0, 0) {
+            cancel.now();
+            return Reply::Stall(Vec::new());
+        }
+        if request.is("DELETE /v1/uploads/u1 ") {
+            // Busy with a part. The server drops the request if the client does not wait.
+            thread::sleep(Duration::from_secs(6));
+            if !request.client_is_waiting() {
+                return Reply::Stall(Vec::new());
+            }
+        }
+        Reply::Send(server.answer(request))
+    });
+
+    let first = source(LARGE);
+    let upload =
+        client.upload_with_progress("file.bin".into(), first.path.clone(), None, stop.observer());
+    assert_cancelled(upload, &stop);
+
+    let edited = source(LARGE + 1);
+    let next = client.upload_file("file.bin".into(), edited.path.clone(), None);
+    let item = next.expect("the first upload blocks the path").item;
+    assert_eq!(item.sha256, store.saved());
 }
 
 /// Applies `change` to the source when the first part arrives. Every reply waits for it, so the

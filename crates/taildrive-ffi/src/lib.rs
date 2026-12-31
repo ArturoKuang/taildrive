@@ -1,5 +1,7 @@
+mod commit;
 mod control;
 mod download;
+mod leftovers;
 mod models;
 mod source;
 #[cfg(unix)]
@@ -23,6 +25,8 @@ use tokio::{
     runtime::{Builder, Runtime},
     sync::Semaphore,
 };
+
+use leftovers::Leftovers;
 
 #[cfg(target_os = "android")]
 const GLOBAL_UPLOAD_PERMITS: usize = 8;
@@ -117,6 +121,7 @@ pub struct TailDriveFfiClient {
     runtime: Runtime,
     upload_slots: Arc<Semaphore>,
     download_slots: Arc<Semaphore>,
+    leftovers: Arc<Leftovers>,
 }
 
 #[uniffi::export]
@@ -137,6 +142,7 @@ impl TailDriveFfiClient {
             runtime,
             upload_slots: Arc::new(Semaphore::new(GLOBAL_UPLOAD_PERMITS)),
             download_slots: Arc::new(Semaphore::new(GLOBAL_DOWNLOAD_PERMITS)),
+            leftovers: Arc::default(),
         }))
     }
 
@@ -210,6 +216,7 @@ impl TailDriveFfiClient {
             if_match.as_deref(),
             observer.map(Arc::from),
             &self.upload_slots,
+            &self.leftovers,
         ))
     }
 
