@@ -79,7 +79,8 @@ export function formatExpiryRemaining(iso: string): { label: string; expired: bo
 export function joinDrivePath(folder: string, name: string): string {
   const cleanFolder = folder.replace(/^\/+|\/+$/g, '');
   const cleanName = name.replace(/^\/+|\/+$/g, '');
-  return cleanFolder ? `${cleanFolder}/${cleanName}` : cleanName;
+  const joined = cleanFolder ? `${cleanFolder}/${cleanName}` : cleanName;
+  return joined.normalize('NFC');
 }
 
 export function splitBreadcrumbs(path: string): Array<{ label: string; path: string }> {

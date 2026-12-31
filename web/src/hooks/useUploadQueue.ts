@@ -47,6 +47,10 @@ export interface UploadTask {
   targetPath: string;
   sizeBytes: number;
   growthBytes: number;
+  /** ETag of the version the user was shown and chose to replace. Null creates the file. */
+  ifMatch: string | null;
+  /** The upload stopped because another version is at the path. Retrying replaces that version. */
+  conflict: boolean;
   uploadedBytes: number;
   progress: number;
   phase: UploadPhase;
@@ -72,6 +76,7 @@ interface UseUploadQueueOptions {
   onUploaded: (item: FileItem, quota: QuotaInfo) => void;
   onQuotaBlocked: (info: QuotaBlockInfo) => void;
   onQueueConflict: (path: string) => void;
+  onFileConflict: (fileName: string) => void;
   onChecksumMismatch: (fileName: string) => void;
   onApiError: (error: unknown) => void;
 }
@@ -93,6 +98,12 @@ function retryDelay(ms: number, signal: AbortSignal): Promise<void> {
 
 function isRetryable(error: unknown) {
   return error instanceof ApiClientError && (error.isNetworkError || error.retryable);
+}
+
+/** The ETag now at the path if the server refused a conditional upload. Null means nothing is there. */
+function refusedByEtag(error: ApiClientError | null): string | null | undefined {
+  if (error?.code !== 'ERR_CONFLICT' || !('current_etag' in error.details)) return undefined;
+  return typeof error.details.current_etag === 'string' ? error.details.current_etag : null;
 }
 
 function quotaNumber(value: unknown, fallback: number): number {
@@ -158,6 +169,7 @@ export function useUploadQueue(options: UseUploadQueueOptions) {
     const { signal } = controller;
     controllers.current.set(id, controller);
     let checkpoint = task.checkpoint;
+    let ifMatch = task.ifMatch;
 
     function finish(response: { item: FileItem; quota: QuotaInfo }) {
       updateTask(id, { phase: 'done', uploadedBytes: sizeBytes, progress: 1, checkpoint: null });
@@ -189,7 +201,7 @@ export function useUploadQueue(options: UseUploadQueueOptions) {
             const digest = sha256 ?? await hashFile(file, undefined, signal);
             sha256 = digest;
             finish(await putSingleFileXhr({
-              path: targetPath, file, sha256: digest, signal,
+              path: targetPath, file, sha256: digest, ifMatch, signal,
               onProgress: (loaded) => updateTask(id, {
                 uploadedBytes: loaded,
                 progress: 0.15 + (sizeBytes ? loaded / sizeBytes : 1) * 0.85,
@@ -329,7 +341,7 @@ export function useUploadQueue(options: UseUploadQueueOptions) {
 
           completing = true;
           updateTask(id, { phase: 'completing', progress: 0.96 });
-          finish(await completeResumableUpload(uploadId, sha256!));
+          finish(await completeResumableUpload(uploadId, sha256!, ifMatch));
           return;
         } catch (error) {
           signal.throwIfAborted();
@@ -367,29 +379,49 @@ export function useUploadQueue(options: UseUploadQueueOptions) {
             return;
           }
 
+          const currentEtag = refusedByEtag(apiError);
+          if (currentEtag === null && ifMatch) {
+            // The version to replace is gone, so creating the file overwrites nothing.
+            ifMatch = null;
+            updateTask(id, { ifMatch });
+            continue;
+          }
+          const sameContent = currentEtag === `"${sha256}"`;
+          if (currentEtag && !sameContent) {
+            updateTask(id, {
+              phase: 'failed', conflict: true, ifMatch: currentEtag,
+              errorMessage: ifMatch
+                ? 'This file changed on TailDrive after you last saw it.'
+                : 'A file with this name is already on TailDrive.',
+            });
+            optionsRef.current.onFileConflict(file.name);
+            return;
+          }
+
           const missingSession = checkpoint !== null && apiError?.status === 404;
           if (missingSession) {
             checkpoint = null;
             updateTask(id, { checkpoint });
-            // A completion may have committed before its response was lost.
-            if (completing && sha256) {
-              try {
-                const items = await listAllFilesInFolder(parentFolderPath(targetPath), signal);
-                const item = items.find((entry) => entry.path === targetPath && entry.sha256 === sha256 && entry.size_bytes === sizeBytes);
-                if (item) {
-                  const { quota } = await probeHealth(undefined, signal);
-                  finish({ item, quota });
-                  return;
-                }
-              } catch (lookupError) {
-                if (!isRetryable(lookupError)) throw lookupError;
-                optionsRef.current.onApiError(lookupError);
+          }
+          // An upload may have committed before its response was lost.
+          if (sameContent || (missingSession && completing && sha256)) {
+            try {
+              const items = await listAllFilesInFolder(parentFolderPath(targetPath), signal);
+              const item = items.find((entry) => entry.path === targetPath && entry.sha256 === sha256 && entry.size_bytes === sizeBytes);
+              if (item) {
+                if (checkpoint) await discardCheckpoint(checkpoint);
+                const { quota } = await probeHealth(undefined, signal);
+                finish({ item, quota });
+                return;
               }
+            } catch (lookupError) {
+              if (!isRetryable(lookupError)) throw lookupError;
+              optionsRef.current.onApiError(lookupError);
             }
           }
 
           const delay = BACKOFF_MS[retry];
-          if (delay === undefined || (!missingSession && !isRetryable(error))) throw error;
+          if (delay === undefined || (!missingSession && !sameContent && !isRetryable(error))) throw error;
           updateTask(id, { phase: 'retrying', errorMessage: `Retrying (${retry + 1}/${BACKOFF_MS.length})…` });
           await retryDelay(delay, signal);
         }
@@ -429,7 +461,8 @@ export function useUploadQueue(options: UseUploadQueueOptions) {
         onQueueConflict(targetPath);
         continue;
       }
-      const oldSize = existing.find((item) => item.path === targetPath)?.size_bytes ?? 0;
+      const shown = existing.find((item) => item.path === targetPath);
+      const oldSize = shown?.size_bytes ?? 0;
       const growthBytes = Math.max(0, file.size - oldSize);
       const diskFull = quota.disk_free_bytes !== null && quota.disk_free_bytes - pendingDisk - file.size < quota.disk_floor_bytes;
       if (diskFull || growthBytes > Math.max(0, quota.remaining_bytes - pendingGrowth)) {
@@ -448,6 +481,7 @@ export function useUploadQueue(options: UseUploadQueueOptions) {
       pendingDisk += file.size;
       toStart.push({
         id: String(nextTaskId++), file, targetPath, growthBytes,
+        ifMatch: shown?.etag ?? null, conflict: false,
         sizeBytes: file.size, phase: 'queued', progress: 0, uploadedBytes: 0,
         sha256: null, checkpoint: null, errorMessage: null,
       });
@@ -487,7 +521,7 @@ export function useUploadQueue(options: UseUploadQueueOptions) {
       const task = tasksRef.current.find((entry) => entry.id === id);
       if (task?.phase !== 'failed' && task?.phase !== 'mismatch') return;
       if (rehash) pendingRehash.current.add(id);
-      updateTask(id, { phase: 'queued', errorMessage: null });
+      updateTask(id, { phase: 'queued', errorMessage: null, conflict: false });
       pendingQueue.current.push(id);
       drainPendingQueue();
     },

@@ -192,7 +192,7 @@
       "non_goals": [
         "POSIX symlink traversal rejection, .DS_Store filtering, and APFS mtime/inode hash-cache invalidation.",
         "Network transport retries, per-path SyncControl pause/block UI state, and streaming download progress callbacks.",
-        "Clients that send no precondition: older app versions, Web UI uploads, and deletes a user confirms in an app. The server still applies those unconditionally."
+        "Clients that send no precondition: older app versions, and deletes a user confirms in an app. The server still applies those unconditionally."
       ]
     },
     {

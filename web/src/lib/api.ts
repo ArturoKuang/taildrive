@@ -428,16 +428,19 @@ export async function initResumableUpload(req: InitUploadRequest): Promise<InitU
   });
 }
 
+/** Replaces the version with this ETag, or creates the file when it is null. Any other version stays. */
+function uploadCondition(ifMatch: string | null): Record<string, string> {
+  return ifMatch ? { 'If-Match': ifMatch } : { 'If-None-Match': '*' };
+}
+
 export async function completeResumableUpload(
   uploadId: string,
   sha256: string,
-  ifMatch?: string,
+  ifMatch: string | null,
 ): Promise<UploadResponse> {
-  const headers: Record<string, string> = { 'X-Content-SHA256': sha256 };
-  if (ifMatch) headers['If-Match'] = ifMatch;
   return requestJson<UploadResponse>(`/v1/uploads/${encodeURIComponent(uploadId)}/complete`, {
     method: 'POST',
-    headers,
+    headers: { 'X-Content-SHA256': sha256, ...uploadCondition(ifMatch) },
   });
 }
 
@@ -480,7 +483,7 @@ export function putSingleFileXhr(opts: {
   path: string;
   file: File;
   sha256: string;
-  ifMatch?: string;
+  ifMatch: string | null;
   onProgress?: (loaded: number, total: number) => void;
   signal?: AbortSignal;
 }): Promise<UploadResponse> {
@@ -492,7 +495,7 @@ export function putSingleFileXhr(opts: {
     const headers = authHeaders({
       'Content-Type': opts.file.type || 'application/octet-stream',
       'X-Content-SHA256': opts.sha256,
-      ...(opts.ifMatch ? { 'If-Match': opts.ifMatch } : {}),
+      ...uploadCondition(opts.ifMatch),
     });
     for (const [k, v] of Object.entries(headers)) {
       xhr.setRequestHeader(k, v);
