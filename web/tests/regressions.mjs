@@ -584,6 +584,75 @@ try {
     passed++;
   }
 
+  // Regression #55: Upload queue NFC-normalizes NFD filenames for conflict dedup and overwrite quota math.
+  {
+    const nfcName = 'caf\u00e9.txt';
+    const nfdName = 'cafe\u0301.txt';
+    const stallResolvers = [];
+    const { context, page, pageErrors } = await newMockPage(browser, origin, async (route, req, url) => {
+      if (url.pathname === '/v1/health') {
+        await route.fulfill({
+          json: {
+            ...BASE_HEALTH,
+            quota: {
+              used_bytes: 950,
+              limit_bytes: 1000,
+              remaining_bytes: 50,
+              disk_free_bytes: null,
+              disk_floor_bytes: 10,
+              status: 'warn',
+            },
+          },
+        });
+        return true;
+      }
+      if (url.pathname === '/v1/shares') {
+        await route.fulfill({ json: { items: [] } });
+        return true;
+      }
+      if (url.pathname === '/v1/files' && req.method() === 'GET') {
+        await route.fulfill({
+          json: {
+            path: '',
+            items: [makeItem({ id: 'f_nfc', name: nfcName, path: nfcName, size_bytes: 200 })],
+            next_cursor: null,
+          },
+        });
+        return true;
+      }
+      if (url.pathname === '/v1/files' && req.method() === 'PUT') {
+        await new Promise((r) => stallResolvers.push(r));
+        await route.fulfill({
+          status: 200,
+          json: {
+            item: makeItem({ id: 'f_nfc', name: nfcName, path: nfcName, size_bytes: 100 }),
+            quota: BASE_HEALTH.quota,
+          },
+        }).catch(() => {});
+        return true;
+      }
+      return false;
+    });
+
+    await page.goto(origin + '/');
+    await page.locator(`.file-name-text[title="${nfcName}"]`).waitFor();
+    // Overwriting existing 200-byte NFC file with 100-byte NFD file has 0 net growth (fits in 50B remaining quota),
+    // and queuing both NFD and NFC versions simultaneously must deduplicate to 1 task.
+    await page.locator('input[type="file"]').setInputFiles([
+      { name: nfdName, mimeType: 'text/plain', buffer: Buffer.alloc(100, 0x61) },
+      { name: nfcName, mimeType: 'text/plain', buffer: Buffer.alloc(100, 0x62) },
+    ]);
+    await page.waitForTimeout(200);
+    const quotaDialogVisible = await page.locator('dialog.workspace-dialog').isVisible();
+    const trayCount = await page.locator('.upload-item').count();
+    for (const r of stallResolvers) r();
+    assert.equal(quotaDialogVisible, false, 'NFD overwrite must subtract existing NFC file size from quota growth');
+    assert.equal(trayCount, 1, 'NFD and NFC equivalent filenames must deduplicate in upload queue');
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+    passed++;
+  }
+
   console.log('UI cases passed: ' + passed);
 } finally {
   await browser?.close();
