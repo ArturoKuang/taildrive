@@ -477,15 +477,8 @@ internal class OfflineSyncEngine(
                         continue
                     }
                     try {
-                        preserveLocalConflict(mirrorRoot, local, remoteItems.keys)
+                        preserveLocalConflict(accountKey, mirrorRoot, local, remoteItems.keys)
                         localItems.remove(path)
-                        offline.updateIndex(accountKey) { current ->
-                            current.copy(
-                                entries = current.entries - path,
-                                syncedFiles = current.syncedFiles - path,
-                                syncedFolders = current.syncedFolders - path,
-                            )
-                        }
                         conflicts.incrementAndGet()
                         needsFollowUp.set(true)
                     } catch (failure: Exception) {
@@ -621,21 +614,18 @@ internal class OfflineSyncEngine(
                             quotaBox.release(growth)
                             if (failure.isLostRace) {
                                 runCatching {
-                                    val winner = if (existingRemote == null) repository.find(path) else null
-                                    if (existingRemote == null && winner == null) {
+                                    val winner = repository.find(path)
+                                    if (existingRemote == null && winner == null ||
+                                        existingRemote != null && winner?.etag == existingRemote.etag
+                                    ) {
                                         skip(path, "Another device is still uploading this file.")
-                                    } else if (winner != null && winner.sha256.equals(local.sha256, ignoreCase = true)) {
+                                    } else if (winner == null || winner.sha256.equals(local.sha256, ignoreCase = true)) {
+                                        // Deleted, or the same content. The next pass uploads or records it.
                                         unavailable += path
                                         needsFollowUp.set(true)
                                     } else if (validateLocalUnchanged(local)) {
-                                        preserveLocalConflict(mirrorRoot, local, remoteItems.keys)
+                                        preserveLocalConflict(accountKey, mirrorRoot, local, remoteItems.keys)
                                         localItems.remove(path)
-                                        offline.updateIndex(accountKey) { current ->
-                                            current.copy(
-                                                entries = current.entries - path,
-                                                syncedFiles = current.syncedFiles - path,
-                                            )
-                                        }
                                         conflicts.incrementAndGet()
                                         needsFollowUp.set(true)
                                     }
@@ -893,12 +883,12 @@ internal class OfflineSyncEngine(
 
         suspend fun keepBoth(path: String, localFile: File, liveSha: String, remote: DriveItem) {
             val scanned = LocalScanned(path, SyncNodeKind.File, localFile, localFile.length(), liveSha)
-            val siblingPath = preserveLocalConflict(mirrorRoot, scanned, remoteByPath.keys)
+            val siblingPath = preserveLocalConflict(accountKey, mirrorRoot, scanned, remoteByPath.keys, pinCopy = true)
             downloadStandalone(accountKey, repository, mirrorRoot, remote)
             val siblingFile = offline.resolveMirrorPath(mirrorRoot, siblingPath)
             if (siblingFile.isFile) {
                 val sibSha = hashFileCached(siblingFile)
-                uploadStandalone(accountKey, repository, mirrorRoot, siblingPath, siblingFile, sibSha, null, quotaBox, pin = false)
+                uploadStandalone(accountKey, repository, mirrorRoot, siblingPath, siblingFile, sibSha, null, quotaBox)
             }
             conflicts++
             downloaded++
@@ -911,8 +901,8 @@ internal class OfflineSyncEngine(
             } catch (failure: DriveFailure) {
                 if (!failure.isLostRace) throw failure
                 val winner = repository.find(path)
-                // Without a file to compare with, leave the local one for the next sync.
-                if (winner?.sha256 == null) throw failure
+                // Nothing to compare with, or another upload is in progress. Try again next sync.
+                if (winner?.sha256 == null || winner.etag == remote?.etag) throw failure
                 if (winner.sha256.equals(liveSha, ignoreCase = true)) {
                     recordSyncedFile(accountKey, mirrorRoot, winner, localFile, liveSha)
                 } else {
@@ -1046,7 +1036,6 @@ internal class OfflineSyncEngine(
         liveSha: String,
         existingRemote: DriveItem?,
         quotaBox: QuotaBox,
-        pin: Boolean = true,
     ) {
         val growth = (localFile.length() - (existingRemote?.sizeBytes ?: 0L)).coerceAtLeast(0L)
         if (!quotaBox.tryReserve(growth)) {
@@ -1062,9 +1051,7 @@ internal class OfflineSyncEngine(
                 ifMatch = existingRemote?.etag,
             )
             quotaBox.commit(growth, result.quota)
-            if (pin) {
-                recordSyncedFile(accountKey, mirrorRoot, result.item, localFile, result.item.sha256 ?: liveSha)
-            }
+            recordSyncedFile(accountKey, mirrorRoot, result.item, localFile, result.item.sha256 ?: liveSha)
         } catch (failure: Throwable) {
             quotaBox.release(growth)
             throw failure
@@ -1297,10 +1284,17 @@ internal class OfflineSyncEngine(
         return validateLocalUnchanged(expected)
     }
 
+    /**
+     * Moves [local] to a free conflict name. The index forgets its path first, because after a crash
+     * a path that is indexed but missing looks like one the user deleted. [pinCopy] syncs a copy
+     * outside pinned folders like any offline file, so a failed upload is retried.
+     */
     private fun preserveLocalConflict(
+        accountKey: String,
         mirrorRoot: File,
         local: LocalScanned,
         occupiedRemotePaths: Set<String>,
+        pinCopy: Boolean = false,
     ): String {
         val ts = SYNC_CONFLICT_TIME.format(Instant.ofEpochMilli(clockMs()))
         for (attempt in 0 until 100) {
@@ -1310,6 +1304,14 @@ internal class OfflineSyncEngine(
             val siblingFile = offline.resolveMirrorPath(mirrorRoot, siblingPath)
             if (siblingFile.exists()) continue
             siblingFile.parentFile?.mkdirs()
+            offline.updateIndex(accountKey) { current ->
+                current.copy(
+                    entries = current.entries - local.path,
+                    pinnedFiles = if (pinCopy) current.pinnedFiles + siblingPath else current.pinnedFiles,
+                    syncedFiles = current.syncedFiles - local.path,
+                    syncedFolders = current.syncedFolders - local.path,
+                )
+            }
             Files.move(local.file.toPath(), siblingFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
             hashCache.remove(local.file.absolutePath)
             return siblingPath

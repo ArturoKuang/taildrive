@@ -185,7 +185,7 @@ export function UploadTray({
                 <div className="upload-item-actions">
                   {failed && (
                     <button className="btn btn-sm" disabled={!writable} onClick={() => onRetry(task.id, task.phase === 'mismatch')}>
-                      <RotateCcw size={12} />{task.phase === 'mismatch' ? 'Re-hash & Retry' : 'Retry'}
+                      <RotateCcw size={12} />{task.phase === 'mismatch' ? 'Re-hash & Retry' : task.conflict ? 'Replace' : 'Retry'}
                     </button>
                   )}
                   {done || failed ? (

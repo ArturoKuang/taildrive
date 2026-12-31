@@ -31,13 +31,18 @@
  *     step here: If-Match on uploads that replace a file, If-None-Match: * on
  *     uploads that create one, If-Match on deletes (a folder's tag is its id),
  *     and non-empty folder protection.
- *   - MidSyncRemoteEdit, MidSyncRemoteCreate, MidSyncRemoteReplaceFolder:
- *     another TailDrive client changes the server between the snapshot and the
- *     upload or delete that was planned from it.
+ *   - MidSyncRemoteEdit, MidSyncRemoteCreate, MidSyncRemoteDelete,
+ *     MidSyncRemoteReplaceFolder: another TailDrive client changes the server
+ *     between the snapshot and the upload or delete that was planned from it.
+ *     MidSyncUploadBusy: another client's unfinished upload holds the path.
+ *   - Crash: the client stops between two actions, or inside a conflict move,
+ *     which first drops the path from the saved baseline and then renames.
  *
- * A lost race is 409 ERR_CONFLICT. An upload keeps the local file as a conflict
- * copy, or leaves it for the next cycle when the contents already match. A
- * delete keeps the server's version and its baseline for the next cycle. The
+ * A lost race is 409 ERR_CONFLICT, and the client then looks up the winner. An
+ * upload keeps the local file as a conflict copy only if the server has another
+ * version with other content. It leaves the file for the next cycle when the
+ * server still has the snapshot version, has nothing, or has the same content.
+ * A delete keeps the server's version and its baseline for the next cycle. The
  * macOS and Android workers (executeUploadAction/runDeleteWave and
  * OfflineSyncEngine) follow the same rules.
  *)
@@ -52,7 +57,8 @@ CONSTANTS
 
 ASSUME BUG_MODE \in {"none", "drop_keep_folder_guard", "delete_overwrites_edit",
                      "unconditional_delete_race",   \* deletes without If-Match
-                     "unconditional_create_race"}   \* new-file uploads without If-None-Match
+                     "unconditional_create_race",   \* new-file uploads without If-None-Match
+                     "conflict_move_before_baseline"} \* rename first, then drop the baseline
 ASSUME {"a", "a/f", "b"} \subseteq BasePaths
 ASSUME BasePaths \subseteq {"a", "a/f", "a/g", "b"}
 
@@ -220,12 +226,13 @@ VARIABLES
     unavailable,        \* SUBSET AllPaths: failed/blocked paths in current sync cycle (SyncWorker.swift:196)
     missing,            \* SUBSET AllPaths: items the last Android pass found missing without deleting them remotely
     editsLeft,          \* 0..MaxEdits: remaining user edit budget for quiescence
+    movedAside,         \* Ghost set SUBSET AllPaths: paths this client emptied by moving a conflict copy
     requiredSurviving,  \* Ghost set SUBSET (BasePaths \X ContentVals): active user edits that must not be silently lost
     cleanDeleted        \* Ghost set SUBSET BasePaths: files cleanly deleted by one side and untouched by the other
 
 vars == <<
     local, remote, baseline, phase, snapLocal, snapRemote, plan, unavailable,
-    missing, editsLeft, requiredSurviving, cleanDeleted
+    missing, editsLeft, movedAside, requiredSurviving, cleanDeleted
 >>
 
 (* ------------------------------------------------------------------------- *)
@@ -260,6 +267,7 @@ Init ==
     /\ unavailable = {}
     /\ missing = {}
     /\ editsLeft = MaxEdits
+    /\ movedAside = {}
     /\ cleanDeleted = {}
 
 (* ------------------------------------------------------------------------- *)
@@ -442,6 +450,32 @@ MidSyncRemoteCreate(p, e) ==
     /\ editsLeft' = editsLeft - 1
     /\ UNCHANGED <<missing, local, baseline, phase, snapLocal, snapRemote, plan, unavailable>>
 
+\* Another client deletes a file while this client's Upload over it is pending.
+MidSyncRemoteDelete(p) ==
+    /\ phase = "syncing"
+    /\ editsLeft > 0
+    /\ p \in BasePaths
+    /\ IsFile(snapRemote[p])
+    /\ IsFile(remote[p])
+    /\ plan[p] = "Upload"
+    /\ remote' = [remote EXCEPT ![p] = "NONE"]
+    /\ requiredSurviving' = RemoveOld(requiredSurviving, p, remote[p], local[p], baseline[p])
+    /\ cleanDeleted' = cleanDeleted \ {p}
+    /\ editsLeft' = editsLeft - 1
+    /\ UNCHANGED <<missing, local, baseline, phase, snapLocal, snapRemote, plan, unavailable>>
+
+\* The server refuses the Upload of p because another client's unfinished upload holds the path.
+\* The version there is still the snapshot's, so the file waits for the next cycle.
+MidSyncUploadBusy(p) ==
+    /\ phase = "syncing"
+    /\ editsLeft > 0
+    /\ plan[p] = "Upload"
+    /\ plan' = [plan EXCEPT ![p] = "None"]
+    /\ unavailable' = unavailable \cup {p}
+    /\ editsLeft' = editsLeft - 1
+    /\ UNCHANGED <<missing, local, remote, baseline, phase, snapLocal, snapRemote,
+                   requiredSurviving, cleanDeleted>>
+
 \* Another client replaces folder "a" with a file while this client's
 \* DeleteRemote of the folder is pending.
 MidSyncRemoteReplaceFolder(v) ==
@@ -550,6 +584,9 @@ UploadRefused(p) ==
     THEN remote[p] /= snapRemote[p]
     ELSE IsPresent(remote[p]) /\ BUG_MODE /= "unconditional_create_race"
 
+\* The refused upload has no rival version to keep apart from the local file.
+UploadDeferred(p) == ~IsPresent(remote[p]) \/ remote[p] = local[p]
+
 \* The server refuses a delete of p because of If-Match or because the folder
 \* gained children. A path that is already gone is 404, which counts as deleted.
 DeleteRefused(p) ==
@@ -589,8 +626,8 @@ ApplyNextAction ==
                /\ UNCHANGED <<missing, remote, phase, snapLocal, snapRemote, unavailable,
                               editsLeft, requiredSurviving, cleanDeleted>>
              [] act = "Upload" ->
-               IF UploadRefused(p) /\ ~IsPresent(snapRemote[p]) /\ remote[p] = local[p] THEN
-                   \* Both devices created the same content. The next cycle records it.
+               IF UploadRefused(p) /\ UploadDeferred(p) THEN
+                   \* The next cycle uploads the file again or records the same content.
                    /\ plan' = [plan EXCEPT ![p] = "None"]
                    /\ unavailable' = unavailable \cup {p}
                    /\ UNCHANGED <<missing, local, remote, baseline, phase, snapLocal, snapRemote,
@@ -652,6 +689,27 @@ ApplyNextAction ==
                /\ UNCHANGED <<missing, remote, phase, snapLocal, snapRemote, unavailable,
                               editsLeft, requiredSurviving, cleanDeleted>>
 
+\* The client stops during a sync. Between two actions nothing is half done. A conflict move has
+\* two steps (saveConflictLocked, preserveLocalConflict), and only the first one has happened.
+Crash ==
+    /\ phase = "syncing"
+    /\ editsLeft > 0
+    /\ \/ UNCHANGED <<local, baseline>>
+       \/ /\ NextTier > 0
+          /\ LET p == PathOrder[MinOf(PendingAt(NextTier))] IN
+             /\ \A anc \in Ancestors(p) : anc \notin unavailable
+             /\ plan[p] = "Conflict"
+                \/ (plan[p] = "Upload" /\ UploadRefused(p) /\ ~UploadDeferred(p))
+             /\ IF BUG_MODE = "conflict_move_before_baseline"
+                THEN local' = PreserveConflictLocal(local, remote, p) /\ UNCHANGED baseline
+                ELSE baseline' = [baseline EXCEPT ![p] = "NONE"] /\ UNCHANGED local
+    /\ phase' = "idle"
+    /\ plan' = [q \in AllPaths |-> "None"]
+    /\ unavailable' = {}
+    /\ missing' = {}
+    /\ editsLeft' = editsLeft - 1
+    /\ UNCHANGED <<remote, snapLocal, snapRemote, requiredSurviving, cleanDeleted>>
+
 FinishSync ==
     /\ phase = "syncing"
     /\ NextTier = 0
@@ -671,9 +729,17 @@ ConvergedIdle ==
 (* Next-state relation and fairness                                          *)
 (* ------------------------------------------------------------------------- *)
 
-SyncProgress == StartSync \/ ApplyNextAction \/ FinishSync
+\* Only a conflict move empties a path whose plan is Upload or Conflict. The path stays in the
+\* ghost set until it holds something again. Every step updates it here, from local and local'.
+TrackMoves ==
+    movedAside' = {p \in AllPaths :
+        /\ ~IsPresent(local'[p])
+        /\ \/ p \in movedAside
+           \/ phase = "syncing" /\ plan[p] \in {"Upload", "Conflict"} /\ IsPresent(local[p])}
 
-Next ==
+SyncProgress == (StartSync \/ ApplyNextAction \/ FinishSync) /\ TrackMoves
+
+EnvironmentStep ==
     \/ \E s \in {"local", "remote"}, p \in BasePaths, v \in ContentVals : UserWriteFile(s, p, v)
     \/ \E s \in {"local", "remote"}, p \in BasePaths : UserDeleteFile(s, p)
     \/ \E s \in {"local", "remote"} : UserCreateFolder(s)
@@ -681,7 +747,13 @@ Next ==
     \/ \E s \in {"local", "remote"}, v \in ContentVals : UserReplaceFolderWithFile(s, v)
     \/ \E p \in BasePaths, v \in ContentVals : MidSyncRemoteEdit(p, v)
     \/ \E p \in BasePaths, e \in ContentVals \cup {"DIR"} : MidSyncRemoteCreate(p, e)
+    \/ \E p \in BasePaths : MidSyncRemoteDelete(p)
+    \/ \E p \in BasePaths : MidSyncUploadBusy(p)
     \/ \E v \in ContentVals : MidSyncRemoteReplaceFolder(v)
+    \/ Crash
+
+Next ==
+    \/ EnvironmentStep /\ TrackMoves
     \/ SyncProgress
     \/ ConvergedIdle
 
@@ -702,6 +774,7 @@ TypeOK ==
     /\ unavailable \subseteq AllPaths
     /\ missing \subseteq AllPaths
     /\ editsLeft \in 0..MaxEdits
+    /\ movedAside \subseteq AllPaths
     /\ requiredSurviving \subseteq (BasePaths \X ContentVals)
     /\ cleanDeleted \subseteq BasePaths
 
@@ -725,6 +798,11 @@ NoResurrectionOfCleanDelete ==
     \A p \in cleanDeleted :
         /\ (phase = "syncing" => plan[p] \notin {"Upload", "Download"})
         /\ (phase = "idle" /\ local = remote => local[p] = "NONE" /\ remote[p] = "NONE")
+
+\* A path this client emptied by moving a conflict copy never looks like the user deleted it, even
+\* after a crash inside the move.
+ConflictMoveIsNotADelete ==
+    \A p \in movedAside : plan[p] /= "DeleteRemote"
 
 \* plan_folder_sync never plans DeleteRemote/DeleteLocal on a folder whose descendant
 \* on that side is being kept (keep_remote_folders / keep_local_folders guard, sync.rs:119,137).
