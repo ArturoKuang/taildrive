@@ -628,6 +628,8 @@ internal class OfflineSyncEngine(
                                         localItems.remove(path)
                                         conflicts.incrementAndGet()
                                         needsFollowUp.set(true)
+                                    } else {
+                                        retryChanged(path, local.file)
                                     }
                                 }.onFailure {
                                     if (it is CancellationException) throw it

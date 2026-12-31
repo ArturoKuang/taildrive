@@ -143,6 +143,42 @@ class ChangingFileUploadTest : OfflineSyncTestCase() {
     }
 
     @Test
+    fun aFileEditedAgainDuringARefusedUploadIsSettledInTheSameSync() = runBlocking {
+        seedNotes()
+        pin("Notes")
+        val top = File(shared, "Notes/top.md")
+        top.writeText("Top v2")
+        repo.onBeforeUpload = { path ->
+            top.writeText("Top v3")
+            repo.putFile(path, "Top from the Mac")
+        }
+        val summary = sync()
+        assertEquals(OfflineSyncSummary(uploaded = 1, downloaded = 1, conflicts = 1), summary)
+        assertEquals("Top from the Mac", repo.readText("Notes/top.md"))
+        assertEquals("Top from the Mac", top.readText())
+        val copy = repo.listAll("Notes").single { "(conflict" in it.name }
+        assertEquals("Top v3", repo.readText(copy.path))
+    }
+
+    @Test
+    fun theIndexForgetsAFileBeforeItMovesToAConflictCopy() = runBlocking {
+        seedNotes()
+        pin("Notes")
+        val folder = File(shared, "Notes")
+        File(folder, "top.md").writeText("Top from the phone")
+        repo.putFile("Notes/top.md", "Top from the Mac")
+        // The move fails. After a crash in the same place, the file would be missing instead.
+        assertTrue(folder.setWritable(false))
+        assertEquals(1, sync().skippedErrors)
+        assertFalse(openStore().load("acct").syncedFiles.containsKey("Notes/top.md"))
+
+        assertTrue(folder.setWritable(true))
+        assertEquals(1, sync().conflicts)
+        assertEquals("Top from the Mac", File(folder, "top.md").readText())
+        assertEquals(1, repo.listAll("Notes").count { "(conflict" in it.name && repo.readText(it.path) == "Top from the phone" })
+    }
+
+    @Test
     fun aRetryNeverSendsAChangedFileAgain() = runBlocking {
         val file = File(cacheDir, "note.md")
         suspend fun upload(failures: Int, betweenTries: () -> Unit): Result<UploadResult> {
