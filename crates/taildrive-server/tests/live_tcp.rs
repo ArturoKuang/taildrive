@@ -1751,6 +1751,53 @@ async fn a_refused_upload_does_not_end_the_session_it_would_replace() {
     server.stop().await;
 }
 
+/// A browser that crashed, or a tab closed just as its upload was refused, never aborts.
+#[tokio::test]
+async fn a_session_left_by_a_closed_page_expires() {
+    for refused in [false, true] {
+        for same_name in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let server = Server::start(config(&dir, 2 * CLIP), None).await;
+            let client = server.typed();
+            put(&client, "clip.mov", b"already here").await;
+            let id = client.init_upload(&clip()).await.unwrap().upload_id;
+            clip_part(&client, &id, 1, b'a').await.unwrap();
+            clip_part(&client, &id, 2, b'a').await.unwrap();
+            if refused {
+                let hash = sha256_hex(clip_of(b'a'));
+                let complete = client.complete_upload(&id, &hash, WriteCondition::CreateOnly);
+                client_error(
+                    complete.await.unwrap_err(),
+                    StatusCode::CONFLICT,
+                    "ERR_CONFLICT",
+                );
+            }
+            assert_eq!(files(&dir.path().join("blobs")).len(), 3);
+
+            if same_name {
+                // A different file with the same name needs to wait for a minute at most.
+                age_uploads(&dir, Duration::from_secs(61));
+                let next = client.init_upload(&upload_of("clip.mov", CLIP + 1)).await;
+                client.abort_upload(&next.unwrap().upload_id).await.unwrap();
+            } else {
+                // After a day any write ends the session, frees its quota and its disk space.
+                age_uploads(&dir, Duration::from_secs(25 * 60 * 60));
+                put(&client, "clip.mov", b"still used").await;
+            }
+            until(|| files(&dir.path().join("blobs")).len() == 1).await;
+            client_error(
+                client.abort_upload(&id).await.unwrap_err(),
+                StatusCode::NOT_FOUND,
+                "ERR_NOT_FOUND",
+            );
+            let used = client.health().await.unwrap().quota.used_bytes;
+            let rest = upload_of("rest", 2 * CLIP - used);
+            client.init_upload(&rest).await.unwrap();
+            server.stop().await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn public_shares_are_read_only_expire_and_can_be_revoked() {
     let dir = tempfile::tempdir().unwrap();
