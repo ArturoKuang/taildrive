@@ -171,4 +171,22 @@ extension TailDriveSyncKitTests {
             )
         }
     }
+
+    func testDownloadURLEscapesPlusSigns() throws {
+        try withRig { rig in
+            try rig.seed("C++ notes.txt", "x")
+            let item = try XCTUnwrap(rig.client.listFiles(path: "", cursor: nil, limit: nil).items.first)
+            let stub = try XCTUnwrap(PlaceholderStub(item: item, server: rig.server))
+            var request = URLRequest(url: try XCTUnwrap(URL(string: stub.downloadURL)))
+            request.setValue("Bearer phase4a-test-token", forHTTPHeaderField: "Authorization")
+            let done = expectation(description: "response")
+            var status = 0
+            URLSession.shared.dataTask(with: request) { _, response, _ in
+                status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                done.fulfill()
+            }.resume()
+            wait(for: [done], timeout: 5)
+            XCTAssertEqual(status, 200)
+        }
+    }
 }

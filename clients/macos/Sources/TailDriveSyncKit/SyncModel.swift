@@ -592,7 +592,7 @@ public final class SyncModel: ObservableObject {
         if inline {
             items.append(URLQueryItem(name: "disposition", value: "inline"))
         }
-        components?.queryItems = items
+        components?.setFormQuery(items)
         return components?.url
     }
 

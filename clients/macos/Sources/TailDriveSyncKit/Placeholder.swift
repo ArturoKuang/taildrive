@@ -51,7 +51,7 @@ public struct PlaceholderStub: Codable, Equatable, Sendable {
         }
         var components = URLComponents(url: server, resolvingAgainstBaseURL: false)
         components?.path = "/v1/files/content"
-        components?.queryItems = [URLQueryItem(name: "path", value: item.path)]
+        components?.setFormQuery([URLQueryItem(name: "path", value: item.path)])
 
         self.version = Self.currentVersion
         self.type = Self.stubType
