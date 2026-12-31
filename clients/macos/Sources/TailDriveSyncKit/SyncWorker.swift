@@ -833,7 +833,7 @@ final class SyncWorker: @unchecked Sendable {
         let files = FileManager.default
         let tempDir = files.temporaryDirectory.appendingPathComponent("taildrive-preview-stage", isDirectory: true)
         try files.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        let staged = tempDir.appendingPathComponent("\(UUID().uuidString)-\(stub.name)")
+        let staged = tempDir.appendingPathComponent(UUID().uuidString)
         defer { try? files.removeItem(at: staged) }
 
         let safeDeliver: (SyncUpdate) -> Void = { [weak self] update in
@@ -843,10 +843,8 @@ final class SyncWorker: @unchecked Sendable {
         let observer = PreviewProgressReporter(path: path, deliver: safeDeliver)
         defer { safeDeliver(.finished(path)) }
         try client.downloadWithProgress(remotePath: path, destLocalPath: staged.path, observer: observer)
-        // downloadWithProgress already verified X-Content-SHA256 in Rust; avoid re-hashing the whole file.
-        let shaToKey = stub.sha256.isEmpty
-            ? ((try? TailDriveFFI.hashFileSha256(localPath: staged.path)) ?? "")
-            : stub.sha256
+        // The file may have changed on the server since the stub was written, so key by its real hash.
+        let shaToKey = try TailDriveFFI.hashFileSha256(localPath: staged.path)
         return try previewCache.install(from: staged, sha256: shaToKey, filename: stub.name)
     }
 

@@ -144,4 +144,31 @@ extension TailDriveSyncKitTests {
             XCTAssertFalse(active)
         }
     }
+
+    func testPreviewCacheKeepsAFileLargerThanItsTrimTarget() throws {
+        try withTemporaryDirectory { root in
+            let cache = PreviewCache(root: root.appendingPathComponent("cache"), maxBytes: 100)
+            let staged = root.appendingPathComponent("big.bin")
+            try Data(repeating: 1, count: 150).write(to: staged)
+            let installed = try cache.install(from: staged, sha256: String(repeating: "a", count: 64), filename: "big.bin")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: installed.path))
+        }
+    }
+
+    func testPreviewOfAChangedFileIsCachedUnderItsOwnHash() throws {
+        try withRig { rig in
+            try rig.seed("a.txt", "v1 \(UUID())")
+            let v1 = try XCTUnwrap(rig.client.listFiles(path: "", cursor: nil, limit: nil).items.first)
+            let staged = rig.root.appendingPathComponent("v2")
+            try Data("v2 \(UUID())".utf8).write(to: staged)
+            _ = try rig.client.uploadFile(remotePath: "a.txt", localFilePath: staged.path, ifMatch: v1.etag)
+
+            let stub = try XCTUnwrap(PlaceholderStub(item: v1, server: rig.server))
+            let preview = try rig.worker().fetchPreviewFile(stub: stub) { _ in }
+            defer { try? FileManager.default.removeItem(at: preview.deletingLastPathComponent()) }
+            XCTAssertEqual(
+                preview.deletingLastPathComponent().lastPathComponent, try hashFileSha256(localPath: preview.path)
+            )
+        }
+    }
 }
