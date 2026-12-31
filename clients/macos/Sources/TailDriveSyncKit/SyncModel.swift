@@ -793,6 +793,8 @@ public final class SyncModel: ObservableObject {
             }
             sender.control.block(path)
             updateTransfer(Transfer(path: path, progress: nil, bytesPerSecond: 0, state: state, direction: direction))
+        case .notice(let message):
+            statusNotice = message
         case .rescan:
             pendingRescan = true
             if !scanning {

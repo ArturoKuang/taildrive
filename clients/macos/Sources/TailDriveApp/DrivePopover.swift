@@ -334,7 +334,8 @@ struct DrivePopover: View {
             Image(systemName: "icloud").foregroundStyle(cloudForeground)
             Text(message)
                 .font(.system(size: 11))
-                .lineLimit(2)
+                .lineLimit(4)
+                .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
             Button {
                 model.dismissNotice()

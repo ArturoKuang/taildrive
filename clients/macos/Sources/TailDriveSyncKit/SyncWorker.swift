@@ -169,6 +169,7 @@ enum SyncUpdate {
     case reconcileFinished(keeping: Set<String>)
     case blocked(String, Error, Transfer.Direction)
     case rescan
+    case notice(String)
 }
 
 final class SyncControl: @unchecked Sendable {
@@ -338,6 +339,7 @@ final class SyncWorker: @unchecked Sendable {
     private var lastEvictionCheckUptime: TimeInterval = -.infinity
     private var pendingThumbnailBackfill = false
     private var rootWentMissing = false
+    private var forgotMissingFolder = false
     private var reportedSkips: Set<String> = []
     private var verifiedPlaceholders: [String: FileStamp] = [:]
     private var verifiedThumbnails: [String: (stamp: FileStamp, sha256: String)] = [:]
@@ -383,6 +385,7 @@ final class SyncWorker: @unchecked Sendable {
         // on disk too, so a relaunch before the first sync cannot turn it into remote deletes.
         if folderWasMissing, files.fileExists(atPath: stateFile.path) {
             try files.removeItem(at: stateFile)
+            forgotMissingFolder = true
         }
         if files.fileExists(atPath: stateFile.path) {
             checkpoint = try JSONDecoder().decode(Checkpoint.self, from: Data(contentsOf: stateFile))
@@ -460,7 +463,11 @@ final class SyncWorker: @unchecked Sendable {
             if !mirror.rootExists { rootWentMissing = true }
             throw error
         }
-        stateLock.withLock { restoreFromCloudIfFolderChanged(local: localSnap) }
+        if let notice = stateLock.withLock({
+            restoreFromCloudIfFolderChanged(local: localSnap, remote: remoteSnap)
+        }) {
+            safeDeliver(.notice(notice))
+        }
         lastLocalScanUptime = ProcessInfo.processInfo.systemUptime
         let state = SyncCycleState(
             local: localSnap, remote: remoteSnap, quota: health.quota, unexplained: mirror.unexplained
@@ -1457,11 +1464,27 @@ final class SyncWorker: @unchecked Sendable {
 
     /// The baseline describes one particular folder. If that folder is empty or another one took its
     /// place, forget the baseline, so everything is restored from the cloud and nothing is deleted.
-    private func restoreFromCloudIfFolderChanged(local: [String: LocalEntry]) {
-        defer { rootWentMissing = false }
+    /// Returns what to tell the user if that brings back anything.
+    private func restoreFromCloudIfFolderChanged(
+        local: [String: LocalEntry], remote: [String: FileItem]
+    ) -> String? {
+        let known = Set(checkpoint.files.keys).union(checkpoint.folders)
+        let returning = forgotMissingFolder
+            ? !remote.isEmpty
+            : known.contains { local[$0] == nil && remote[$0] != nil }
+        defer {
+            rootWentMissing = false
+            forgotMissingFolder = false
+        }
+        var notice: String?
+        if returning {
+            notice = mirror.isEmpty
+                ? "The sync folder was empty, so TailDrive is restoring it from the cloud. To delete everything, use TailDrive on the web."
+                : "TailDrive cannot tell whether you deleted the missing files, so it is restoring them from the cloud."
+        }
         let isBaselineFolder = checkpoint.folder == mirror.identity
         if mirror.isEmpty || (checkpoint.folder != nil && !isBaselineFolder) {
-            guard checkpoint != Checkpoint(folder: mirror.identity) else { return }
+            guard checkpoint != Checkpoint(folder: mirror.identity) else { return notice }
             checkpoint = Checkpoint()
         } else if rootWentMissing || !isBaselineFolder {
             // The same folder came back, or the baseline predates folder identities. The files that are
@@ -1469,10 +1492,11 @@ final class SyncWorker: @unchecked Sendable {
             checkpoint.files = checkpoint.files.filter { local[$0.key] != nil }
             checkpoint.folders = checkpoint.folders.filter { local[$0] != nil }
         } else {
-            return
+            return forgotMissingFolder ? notice : nil
         }
         checkpoint.folder = mirror.identity
         checkpointDirty = true
+        return notice
     }
 
     /// Returns the lost items whose cloud copy must stay, because this scan does not prove that the
