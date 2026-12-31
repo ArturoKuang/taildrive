@@ -163,9 +163,39 @@ impl Blobs {
             .await
     }
 
+    /// A client that hung up during the final hash leaves a complete `.part`. No range can start at
+    /// its end, so the client cannot resume it. Finish it here instead.
+    async fn finish_received(&self, store: &Store, sha: &str) -> SyncResult<Option<u64>> {
+        let key = sha.to_owned();
+        let total = store.run(move |conn, _| Ok(store::upload_total(conn, &key)?)).await?;
+        let Some(total) = total.filter(|total| *total > 0) else {
+            return Ok(None);
+        };
+        if self.part_len(sha).await != total {
+            return Ok(None);
+        }
+        let Ok(_guard) = self.lock(sha).try_lock_owned() else {
+            return Ok(None);
+        };
+        // An upload may have restarted before the lock was taken.
+        if self.part_len(sha).await != total {
+            return Ok(None);
+        }
+        if let Err(error) = self.finish(store, sha, total).await {
+            tracing::warn!(%sha, code = error.code, "could not finish a fully received book");
+            return Ok(None);
+        }
+        Ok(Some(total))
+    }
+
     pub(crate) async fn head(&self, store: &Store, sha: String) -> SyncResult<Response> {
         let lookup = sha.clone();
-        match store.run(move |conn, _| Ok(store::blob_size(conn, &lookup)?)).await? {
+        let stored = store.run(move |conn, _| Ok(store::blob_size(conn, &lookup)?)).await?;
+        let size = match stored {
+            None => self.finish_received(store, &sha).await?,
+            size => size,
+        };
+        match size {
             Some(size) => Ok((
                 StatusCode::OK,
                 [

@@ -743,6 +743,23 @@ async fn a_body_longer_than_its_range_leaves_the_upload_resumable() {
 }
 
 #[tokio::test]
+async fn a_fully_received_book_is_finished_by_the_next_head() {
+    let srv = fresh().await;
+    let a = srv.pair("dev_a", "macos").await;
+    let book = b"every byte arrived, then the client hung up during the hash".to_vec();
+    let hex = sha(&book);
+    // The state a dropped connection leaves behind: a complete part file that nobody published.
+    std::fs::write(srv.dir.path().join(format!("reader/uploads/{hex}.part")), &book).unwrap();
+    let conn = rusqlite::Connection::open(srv.dir.path().join("reader.db")).unwrap();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    conn.execute("INSERT INTO uploads VALUES (?1, ?2, ?3)", rusqlite::params![hex, book.len() as i64, now]).unwrap();
+    drop(conn);
+    let h = head(&srv, &a, &hex).await;
+    assert_eq!((h.0, h.1), (StatusCode::OK, Some(book.len() as u64)));
+    srv.stop().await;
+}
+
+#[tokio::test]
 async fn disk_floor_blocks_book_uploads_with_507_but_records_still_push() {
     let srv = start(tempfile::tempdir().unwrap(), |c| c.free_floor_bytes = u64::MAX / 4).await;
     let a = srv.pair("dev_a", "macos").await;
