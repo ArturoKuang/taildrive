@@ -21,9 +21,15 @@
  * A placeholder counts as a file with the content hash it stands for. One the user moved is
  * planned as a local file at its new path. The worker copies the cloud content there before
  * bottom-up deletes, and holds back the delete of the old path if the copy fails. Items the
- * scan cannot read, and everything below them, get no actions. A sync folder that went missing
- * restarts from an empty baseline. PlaceholderSafetyTests.swift covers these steps, which
- * happen outside the planner modeled here.
+ * scan cannot identify, and everything below them, get no actions. While such an item may be a
+ * missing one under a new name, the macOS worker also holds back every DeleteRemote, and
+ * every upload over an online-only file that such an item may have left. Those steps
+ * only remove actions from the plan modeled here. PlaceholderSafetyTests.swift and
+ * UnexplainedLossTests.swift cover them.
+ *
+ * The macOS worker drops its baseline when the sync folder is empty or was replaced, so it
+ * restores the content instead of deleting the remote copies (restoreFromCloudIfFolderChanged).
+ * StartSync models the empty case. Android keeps its baseline there, so both outcomes are checked.
  *
  * Atomic boundaries modeled:
  *   - StartSync: remoteSnapshot + mirror.scan + plan_folder_sync + checkpoint
@@ -473,13 +479,15 @@ MidSyncRemoteReplaceFolder(v) ==
 StartSync ==
     /\ phase = "idle"
     /\ (local /= remote \/ baseline /= local)
-    /\ LET p == PlanFolderSync(local, remote, baseline)
+    /\ \E restore \in (IF \A q \in AllPaths : local[q] = "NONE" THEN BOOLEAN ELSE {FALSE}) :
+       LET base == IF restore THEN [q \in AllPaths |-> "NONE"] ELSE baseline
+           p == PlanFolderSync(local, remote, base)
            \* SyncWorker.swift:183-192: prune paths absent from both sides,
            \* and immediately record paths already equal on both sides.
            newBase == [q \in AllPaths |->
                           IF local[q] = "NONE" /\ remote[q] = "NONE" THEN "NONE"
                           ELSE IF local[q] = remote[q] /\ IsPresent(local[q]) THEN local[q]
-                          ELSE baseline[q]]
+                          ELSE base[q]]
            hasWork == \E q \in AllPaths : p[q] /= "None"
        IN
        /\ baseline' = newBase
@@ -488,7 +496,9 @@ StartSync ==
        /\ plan' = p
        /\ unavailable' = {}
        /\ phase' = IF hasWork THEN "syncing" ELSE "idle"
-       /\ UNCHANGED <<local, remote, editsLeft, requiredSurviving, cleanDeleted>>
+       \* A restore brings deleted files back on purpose.
+       /\ cleanDeleted' = IF restore THEN {} ELSE cleanDeleted
+       /\ UNCHANGED <<local, remote, editsLeft, requiredSurviving>>
 
 \* Deterministic Pass 3 emission order (sync.rs:172-175):
 \* Tier 1: Forward depth 0, Tier 2: Forward depth 1,

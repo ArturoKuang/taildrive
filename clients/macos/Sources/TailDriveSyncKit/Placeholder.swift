@@ -82,36 +82,55 @@ public struct PlaceholderStub: Codable, Equatable, Sendable {
             .appendingPathComponent(realURL.lastPathComponent + suffix)
     }
 
-    public static func read(from url: URL, expectedPath: String? = nil) -> PlaceholderStub? {
+    /// What a file turned out to be. `unknown` must never be treated as `notPlaceholder`: it may be
+    /// the only trace of a file whose content exists only in the cloud.
+    enum Inspection {
+        case placeholder(PlaceholderStub, path: String)
+        case notPlaceholder
+        case unknown(Error)
+    }
+
+    static func inspect(_ url: URL) -> Inspection {
         var status = stat()
-        guard lstat(url.path, &status) == 0,
-              (status.st_mode & S_IFMT) == S_IFREG,
-              status.st_size >= 0, status.st_size <= maxStubBytes else {
-            return nil
+        guard lstat(url.path, &status) == 0 else {
+            return errno == ENOENT ? .notPlaceholder : .unknown(POSIXError.current)
         }
-        let size = Int64(status.st_size)
+        guard (status.st_mode & S_IFMT) == S_IFREG, status.st_size <= maxStubBytes else { return .notPlaceholder }
 
         // Prefer 0-byte APFS xattr storage; fall back to v1 file-body JSON for seamless upgrades.
-        let data: Data
-        if let xattrData = FinderDecoration.readDataXattr(xattrName, at: url), !xattrData.isEmpty {
-            data = xattrData
-        } else if size > 0, let bodyData = try? Data(contentsOf: url) {
-            data = bodyData
-        } else {
+        let length = getxattr(url.path, xattrName, nil, 0, 0, XATTR_NOFOLLOW)
+        if length > 0 {
+            guard let data = FinderDecoration.readDataXattr(xattrName, at: url), let found = decode(data) else {
+                return .unknown(SyncError.message("The placeholder's metadata is damaged."))
+            }
+            return .placeholder(found.stub, path: found.path)
+        }
+        if length < 0, errno != ENOATTR, errno != ENOTSUP { return .unknown(POSIXError.current) }
+        guard status.st_size > 0 else { return .notPlaceholder }
+        do {
+            guard let found = decode(try Data(contentsOf: url)) else { return .notPlaceholder }
+            return .placeholder(found.stub, path: found.path)
+        } catch {
+            return .unknown(error)
+        }
+    }
+
+    public static func read(from url: URL, expectedPath: String? = nil) -> PlaceholderStub? {
+        guard case .placeholder(let stub, let path) = inspect(url), expectedPath == nil || path == expectedPath else {
             return nil
         }
+        return stub
+    }
 
+    private static func decode(_ data: Data) -> (stub: PlaceholderStub, path: String)? {
         guard let stub = try? JSONDecoder().decode(PlaceholderStub.self, from: data),
               stub.version == currentVersion,
               stub.type == stubType,
               isValidSha256(stub.sha256),
-              let normalized = try? TailDriveFFI.normalizeDrivePath(raw: stub.path) else {
+              let path = try? TailDriveFFI.normalizeDrivePath(raw: stub.path) else {
             return nil
         }
-        if let expectedPath, normalized != expectedPath {
-            return nil
-        }
-        return stub
+        return (stub, path)
     }
 
     /// Returns true if an existing `.taildrive` placeholder still uses legacy non-zero-byte

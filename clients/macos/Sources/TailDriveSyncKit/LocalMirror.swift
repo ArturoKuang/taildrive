@@ -56,6 +56,28 @@ struct MovedPlaceholder {
     let entry: LocalEntry
 }
 
+/// An item the scan found but could not identify. It may be a synced item under a new name, so
+/// nothing that is missing may be deleted from the cloud on the strength of this scan.
+struct UnexplainedItem {
+    let error: Error
+    let isFolder: Bool
+    /// Nil if even its status could not be read.
+    let stamp: FileStamp?
+}
+
+/// Tells one folder from another at the same path, also after a restart or remount.
+struct FolderIdentity: Codable, Equatable {
+    let volume: String?
+    let inode: UInt64
+    let createdSeconds: Int
+    let createdNanoseconds: Int
+}
+
+extension POSIXError {
+    /// The error of the system call that just failed.
+    static var current: POSIXError { POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+}
+
 struct LocalMirror {
     let root: URL
     private let files = FileManager.default
@@ -63,7 +85,15 @@ struct LocalMirror {
     private var placeholders: [String: (FileStamp, PlaceholderStub)] = [:]
 
     /// Items the last scan could not name or read, by path. Sync leaves both copies of these alone.
-    private(set) var skipped: [String: Error] = [:]
+    private(set) var unexplained: [String: UnexplainedItem] = [:]
+    /// Paths taken by a symbolic link or another special file, which sync does not follow.
+    private(set) var special: Set<String> = []
+    /// A folder changed while the scan ran, so an item may have moved past it unseen.
+    private(set) var unsettled = false
+    /// The last scan found nothing at all in the sync folder.
+    private(set) var isEmpty = false
+    /// The folder the last scan read.
+    private(set) var identity: FolderIdentity?
     /// Items that disappeared during the last scan. The next scan decides what happened to them.
     private(set) var vanished: Set<String> = []
     /// Placeholders the user moved or copied, by their new path.
@@ -71,16 +101,60 @@ struct LocalMirror {
     /// Empty `<name>.taildrive` files without metadata, as actual path by the path they stand for.
     private(set) var damaged: [String: String] = [:]
 
+    /// Lets tests change the folder at the worst moment. Called with each path after it is listed.
+    var onListed: ((String) -> Void)?
+
     init(root: URL) { self.root = root }
 
     private static func isIgnoredSystemFile(_ name: String) -> Bool {
         name == ".DS_Store" || name == "Icon\r"
     }
 
-    private static func lstatMode(_ path: String) -> mode_t? {
+    /// Folders macOS keeps at the root of a volume, most of them unreadable.
+    private static let volumeFolders: Set<String> = [
+        ".Trashes", ".Spotlight-V100", ".fseventsd", ".DocumentRevisions-V100", ".TemporaryItems",
+    ]
+
+    /// The status of `path`, or nil if nothing is there. Any other failure throws, because an item
+    /// that cannot be looked up is not an item that is gone.
+    private static func status(_ path: String) throws -> stat? {
         var status = stat()
-        guard lstat(path, &status) == 0 else { return nil }
-        return status.st_mode & S_IFMT
+        if lstat(path, &status) == 0 { return status }
+        guard [ENOENT, ENOTDIR, ENAMETOOLONG].contains(errno) else { throw POSIXError.current }
+        return nil
+    }
+
+    private static func lstatMode(_ path: String) throws -> mode_t? {
+        try status(path).map { $0.st_mode & S_IFMT }
+    }
+
+    /// Lists a folder. Unlike FileManager, this never returns a partial list after a read error.
+    private static func childNames(_ path: String) throws -> [String] {
+        guard let directory = opendir(path) else { throw POSIXError.current }
+        defer { closedir(directory) }
+        var names: [String] = []
+        while true {
+            errno = 0
+            guard let entry = readdir(directory) else {
+                if errno != 0 { throw POSIXError.current }
+                return names
+            }
+            let name = withUnsafePointer(to: &entry.pointee.d_name) {
+                String(cString: UnsafeRawPointer($0).assumingMemoryBound(to: CChar.self))
+            }
+            if name != ".", name != ".." { names.append(name) }
+        }
+    }
+
+    private func currentIdentity() throws -> FolderIdentity {
+        try requireDirectoryPath(root.path)
+        guard let status = try Self.status(root.path) else { throw SyncError.changed("") }
+        // A new URL, because URL caches resource values.
+        let values = try? URL(fileURLWithPath: root.path).resourceValues(forKeys: [.volumeUUIDStringKey])
+        return FolderIdentity(
+            volume: values?.volumeUUIDString, inode: status.st_ino,
+            createdSeconds: status.st_birthtimespec.tv_sec, createdNanoseconds: status.st_birthtimespec.tv_nsec
+        )
     }
 
     /// Fast-path pure-ASCII segment check matching `taildrive_core::path::parse_path`:
@@ -111,15 +185,25 @@ struct LocalMirror {
         var nextPlaceholders: [String: (FileStamp, PlaceholderStub)] = [:]
         nextPlaceholders.reserveCapacity(placeholders.count)
         var uncachedFiles: [(path: String, filePath: String, stamp: FileStamp)] = []
-        var nextSkipped: [String: Error] = [:]
+        var nextUnexplained: [String: UnexplainedItem] = [:]
+        var nextSpecial: Set<String> = []
         var nextVanished: Set<String> = []
+        var nextUnsettled = false
+        var foundAnything = false
+        let nextIdentity = try currentIdentity()
         var nextMoved: [String: MovedPlaceholder] = [:]
         var nextDamaged: [String: String] = [:]
         func skip(_ path: String, at filePath: String, _ error: Error) {
-            if Self.lstatMode(filePath) == nil {
-                nextVanished.insert(path)
-            } else {
-                nextSkipped[path] = error
+            do {
+                if let status = try Self.status(filePath) {
+                    nextUnexplained[path] = UnexplainedItem(
+                        error: error, isFolder: status.st_mode & S_IFMT == S_IFDIR, stamp: FileStamp(status)
+                    )
+                } else {
+                    nextVanished.insert(path)
+                }
+            } catch {
+                nextUnexplained[path] = UnexplainedItem(error: error, isFolder: false, stamp: nil)
             }
         }
         func childPath(_ parent: String, _ name: String, at filePath: String) -> String? {
@@ -131,32 +215,51 @@ struct LocalMirror {
             }
         }
         var pending: [(String, String)] = [("", root.path)]
+        var listed: [(path: String, before: stat)] = []
         while let (parent, dirPath) = pending.popLast() {
             try autoreleasepool {
                 let childNames: [String]
                 do {
                     try requireDirectoryPath(dirPath)
-                    childNames = try files.contentsOfDirectory(atPath: dirPath)
+                    if let before = try Self.status(dirPath) { listed.append((dirPath, before)) }
+                    childNames = try Self.childNames(dirPath)
                 } catch where !parent.isEmpty {
                     skip(parent, at: dirPath, error)
                     return
                 }
+                onListed?(parent)
                 let dirPrefix = dirPath == "/" ? "/" : dirPath + "/"
                 for name in childNames {
                     if Self.isIgnoredSystemFile(name) { continue }
+                    if parent.isEmpty, Self.volumeFolders.contains(name) {
+                        nextSpecial.insert(name)
+                        continue
+                    }
+                    foundAnything = true
                     let filePath = dirPrefix + name
+                    // The path a placeholder stands for, or else the item's own path.
+                    let logicalPath = PlaceholderStub.logicalName(fromPlaceholderName: name)
+                        .flatMap { try? Self.normalizeChildPath(parent: parent, name: $0) }
 
-                    var status = stat()
-                    if lstat(filePath, &status) != 0 {
-                        let code = errno
-                        if code == ENOENT { continue }
-                        if let path = childPath(parent, name, at: filePath) {
-                            nextSkipped[path] = POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+                    let status: stat
+                    do {
+                        guard let found = try Self.status(filePath) else {
+                            // Listed a moment ago and gone now. The next scan decides what happened.
+                            if let path = childPath(parent, name, at: filePath) { nextVanished.insert(path) }
+                            if let logicalPath { nextVanished.insert(logicalPath) }
+                            continue
                         }
+                        status = found
+                    } catch {
+                        skip(logicalPath ?? (parent.isEmpty ? name : "\(parent)/\(name)"), at: filePath, error)
                         continue
                     }
                     let type = status.st_mode & S_IFMT
-                    guard type == S_IFDIR || type == S_IFREG else { continue }
+                    guard type == S_IFDIR || type == S_IFREG else {
+                        if let path = childPath(parent, name, at: filePath) { nextSpecial.insert(path) }
+                        if let logicalPath { nextSpecial.insert(logicalPath) }
+                        continue
+                    }
                     let stamp = FileStamp(status)
 
                     if type == S_IFDIR {
@@ -171,19 +274,15 @@ struct LocalMirror {
                         continue
                     }
 
-                    if let logicalName = PlaceholderStub.logicalName(fromPlaceholderName: name),
-                       stamp.size >= 0, stamp.size <= PlaceholderStub.maxStubBytes,
-                       let logicalPath = try? Self.normalizeChildPath(parent: parent, name: logicalName) {
-                        let stub: PlaceholderStub?
+                    if let logicalPath, stamp.size >= 0, stamp.size <= PlaceholderStub.maxStubBytes {
+                        let inspection: PlaceholderStub.Inspection
                         if let cached = placeholders[logicalPath], cached.0 == stamp {
-                            stub = cached.1
+                            inspection = .placeholder(cached.1, path: logicalPath)
                         } else {
-                            stub = PlaceholderStub.read(
-                                from: URL(fileURLWithPath: filePath, isDirectory: false),
-                                expectedPath: logicalPath
-                            )
+                            inspection = PlaceholderStub.inspect(URL(fileURLWithPath: filePath, isDirectory: false))
                         }
-                        if let stub {
+                        switch inspection {
+                        case .placeholder(let stub, logicalPath):
                             nextPlaceholders[logicalPath] = (stamp, stub)
                             // A real local file or folder always takes precedence over a stale placeholder.
                             if entries[logicalPath] == nil {
@@ -196,10 +295,7 @@ struct LocalMirror {
                                 )
                             }
                             continue
-                        }
-                        let fileURL = URL(fileURLWithPath: filePath, isDirectory: false)
-                        if let other = PlaceholderStub.read(from: fileURL),
-                           let source = try? TailDriveFFI.normalizeDrivePath(raw: other.path) {
+                        case .placeholder(let other, let source):
                             nextMoved[logicalPath] = MovedPlaceholder(
                                 source: source, stub: other,
                                 entry: LocalEntry(
@@ -208,13 +304,32 @@ struct LocalMirror {
                                 )
                             )
                             continue
-                        }
-                        if stamp.size == 0, let actual = try? Self.normalizeChildPath(parent: parent, name: name) {
-                            nextDamaged[logicalPath] = actual
+                        case .unknown(let error):
+                            skip(logicalPath, at: filePath, error)
+                            continue
+                        case .notPlaceholder:
+                            if stamp.size == 0, let actual = try? Self.normalizeChildPath(parent: parent, name: name) {
+                                nextDamaged[logicalPath] = actual
+                            }
                         }
                     }
 
                     guard let path = childPath(parent, name, at: filePath) else { continue }
+                    if stamp.size == 0 {
+                        // A placeholder that lost its extension looks like an empty user file.
+                        switch PlaceholderStub.inspect(URL(fileURLWithPath: filePath, isDirectory: false)) {
+                        case .notPlaceholder:
+                            break
+                        case .placeholder:
+                            skip(path, at: filePath, SyncError.message(
+                                "This is an online-only placeholder. Add .taildrive back to its name."
+                            ))
+                            continue
+                        case .unknown(let error):
+                            skip(path, at: filePath, error)
+                            continue
+                        }
+                    }
                     if let existing = entries[path], existing.materialization == .full {
                         throw SyncError.message("Multiple local items map to \(path).")
                     }
@@ -239,6 +354,16 @@ struct LocalMirror {
                         uncachedFiles.append((path: path, filePath: filePath, stamp: stamp))
                     }
                 }
+            }
+        }
+
+        // An item that moved into a folder after it was listed was seen nowhere.
+        for folder in listed {
+            guard let after = try? Self.status(folder.path), after.st_ino == folder.before.st_ino,
+                  after.st_mtimespec.tv_sec == folder.before.st_mtimespec.tv_sec,
+                  after.st_mtimespec.tv_nsec == folder.before.st_mtimespec.tv_nsec else {
+                nextUnsettled = true
+                break
             }
         }
 
@@ -271,8 +396,6 @@ struct LocalMirror {
                 }
             }
             group.wait()
-            // A lost root is a failed scan, not a folder full of unreadable files.
-            if !failures.isEmpty { try requireDirectoryPath(root.path) }
             for failure in failures {
                 entries.removeValue(forKey: failure.path)
                 skip(failure.path, at: failure.filePath, failure.error)
@@ -289,9 +412,18 @@ struct LocalMirror {
             }
         }
 
+        // A lost or replaced root is a failed scan, not a folder full of missing files.
+        guard try currentIdentity() == nextIdentity else {
+            throw SyncError.message("The sync folder was replaced during the scan.")
+        }
+
         hashes = nextHashes
         placeholders = nextPlaceholders
-        skipped = nextSkipped
+        unexplained = nextUnexplained
+        special = nextSpecial
+        unsettled = nextUnsettled
+        isEmpty = !foundAnything
+        identity = nextIdentity
         vanished = nextVanished
         moved = nextMoved
         damaged = nextDamaged
@@ -308,7 +440,7 @@ struct LocalMirror {
                 currentPath.append("/")
                 currentPath.append(contentsOf: segment)
             }
-            if Self.lstatMode(currentPath) == S_IFLNK {
+            if try Self.lstatMode(currentPath) == S_IFLNK {
                 throw SyncError.message("Sync cannot follow the symbolic link at \(currentPath).")
             }
         }
@@ -318,29 +450,33 @@ struct LocalMirror {
     func placeholderDestination(for path: String) throws -> URL {
         let target = try destination(for: path)
         let stubURL = PlaceholderStub.placeholderURL(for: target)
-        if Self.lstatMode(stubURL.path) == S_IFLNK {
+        if try Self.lstatMode(stubURL.path) == S_IFLNK {
             throw SyncError.message("Sync cannot follow the symbolic link at \(stubURL.path).")
         }
         return stubURL
     }
 
-    var rootExists: Bool { Self.lstatMode(root.path) == S_IFDIR }
+    var rootExists: Bool { (try? Self.lstatMode(root.path)) == S_IFDIR }
 
     private func requireDirectoryPath(_ path: String) throws {
-        guard Self.lstatMode(path) == S_IFDIR else {
+        guard try Self.lstatMode(path) == S_IFDIR else {
             throw SyncError.message("Sync folder is no longer a directory at \(path).")
         }
     }
 
     func validate(_ url: URL, expected: LocalEntry?, path: String) throws {
-        let realType = Self.lstatMode(url.path)
+        let realType = try Self.lstatMode(url.path)
         let stubURL = PlaceholderStub.placeholderURL(for: url)
-        let stubType = Self.lstatMode(stubURL.path)
+        let stubType = try Self.lstatMode(stubURL.path)
 
         guard let expected else {
             if realType != nil { throw SyncError.changed(path) }
-            if stubType == S_IFREG, PlaceholderStub.read(from: stubURL, expectedPath: path) != nil {
-                throw SyncError.changed(path)
+            if stubType == S_IFREG {
+                switch PlaceholderStub.inspect(stubURL) {
+                case .placeholder(_, path): throw SyncError.changed(path)
+                case .unknown(let error): throw error
+                case .placeholder, .notPlaceholder: break
+                }
             }
             return
         }
@@ -483,7 +619,10 @@ struct LocalMirror {
         let stubURL = try placeholderDestination(for: item.path)
         // On a case-insensitive volume this may be the placeholder of `A.txt` when writing `a.txt`.
         // Replacing it would look like a local deletion of the other file.
-        if expected == nil, Self.lstatMode(stubURL.path) != nil { throw SyncError.changed(item.path) }
+        if try Self.lstatMode(stubURL.path) != nil,
+           expected == nil || PlaceholderStub.read(from: stubURL, expectedPath: item.path) == nil {
+            throw SyncError.changed(item.path)
+        }
 
         if let expected, expected.kind == .file, expected.materialization == .full {
             // Double-verify live on-disk hash matches remote item right before eviction.
@@ -520,7 +659,7 @@ struct LocalMirror {
     func delete(_ url: URL, expected: LocalEntry, path: String) throws {
         if expected.kind == .file && expected.materialization == .placeholder {
             let stubURL = PlaceholderStub.placeholderURL(for: url)
-            if Self.lstatMode(stubURL.path) == nil { return }
+            if try Self.lstatMode(stubURL.path) == nil { return }
             try validate(url, expected: expected, path: path)
             do {
                 try files.removeItem(at: stubURL)
@@ -530,7 +669,7 @@ struct LocalMirror {
             return
         }
 
-        if Self.lstatMode(url.path) == nil { return }
+        if try Self.lstatMode(url.path) == nil { return }
         try validate(url, expected: expected, path: path)
         if expected.kind == .folder {
             let children = try files.contentsOfDirectory(atPath: url.path)

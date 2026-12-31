@@ -5,7 +5,7 @@ import XCTest
 
 /// Regressions for local states that must never delete or hide cloud content.
 extension TailDriveSyncKitTests {
-    private struct Rig {
+    struct Rig {
         let client: TailDriveFfiClient
         let server: URL
         let root: URL
@@ -67,7 +67,7 @@ extension TailDriveSyncKitTests {
         }
     }
 
-    private func withRig(_ body: (Rig) throws -> Void) throws {
+    func withRig(_ body: (Rig) throws -> Void) throws {
         try withTestServer { server, root in
             try body(Rig(client: try makeClient(server), server: server, root: root))
         }
