@@ -142,7 +142,12 @@ internal class DriveFailure(
     /** Another device changed the path first, and the server kept its version. */
     val isLostRace: Boolean get() = status == 409 && code == "ERR_CONFLICT"
 
+    /** The local file changed while it was being uploaded. Also a 409, but no other device is involved. */
+    val isSourceChanged: Boolean get() = code == SOURCE_CHANGED
+
     companion object {
+        const val SOURCE_CHANGED = "ERR_SOURCE_CHANGED"
+
         fun fromResponse(status: Int, body: String): DriveFailure {
             val error = runCatching { driveJson.decodeFromString<ErrorEnvelope>(body).error }.getOrNull()
             return DriveFailure(
@@ -179,6 +184,9 @@ internal interface TailDriveRepository {
     /**
      * Replaces the version with ETag [ifMatch], or creates the file when it is null. Never
      * overwrites any other version. That fails with [DriveFailure.isLostRace].
+     *
+     * If the file changes meanwhile, this either fails with [DriveFailure.isSourceChanged] or returns
+     * the item for the newer content that was stored. It never tries again with the old [source].
      */
     suspend fun upload(
         path: String,
@@ -312,10 +320,43 @@ internal suspend fun <T> retryTransfer(
         try {
             return action()
         } catch (failure: DriveFailure) {
-            if (!failure.retryable) throw failure
+            if (!failure.retryable || failure.isSourceChanged) throw failure
             progress(TransferProgress.Backoff(index + 1))
             pause(wait)
         }
     }
     return action()
+}
+
+/** Repeats [send] after network failures, unless an earlier attempt arrived or the file has changed. */
+internal suspend fun TailDriveRepository.uploadWithRetries(
+    path: String,
+    source: UploadSource,
+    progress: (TransferProgress) -> Unit,
+    pause: suspend (Long) -> Unit = { delay(it) },
+    send: suspend () -> UploadResult,
+): UploadResult {
+    var replay = false
+    return retryTransfer(progress, pause) {
+        if (replay) {
+            val stored = find(path)?.takeIf { it.sha256.equals(source.digest.hex, ignoreCase = true) }
+            if (stored != null) return@retryTransfer UploadResult(stored, health().quota)
+            source.requireUnchanged()
+        }
+        replay = true
+        val result = send()
+        if (!source.digest.hex.equals(result.item.sha256, ignoreCase = true) && !source.hasChanged()) {
+            throw DriveFailure("ERR_INVALID_RESPONSE", "The server did not confirm the uploaded SHA-256.")
+        }
+        result
+    }
+}
+
+private fun UploadSource.hasChanged(): Boolean =
+    runCatching { !file.digest().hex.equals(digest.hex, ignoreCase = true) }.getOrDefault(true)
+
+private fun UploadSource.requireUnchanged() {
+    if (hasChanged()) {
+        throw DriveFailure(DriveFailure.SOURCE_CHANGED, "The file changed while it was being uploaded.", 409, retryable = true)
+    }
 }

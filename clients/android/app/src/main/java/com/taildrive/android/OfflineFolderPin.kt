@@ -2,6 +2,7 @@ package com.taildrive.android
 
 import java.io.File
 import java.io.IOException
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -37,6 +38,7 @@ internal class OfflineFolderPin(
         var reconcile = dir.isDirectory && dir.listFiles().orEmpty().any { !isIgnoredMirrorName(it.name) }
         val folders = mutableListOf(DrivePaths.normalize(path))
         val files = mutableListOf<DriveItem>()
+        val names = HashSet<String>()
         var cursor = 0
         while (cursor < folders.size) {
             ensureActive()
@@ -51,6 +53,11 @@ internal class OfflineFolderPin(
             for (children in listings) {
                 for (child in children) {
                     if (isIgnoredMirrorName(child.name)) continue
+                    // Shared storage has room for one spelling of a name. The sync pass reports the other.
+                    if (!names.add(child.path.lowercase(Locale.ROOT))) {
+                        reconcile = true
+                        continue
+                    }
                     if (child.isFolder) folders += child.path else files += child
                 }
             }
@@ -63,6 +70,8 @@ internal class OfflineFolderPin(
                 throw IOException("Could not create offline folder: $folder")
             }
         }
+
+        offline.markFolder(account, DrivePaths.normalize(path), root)
 
         // A wave of large attachments must not hold up every small note.
         files.sortBy { it.sizeBytes }

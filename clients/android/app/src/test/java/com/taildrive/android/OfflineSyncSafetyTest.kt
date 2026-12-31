@@ -1,64 +1,14 @@
 package com.taildrive.android
 
-import com.taildrive.android.OfflineMirrorAndSyncTest.InMemoryTailDriveRepository
 import java.io.File
-import java.nio.file.Files
 import kotlinx.coroutines.runBlocking
-import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
-import org.junit.Before
 import org.junit.Test
 
 /** Conditions found on real Android storage: refused names, moved mirrors, and missing or unreadable folders. */
-class OfflineSyncSafetyTest {
-    private lateinit var tempRoot: File
-    private lateinit var metadataDir: File
-    private lateinit var shared: File
-    private lateinit var cacheDir: File
-    private lateinit var repo: InMemoryTailDriveRepository
-    private lateinit var store: OfflineStore
-    private var sharedAccess = true
-
-    @Before
-    fun setUp() {
-        tempRoot = Files.createTempDirectory("td-sync-safety").toFile()
-        metadataDir = File(tempRoot, "app/offline").apply { mkdirs() }
-        shared = File(tempRoot, "storage/Documents/TailDrive").apply { mkdirs() }
-        cacheDir = File(tempRoot, "cache").apply { mkdirs() }
-        repo = InMemoryTailDriveRepository()
-        store = openStore()
-    }
-
-    @After
-    fun tearDown() {
-        tempRoot.walkTopDown().forEach { it.setReadable(true); it.setExecutable(true) }
-        tempRoot.deleteRecursively()
-    }
-
-    private fun openStore() = OfflineStore(metadataDir) { if (sharedAccess) shared else null }
-
-    private suspend fun pin(folder: String, from: TailDriveRepository = repo): FolderPinResult? =
-        OfflineFolderPin(store, TransferCoordinator(), cacheDir).pin("acct", folder, from, { true }, { true }) { }
-
-    private suspend fun sync(from: TailDriveRepository = repo): OfflineSyncSummary =
-        OfflineSyncEngine(store, cacheDir).syncAccount("acct", from)
-
-    private fun seedNotes() {
-        repo.putFolder("Notes")
-        repo.putFolder("Notes/Empty")
-        repo.putFolder("Notes/Daily")
-        repeat(3) { repo.putFile("Notes/Daily/$it.md", "Note $it") }
-        repo.putFile("Notes/top.md", "Top")
-    }
-
-    private fun assertServerIntact() {
-        assertTrue(repo.exists("Notes/Empty"))
-        repeat(3) { assertEquals("Note $it", repo.readText("Notes/Daily/$it.md")) }
-        assertEquals("Top", repo.readText("Notes/top.md"))
-    }
-
+class OfflineSyncSafetyTest : OfflineSyncTestCase() {
     @Test
     fun namesAndroidRefusesAreMirroredUnderSafeNamesAndSyncBothWays() = runBlocking {
         repo.putFolder("Vault")
@@ -72,7 +22,7 @@ class OfflineSyncSafetyTest {
 
         val names = shared.walkTopDown().map { it.name }.toList()
         assertTrue("$names", names.none { name -> name.any { it in "\"*:<>?|" } })
-        assertEquals(5, shared.walkTopDown().count { it.isFile })
+        assertEquals(5, shared.walkTopDown().count { it.isFile && !isIgnoredMirrorName(it.name) })
         assertEquals(0, sync().totalChanges)
         assertEquals(
             setOf("Vault/plain.md", "Vault/Meeting: 10am?.md", "Vault/a*b.md", "Vault/a|b.md", "Vault/Q: why?"),
@@ -123,7 +73,7 @@ class OfflineSyncSafetyTest {
         File(shared, "Vault/Q: why?").mkdirs()
         pin("Vault")
         sync()
-        assertEquals(1, File(shared, "Vault").list()?.size)
+        assertEquals(1, File(shared, "Vault").list()?.count { !isIgnoredMirrorName(it) })
         assertEquals("inner", store.mirrorTarget("acct", "Vault/Q: why?/inner.md").readText())
         assertEquals(1, repo.listAll("Vault").size)
     }

@@ -9,6 +9,7 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.time.Instant
+import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -82,6 +83,10 @@ internal data class OfflineIndex(
     val syncedFolders: Set<String> = emptySet(),
     val mirrorRoot: String? = null,
     val lastSyncedAt: Long? = null,
+    /** What [MirrorMark] recorded for each folder when the baseline below it was last known to be true. */
+    val mirrorMarks: Map<String, String> = emptyMap(),
+    /** Items under an offline folder that could not be synced at the last look, as "path@modified". */
+    val unsyncable: Set<String> = emptySet(),
 ) {
     val totalBytes: Long get() = entries.values.sumOf { it.item.sizeBytes.coerceAtLeast(0L) }
     val hasPinnedTargets: Boolean get() = pinnedFolders.isNotEmpty() || pinnedFiles.isNotEmpty()
@@ -120,7 +125,7 @@ internal data class UnpinResult(
 )
 
 internal fun isIgnoredMirrorName(name: String): Boolean =
-    name.startsWith(".trashed-") || name == ".nomedia" || name == ".thumbnails" ||
+    name.startsWith(".trashed-") || name.startsWith(".pending-") || name == ".nomedia" || name == ".thumbnails" ||
         isDisposableMirrorName(name)
 
 // Android owns its trash and media metadata. Ignoring them must not purge them.
@@ -129,6 +134,7 @@ internal fun isDisposableMirrorName(name: String): Boolean =
         name == "Icon\r" ||
         name == "Thumbs.db" ||
         name == "desktop.ini" ||
+        name == MIRROR_MARK_NAME ||
         name.endsWith(MIRROR_TEMP_SUFFIX)
 
 internal const val MIRROR_TEMP_SUFFIX = ".taildrive.tmp"
@@ -310,6 +316,7 @@ internal class OfflineStore(
                 // A local editor may have created this file during the download.
                 if (!explicitPin && target.isFile) continue
                 try {
+                    if (explicitPin) keepUnsyncedFile(root, path, target, setOf(sha, entries[path]?.localSha256))
                     installFileAtomically(tempFile, target, replace = explicitPin)
                 } catch (exists: java.nio.file.FileAlreadyExistsException) {
                     if (!explicitPin && target.isFile) continue
@@ -352,6 +359,18 @@ internal class OfflineStore(
             }
         }
         installed
+    }
+
+    /** Unpinning leaves edited files behind. Pinning again must not replace the only copy of an edit. */
+    private fun keepUnsyncedFile(root: File, path: String, target: File, known: Set<String?>) {
+        if (!target.isFile || target.digest().hex in known) return
+        for (attempt in 1..100) {
+            val copy = resolveMirrorPath(root, DrivePaths.conflict(path, "android", "local-$attempt"))
+            if (copy.exists()) continue
+            Files.move(target.toPath(), copy.toPath())
+            return
+        }
+        throw IOException("No free name for the edited copy of $path.")
     }
 
     fun markFolderPinned(
@@ -407,14 +426,60 @@ internal class OfflineStore(
 
     /** Pinning asks for local copies, so files that are not there are missing, not deleted. */
     fun forgetMissingFiles(accountKey: String, folderPath: String) {
-        val prefix = "${DrivePaths.normalize(folderPath)}/"
+        val normalized = DrivePaths.normalize(folderPath)
+        val prefix = "$normalized/"
         updateIndex(accountKey) { current ->
             val root = activeMirrorRoot(accountKey)
+            val replaced = identifyFolder(accountKey, normalized, root) == MirrorIdentity.Replaced
             current.copy(
                 syncedFiles = current.syncedFiles.filterKeys {
-                    !it.startsWith(prefix) || runCatching { resolveMirrorPath(root, it).isFile }.getOrDefault(false)
+                    !it.startsWith(prefix) ||
+                        !replaced && runCatching { resolveMirrorPath(root, it).isFile }.getOrDefault(false)
                 },
             )
+        }
+    }
+
+    /**
+     * Follows server renames that only change the case of a name, as from Note.md to note.md. Storage
+     * that ignores case already has the file under both names. Deleting one would delete the other.
+     */
+    fun followCaseChanges(accountKey: String, folderPath: String, root: File, serverPaths: Set<String>) {
+        val index = load(accountKey)
+        val known = index.syncedFiles.keys + index.syncedFolders
+        val added = serverPaths.filter { it !in known }.associateBy { it.lowercase(Locale.ROOT) }
+        if (added.isEmpty()) return
+        val renamed = known.filter { it.startsWith("$folderPath/") && it !in serverPaths }.mapNotNull { old ->
+            val new = added[old.lowercase(Locale.ROOT)] ?: return@mapNotNull null
+            val same = runCatching {
+                Files.isSameFile(resolveMirrorPath(root, old).toPath(), resolveMirrorPath(root, new).toPath())
+            }
+            (old to new).takeIf { same.getOrDefault(false) }
+        }.toMap()
+        if (renamed.isEmpty()) return
+        updateIndex(accountKey) { current ->
+            current.copy(
+                entries = current.entries - renamed.keys,
+                syncedFiles = current.syncedFiles.mapKeys { (path, _) -> renamed[path] ?: path },
+                syncedFolders = current.syncedFolders.mapTo(LinkedHashSet()) { renamed[it] ?: it },
+            )
+        }
+    }
+
+    /** Whether the folder below [root] is still the one the index describes, and the app can see all of it. */
+    fun identifyFolder(accountKey: String, folderPath: String, root: File): MirrorIdentity {
+        if (activeMirrorRoot(accountKey) != root) return MirrorIdentity.Unproven
+        return MirrorMark.identify(resolveMirrorPath(root, folderPath), load(accountKey).mirrorMarks[folderPath])
+    }
+
+    /** From now on, files missing from this folder were removed by the user. */
+    fun markFolder(accountKey: String, folderPath: String, root: File) {
+        val dir = resolveMirrorPath(root, folderPath)
+        if (!dir.isDirectory) return
+        val mark = MirrorMark.write(dir)
+        updateIndex(accountKey) { current ->
+            val others = current.mirrorMarks - folderPath
+            current.copy(mirrorMarks = if (mark == null) others else others + (folderPath to mark))
         }
     }
 
@@ -496,6 +561,7 @@ internal class OfflineStore(
                 syncedFiles = nextSyncedFiles,
                 syncedFolders = nextSyncedFolders,
                 mirrorRoot = targetRootPath,
+                mirrorMarks = emptyMap(),
             )
             writeManifest(accountKey, next)
             mutable.value = mutable.value + (accountKey to next)
@@ -556,6 +622,8 @@ internal class OfflineStore(
                 pinnedFiles = remainingPinnedFiles,
                 syncedFiles = remainingSyncedFiles,
                 syncedFolders = remainingSyncedFolders,
+                mirrorMarks = current.mirrorMarks.filterKeys { it != folderPath && !it.startsWith(prefix) },
+                unsyncable = current.unsyncable.filterNot { it.startsWith(prefix) }.toSet(),
             )
             writeManifest(accountKey, next)
             mutable.value = mutable.value + (accountKey to next)
@@ -645,12 +713,12 @@ internal class OfflineStore(
         val localDir = runCatching { mirrorTarget(accountKey, normalized) }.getOrNull()
         if (localDir != null && localDir.isDirectory) {
             val listed = localDir.listFiles().orEmpty()
-            val aliases = MirrorNames.aliases(index.entries.keys + index.syncedFolders)
+            val names = listed.mapTo(HashSet()) { it.name }
+            val paths = MirrorPaths(index.entries.keys + index.syncedFolders)
             for (child in listed) {
                 if (isIgnoredMirrorName(child.name)) continue
                 if (Files.isSymbolicLink(child.toPath())) continue
-                val childPath = aliases["$normalized/${child.name}"]
-                    ?: runCatching { DrivePaths.child(normalized, child.name) }.getOrNull() ?: continue
+                val childPath = paths.of(normalized, child, names) ?: continue
                 if (child.isDirectory) {
                     children[childPath] = summarizeLocalFolder(accountKey, index, childPath)
                 } else if (child.isFile) {
