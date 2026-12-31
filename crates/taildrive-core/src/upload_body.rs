@@ -21,10 +21,6 @@ use crate::client::ClientError;
 /// Progress is counted in slices of this size, each when the socket has taken all of it. A
 /// connection counts as moving while it takes at least one slice per timeout.
 const SLICE_BYTES: usize = 16 * 1024;
-/// What a new connection's send buffer may hold: 128 KiB on macOS, up to 512 KiB on Android.
-const INITIAL_BUFFER: u64 = 512 * 1024;
-/// What the system lets that buffer grow to on a fast connection.
-const MAX_BUFFER: u64 = 4 * 1024 * 1024;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -108,14 +104,13 @@ impl AsRef<[u8]> for Slice {
 
 impl Drop for Slice {
     fn drop(&mut self) {
-        self.sent.add(self.data.len());
+        self.sent.moved();
     }
 }
 
-/// How much of a body the socket has taken, and when it last took some.
+/// When the socket last took a part of the body.
 struct Sent {
     started: Instant,
-    bytes: AtomicU64,
     last_ms: AtomicU64,
 }
 
@@ -123,44 +118,19 @@ impl Sent {
     fn new() -> Self {
         Self {
             started: Instant::now(),
-            bytes: AtomicU64::new(0),
             last_ms: AtomicU64::new(0),
         }
     }
 
-    fn add(&self, bytes: usize) {
+    fn moved(&self) {
         let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.last_ms.fetch_max(elapsed, Ordering::Relaxed);
-        self.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
     /// When the connection counts as stalled unless it moves before then.
     fn deadline(&self, stall: Duration) -> Instant {
-        let elapsed = Duration::from_millis(self.last_ms.load(Ordering::Relaxed));
-        let accepted = self.bytes.load(Ordering::Relaxed);
-        self.started + elapsed + stall + drain_time(stall, accepted, elapsed)
+        self.started + Duration::from_millis(self.last_ms.load(Ordering::Relaxed)) + stall
     }
-}
-
-/// How long the connection may need to deliver what its send buffer holds after taking `accepted`
-/// bytes in `elapsed`. The socket takes nothing new during that time, and after the last byte the
-/// server cannot answer before it.
-///
-/// The size of the buffer is not known, so this assumes the largest one likely at that point, and
-/// that it drains at the pace seen so far. Without a known pace, and at most, it allows twice
-/// `stall` for [`INITIAL_BUFFER`] bytes, and proportionately less for fewer.
-fn drain_time(stall: Duration, accepted: u64, elapsed: Duration) -> Duration {
-    // The buffer grows with the connection, to about three quarters of everything taken so far.
-    let buffered = ((INITIAL_BUFFER + 3 * accepted) / 4)
-        .min(MAX_BUFFER)
-        .min(accepted);
-    let delivered = accepted - buffered;
-    let at_slowest = stall.mul_f64(2.0 * (buffered as f64 / INITIAL_BUFFER as f64).min(1.0));
-    if delivered == 0 {
-        return at_slowest;
-    }
-    let at_pace = elapsed.as_secs_f64() * (buffered as f64 / delivered as f64);
-    Duration::try_from_secs_f64(at_pace).map_or(at_slowest, |time| time.min(at_slowest))
 }
 
 /// Follows an upload body on its way to the socket.
@@ -169,8 +139,11 @@ pub(crate) struct UploadProgress {
 }
 
 impl UploadProgress {
-    /// Runs `request`, failing once the connection makes no progress for `stall`, plus the time
-    /// that data already in the send buffer may need.
+    /// Runs `request`, failing once the socket has taken nothing for `stall`.
+    ///
+    /// A slow connection looks just like a dead one while it delivers what the system has
+    /// buffered, and after the last byte the server cannot answer before that. How much is
+    /// buffered cannot be told, so `stall` must be long enough for all of it.
     ///
     /// reqwest's `read_timeout` cannot do this: it runs from the start of the request to the
     /// response headers, which caps the time to send the body however fast it is moving.
@@ -202,7 +175,8 @@ impl UploadProgress {
 mod tests {
     use super::*;
 
-    const STALL: Duration = Duration::from_secs(30);
+    use crate::client::UPLOAD_MIN_STALL_TIMEOUT as STALL;
+
     const KIB: u64 = 1024;
     const MIB: u64 = 1024 * KIB;
 
@@ -231,9 +205,15 @@ mod tests {
         UploadProgress { sent }.run(Some(STALL), request).await
     }
 
+    /// From a new connection's buffer on macOS, 128 KiB, to the most that systems let it grow to.
     #[tokio::test(start_paused = true)]
     async fn a_slow_connection_is_not_stalled() {
-        for (buffer, rate) in [(128 * KIB, 4 * KIB), (INITIAL_BUFFER, 6 * KIB)] {
+        for (buffer, rate) in [
+            (128 * KIB, KIB),
+            (512 * KIB, 3 * KIB),
+            (MIB, 6 * KIB),
+            (4 * MIB, 24 * KIB),
+        ] {
             for length in [KIB, 100 * KIB, 512 * KIB, 600 * KIB, MIB, 4 * MIB, 16 * MIB] {
                 let result = upload_at(rate, length, buffer).await;
                 assert!(
@@ -245,16 +225,14 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_silent_server_is_given_up_in_proportion_to_the_body() {
-        for (length, most) in [(16, 31), (64 * KIB, 40), (MIB, 31), (16 * MIB, 31)] {
+    async fn a_silent_server_is_given_up() {
+        for length in [0, 16, MIB, 16 * MIB] {
             let sent = Arc::new(Sent::new());
             let request = async {
                 let body = Bytes::from(vec![7; usize::try_from(length).unwrap()]);
                 let mut slices = pin!(slices(body, sent.clone()));
-                while let Some(slice) = slices.next().await {
-                    // 100 MiB/s
-                    let time = slice.unwrap().len() as f64 / (100 * MIB) as f64;
-                    tokio::time::sleep(Duration::from_secs_f64(time)).await;
+                while slices.next().await.is_some() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
                 std::future::pending::<Result<(), ClientError>>().await
             };
@@ -264,17 +242,9 @@ mod tests {
             let last_sent = Duration::from_millis(sent.last_ms.load(Ordering::Relaxed));
             let waited = sent.started.elapsed() - last_sent;
             assert!(
-                waited >= STALL && waited <= Duration::from_secs(most),
+                waited >= STALL && waited < STALL + Duration::from_secs(1),
                 "{length}: {waited:?}"
             );
-        }
-    }
-
-    #[test]
-    fn the_extra_time_is_bounded() {
-        for accepted in [0, 1, 512 * KIB, 4 * MIB, 1024 * MIB, 1 << 50] {
-            let drain = drain_time(STALL, accepted, Duration::from_secs(1 << 40));
-            assert!(drain <= 2 * STALL, "{accepted}: {drain:?}");
         }
     }
 }

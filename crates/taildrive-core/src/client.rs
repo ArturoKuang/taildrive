@@ -71,6 +71,11 @@ fn is_retryable_decode(error: &reqwest::Error) -> bool {
 /// storage, stages/hashes the combined file, and commits the final object before replying.
 pub const COMPLETE_UPLOAD_MIN_READ_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// Minimum time an upload may wait for its socket to take more data, or for the reply after the
+/// last byte. On a slow connection the socket takes nothing while it delivers what the system has
+/// buffered: 1 MiB at 6 KiB/s, or 4 MiB at 24 KiB/s, fill this time.
+pub const UPLOAD_MIN_STALL_TIMEOUT: Duration = Duration::from_secs(180);
+
 /// Header declaring client protocol capabilities so the server can block outdated clients
 /// from accidentally deleting online-only files they do not understand.
 pub const CLIENT_CAPABILITIES_HEADER: &str = "x-taildrive-client-capabilities";
@@ -118,6 +123,7 @@ impl TailDriveClient {
             reqwest::Client::builder(),
             reqwest::Client::builder(),
             reqwest::Client::builder(),
+            reqwest::Client::builder(),
             None,
         )
     }
@@ -131,14 +137,17 @@ impl TailDriveClient {
             base,
             bearer,
             timeout,
+            timeout.max(UPLOAD_MIN_STALL_TIMEOUT),
             timeout.max(COMPLETE_UPLOAD_MIN_READ_TIMEOUT),
         )
     }
 
+    /// `upload_stall` ends an upload once the socket has taken nothing for that long.
     pub fn with_io_timeouts(
         base: &str,
         bearer: Option<String>,
         io_timeout: Duration,
+        upload_stall: Duration,
         complete_read_timeout: Duration,
     ) -> Result<Self, ClientError> {
         Self::with_http_builders(
@@ -150,10 +159,11 @@ impl TailDriveClient {
             reqwest::Client::builder()
                 .connect_timeout(io_timeout)
                 .read_timeout(io_timeout),
+            reqwest::Client::builder().connect_timeout(io_timeout),
             reqwest::Client::builder()
                 .connect_timeout(io_timeout)
                 .read_timeout(complete_read_timeout),
-            Some(io_timeout),
+            Some(upload_stall),
         )
     }
 
@@ -162,6 +172,7 @@ impl TailDriveClient {
         bearer: Option<String>,
         builder: reqwest::ClientBuilder,
         bulk_builder: reqwest::ClientBuilder,
+        upload_builder: reqwest::ClientBuilder,
         complete_builder: reqwest::ClientBuilder,
         upload_stall: Option<Duration>,
     ) -> Result<Self, ClientError> {
@@ -194,10 +205,7 @@ impl TailDriveClient {
                 .build()
         };
         let bulk_http = bulk(bulk_builder)?;
-        let upload_http = bulk(match upload_stall {
-            Some(stall) => reqwest::Client::builder().connect_timeout(stall),
-            None => reqwest::Client::builder(),
-        })?;
+        let upload_http = bulk(upload_builder)?;
         let complete_http = complete_builder
             .tcp_nodelay(true)
             .tcp_keepalive(Duration::from_secs(30))
@@ -583,6 +591,7 @@ mod tests {
         let client = TailDriveClient::with_io_timeouts(
             &format!("http://{addr}"),
             None,
+            Duration::from_millis(80),
             Duration::from_millis(80),
             Duration::from_secs(2),
         )
