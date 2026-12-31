@@ -641,6 +641,44 @@ class OfflineMirrorAndSyncTest {
     fun refusedEditMatchingTheOtherDevicesEditMakesNoConflictCopy() =
         refusedEdit(folderPinned = true) { it.putFile("Vault/note.md", "edited on android") }
 
+    /** What a large upload gets when another one to the same path finished first. */
+    private fun endedSession(): Nothing = throw DriveFailure("ERR_NOT_FOUND", "no such upload", 404)
+
+    @Test
+    fun aLargeUploadIsRepeatedAfterItsSessionEnded() = refusedEdit(folderPinned = true) { endedSession() }
+
+    @Test
+    fun aLargeStandaloneUploadIsRepeatedAfterItsSessionEnded() = refusedEdit(folderPinned = false) { endedSession() }
+
+    private fun keepsBothWhenAnotherUploadEndsTheSession(folderPinned: Boolean) = runBlocking {
+        val repo = InMemoryTailDriveRepository()
+        repo.putFolder("Vault")
+        repo.putFile("Vault/note.md", "v1")
+        val store = OfflineStore(metadataDir) { sharedMirrorDir }
+        val engine = OfflineSyncEngine(store, cacheDir)
+        if (folderPinned) {
+            store.markFolderPinned("acct", "Vault")
+        } else {
+            val staged = File(cacheDir, "note.tmp").apply { writeText("v1") }
+            store.installPinnedFile("acct", repo.listAll("Vault").single(), staged, explicitPin = true)
+        }
+        engine.syncAccount("acct", repo)
+        val note = File(sharedMirrorDir, "Vault/note.md").apply { writeText("edited on android") }
+        repo.onBeforeUpload = { path -> repo.putFile(path, "edited on the Mac"); endedSession() }
+
+        assertEquals(1, engine.syncAccount("acct", repo).conflicts)
+        assertEquals("edited on the Mac", note.readText())
+        assertEquals("edited on the Mac", repo.readText("Vault/note.md"))
+        assertEquals("edited on android", repo.readText("Vault/${conflictCopies("Vault", "note").single().name}"))
+    }
+
+    @Test
+    fun keepsBothVersionsWhenAnotherUploadEndsTheSession() = keepsBothWhenAnotherUploadEndsTheSession(folderPinned = true)
+
+    @Test
+    fun keepsBothVersionsOfAStandaloneFileWhenAnotherUploadEndsTheSession() =
+        keepsBothWhenAnotherUploadEndsTheSession(folderPinned = false)
+
     @Test
     fun newFileUploadKeepsBothWhenAnotherDeviceCreatesAFolderThere() = runBlocking {
         val repo = InMemoryTailDriveRepository()
@@ -719,12 +757,21 @@ class OfflineMirrorAndSyncTest {
     }
 
     @Test
-    fun manualUploadPicksAnotherNameWhenThePathIsTakenDuringTheUpload() = runBlocking {
+    fun manualUploadPicksAnotherNameWhenThePathIsTakenDuringTheUpload() = manualUploadToATakenPath { }
+
+    @Test
+    fun aLargeManualUploadPicksAnotherNameWhenAnotherUploadEndsItsSession() =
+        manualUploadToATakenPath { endedSession() }
+
+    private fun manualUploadToATakenPath(refuse: () -> Unit) = runBlocking {
         val repo = InMemoryTailDriveRepository()
         repo.putFolder("Camera Uploads")
         val file = File(cacheDir, "photo.jpg").apply { writeText("android photo") }
         val source = UploadSource(file, sha256(file.inputStream()), "image/jpeg")
-        repo.onBeforeUpload = { path -> repo.putFile(path, "photo from another phone") }
+        repo.onBeforeUpload = { path ->
+            repo.putFile(path, "photo from another phone")
+            refuse()
+        }
 
         val item = uploadToDrive(
             repo, "Camera Uploads/photo.jpg", source, "tag", {}, coordinator = TransferCoordinator(),

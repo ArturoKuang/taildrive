@@ -672,13 +672,17 @@ internal class OfflineSyncEngine(
                         } catch (failure: DriveFailure) {
                             quotaBox.release(growth)
                             if (!failure.retryable) unanswered -= path
-                            if (failure.isLostRace) {
+                            if (failure.isLostUpload) {
                                 runCatching {
                                     val winner = repository.find(path)
                                     if (existingRemote == null && winner == null ||
                                         existingRemote != null && winner?.etag == existingRemote.etag
                                     ) {
-                                        skip(path, "Another device is still uploading this file.")
+                                        skip(
+                                            path,
+                                            if (failure.isLostRace) "Another device is still uploading this file."
+                                            else "The upload was interrupted. The next sync repeats it.",
+                                        )
                                     } else if (winner == null || winner.sha256.equals(local.sha256, ignoreCase = true)) {
                                         // Deleted, or the same content. The next pass uploads or records it.
                                         unavailable += path
@@ -983,7 +987,7 @@ internal class OfflineSyncEngine(
                 uploadStandalone(accountKey, repository, mirrorRoot, path, localFile, liveSha, remote, quotaBox)
                 uploaded++
             } catch (failure: DriveFailure) {
-                if (!failure.isLostRace) throw failure
+                if (!failure.isLostUpload) throw failure
                 val winner = repository.find(path)
                 // Nothing to compare with, or another upload is in progress. Try again next sync.
                 if (winner?.sha256 == null || winner.etag == remote?.etag) throw failure

@@ -142,6 +142,9 @@ internal class DriveFailure(
     /** Another device changed the path first, and the server kept its version. */
     val isLostRace: Boolean get() = status == 409 && code == "ERR_CONFLICT"
 
+    /** An upload that lost the race. A large one gets a 404, because the winner ended its session. */
+    val isLostUpload: Boolean get() = isLostRace || (status == 404 && code == "ERR_NOT_FOUND")
+
     /** The local file changed while it was being uploaded. Also a 409, but no other device is involved. */
     val isSourceChanged: Boolean get() = code == SOURCE_CHANGED
 
@@ -183,7 +186,7 @@ internal interface TailDriveRepository {
     suspend fun share(path: String): ShareLink
     /**
      * Replaces the version with ETag [ifMatch], or creates the file when it is null. Never
-     * overwrites any other version. That fails with [DriveFailure.isLostRace].
+     * overwrites any other version. That fails with [DriveFailure.isLostUpload].
      *
      * If the file changes meanwhile, this either fails with [DriveFailure.isSourceChanged] or returns
      * the item for the newer content that was stored. It never tries again with the old [source].

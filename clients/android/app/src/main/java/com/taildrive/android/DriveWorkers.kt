@@ -419,7 +419,7 @@ internal suspend fun uploadToDrive(
         try {
             return uploadToFreeName(repository, path, source, conflictTag, progress, siblings, coordinator)
         } catch (failure: DriveFailure) {
-            if (!failure.isLostRace) throw failure
+            if (!failure.isLostUpload) throw failure
         }
         // Another device took the name during the upload, so pick one from a fresh listing.
         siblings = repository.listSiblings(path)
