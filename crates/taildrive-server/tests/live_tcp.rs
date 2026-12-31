@@ -1555,7 +1555,8 @@ async fn an_abort_stops_a_completion_that_has_not_committed() {
         }
     });
     storage.publish_entered.notified().await;
-    client.abort_upload(&id).await.unwrap();
+    let abort = timeout(Duration::from_secs(5), client.abort_upload(&id));
+    abort.await.expect("waited for the completion").unwrap();
     storage.block_publish.store(false, Ordering::SeqCst);
     storage.release_publish.notify_one();
     client_error(
