@@ -50,11 +50,19 @@ for model in models:
             errors.append(f"model {name}: covered_file does not exist: {rel!r}")
     if not model.get("canary_expected_invariant"):
         errors.append(f"model {name}: missing canary_expected_invariant")
+    extra_canaries = model.get("extra_canaries", [])
+    for canary in extra_canaries:
+        rel = canary.get("config")
+        if not rel or not (root / rel).is_file():
+            errors.append(f"model {name}: missing extra canary config {rel!r}")
+        if not canary.get("expected_invariant"):
+            errors.append(f"model {name} ({rel}): missing expected_invariant")
 
     # Verify config hygiene: non-canary configs must use BUG_MODE = "none" and declare >=1 INVARIANT;
     # canary configs must set BUG_MODE != "none" and declare the expected invariant.
-    for cfg_field, expect_bug in (("config", False), ("deep_config", False), ("canary_config", True)):
-        rel = model.get(cfg_field)
+    configs = [(model.get("config"), False), (model.get("deep_config"), False), (model.get("canary_config"), True)]
+    configs += [(canary.get("config"), True) for canary in extra_canaries]
+    for rel, expect_bug in configs:
         if not rel or not (root / rel).is_file():
             continue
         text = (root / rel).read_text(encoding="utf-8")

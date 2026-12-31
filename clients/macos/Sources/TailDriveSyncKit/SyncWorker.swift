@@ -1818,8 +1818,18 @@ final class SyncWorker: @unchecked Sendable {
                 deliver(.finished(path))
                 deliver(.recent(recent))
             } catch let error as FfiError {
-                guard case .Http(409, "ERR_CONFLICT", _, _) = error, let etag,
-                      try remoteItem(path)?.etag != etag else { throw error }
+                guard case .Http(409, "ERR_CONFLICT", _, _) = error else { throw error }
+                let winner = try remoteItem(path)
+                if let etag {
+                    guard winner?.etag != etag else { throw error }
+                } else {
+                    // Another device is still uploading here, so there is nothing to compare yet.
+                    guard let winner else { throw error }
+                    if winner.sha256 == localEntry.sha256 {
+                        deliver(.rescan)
+                        throw SyncError.changed(path)
+                    }
+                }
                 let recent = try stateLock.withLock { () -> [String] in
                     state.didMutateRemote = true
                     try saveConflictLocked(path: path, local: localEntry, remote: state.remote)
@@ -1968,15 +1978,20 @@ final class SyncWorker: @unchecked Sendable {
                     return
                 }
                 do {
+                    guard let planned = stateLock.withLock({ state.remote[path] }) else {
+                        throw SyncError.changed(path)
+                    }
                     try mirror.validateAbsent(path)
                     var updatedQuota: QuotaInfo?
                     do {
-                        let result = try client.deletePath(path: path, recursive: false)
+                        let result = try client.deleteUnchanged(path: path, id: planned.id, etag: planned.etag)
                         updatedQuota = result.quota
                     } catch let error as FfiError {
                         if case .Http(404, "ERR_NOT_FOUND", _, _) = error {
                             // Already removed on the server.
-                        } else if case .Http(409, "ERR_NOT_EMPTY", _, _) = error {
+                        } else if case .Http(409, let code, _, _) = error,
+                                  code == "ERR_NOT_EMPTY" || code == "ERR_CONFLICT" {
+                            // Another device added to the folder or replaced this version.
                             deliver(.rescan)
                             throw SyncError.changed(path)
                         } else {
