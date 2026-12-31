@@ -734,6 +734,34 @@ async fn startup_finishes_a_complete_part_and_drops_a_corrupt_one() {
     srv.stop().await;
 }
 
+/// Uploads are recovered in the order of their hashes, so the damaged ones come first.
+#[tokio::test]
+async fn damaged_uploads_do_not_stop_the_recovery_of_others() {
+    let srv = fresh().await;
+    let a = srv.pair("dev_a", "macos").await;
+    let book = b"renamed into place, then the server died".to_vec();
+    let (hex, old, unreadable) = (sha(&book), "0".repeat(64), "1".repeat(64));
+    let dir = srv.stop().await;
+    let uploads = dir.path().join("reader/uploads");
+    // One part that cannot be removed, and one whose published object cannot be moved back.
+    std::fs::create_dir_all(uploads.join(format!("{old}.part/in the way"))).unwrap();
+    std::os::unix::fs::symlink("loop", uploads.join(format!("{unreadable}.part"))).unwrap();
+    std::os::unix::fs::symlink(format!("{unreadable}.part"), uploads.join("loop")).unwrap();
+    let stored = dir.path().join("blobs/reader/sha256");
+    std::fs::create_dir_all(&stored).unwrap();
+    std::fs::write(stored.join(&hex), &book).unwrap();
+    let conn = rusqlite::Connection::open(dir.path().join("reader.db")).unwrap();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    for (sha, total, started) in [(&old, 4, 0), (&unreadable, 4, now), (&hex, book.len() as i64, now)] {
+        conn.execute("INSERT INTO uploads VALUES (?1, ?2, ?3)", rusqlite::params![sha, total, started]).unwrap();
+    }
+    drop(conn);
+    let srv = start(dir, |_| {}).await;
+    assert_eq!(head(&srv, &a, &hex).await.0, StatusCode::OK);
+    assert!(srv.dir.path().join(format!("reader/uploads/{old}.part/in the way")).exists(), "kept for the next start");
+    srv.stop().await;
+}
+
 #[tokio::test]
 async fn a_client_still_sending_a_book_can_read_the_507() {
     use std::io::{Read, Write};

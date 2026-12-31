@@ -121,41 +121,14 @@ impl Blobs {
         let now = store.clock.now().unix_timestamp();
         let mut known = HashSet::new();
         for (sha, total, started_at) in uploads {
-            // Older servers could commit the blob and leave the upload row.
-            // Never move a committed object back into staging.
-            let lookup = sha.clone();
-            if store.run(move |conn, _| Ok(store::blob_size(conn, &lookup)?)).await?.is_some() {
-                self.discard(store, &sha).await?;
-                continue;
-            }
-            // Local publication renames the part before the SQLite commit.
-            // Restore an interrupted rename to the normal hash and quota checks.
-            let part = self.part(&sha);
-            if let Some(object) = self.storage.local_blob_path(&object_key(&sha))
-                && !fs::try_exists(&part).await?
-                && fs::try_exists(&object).await?
-                && fs::symlink_metadata(&object).await?.is_file()
-            {
-                fs::rename(object, &part).await?;
-            }
-            if now - started_at > STALE_UPLOAD.as_secs() as i64 {
-                self.discard(store, &sha).await?;
-                continue;
-            }
-            let len = match fs::metadata(part).await {
-                Ok(meta) => meta.len(),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    self.discard(store, &sha).await?;
-                    continue;
-                }
-                Err(error) => return Err(error.into()),
-            };
-            // A tracked file is never an orphan. finish discards bad hashes
-            // itself, but a read or backend error must leave the part for retry.
-            known.insert(format!("{sha}.part"));
-            if len == total && let Err(error) = self.finish(store, &sha, total, None).await {
+            let stale = now - started_at > STALE_UPLOAD.as_secs() as i64;
+            // One damaged upload must not keep the others, or the server, from starting.
+            if let Err(error) = self.recover_upload(store, &sha, total, stale).await {
                 tracing::warn!(%sha, code = error.code, "could not finish Reader upload during recovery");
             }
+            // The next start tries again, so what is left of it is not an orphan. A finished or
+            // discarded upload has no part.
+            known.insert(format!("{sha}.part"));
         }
         let mut dir = fs::read_dir(&self.uploads_dir).await?;
         while let Some(entry) = dir.next_entry().await? {
@@ -165,6 +138,34 @@ impl Blobs {
             }
         }
         Ok(())
+    }
+
+    async fn recover_upload(&self, store: &Store, sha: &str, total: u64, stale: bool) -> SyncResult<()> {
+        // Older servers could commit the blob and leave the upload row.
+        // Never move a committed object back into staging.
+        let lookup = sha.to_owned();
+        if store.run(move |conn, _| Ok(store::blob_size(conn, &lookup)?)).await?.is_some() {
+            return self.discard(store, sha).await;
+        }
+        // Local publication renames the part before the SQLite commit.
+        // Restore an interrupted rename to the normal hash and quota checks.
+        let part = self.part(sha);
+        if let Some(object) = self.storage.local_blob_path(&object_key(sha))
+            && !fs::try_exists(&part).await?
+            && fs::try_exists(&object).await?
+            && fs::symlink_metadata(&object).await?.is_file()
+        {
+            fs::rename(object, &part).await?;
+        }
+        if stale {
+            return self.discard(store, sha).await;
+        }
+        match fs::metadata(part).await {
+            Ok(meta) if meta.len() == total => self.finish(store, sha, total, None).await,
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.discard(store, sha).await,
+            Err(error) => Err(error.into()),
+        }
     }
 
     async fn discard(&self, store: &Store, sha: &str) -> SyncResult<()> {
