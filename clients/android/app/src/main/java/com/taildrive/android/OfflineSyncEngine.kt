@@ -617,14 +617,14 @@ internal class OfflineSyncEngine(
                         }
                         if (local.kind == SyncNodeKind.Folder) {
                             val remaining = local.file.listFiles().orEmpty()
-                                .filterNot { isIgnoredMirrorName(it.name) }
+                                .filterNot { isDisposableMirrorName(it.name) }
                             if (remaining.isNotEmpty()) {
                                 unavailable += path
                                 needsFollowUp.set(true)
                                 continue
                             }
                             local.file.listFiles().orEmpty()
-                                .filter { isIgnoredMirrorName(it.name) }
+                                .filter { isDisposableMirrorName(it.name) }
                                 .forEach { it.delete() }
                         }
                         if (!local.file.exists() || local.file.delete()) {
@@ -824,7 +824,8 @@ internal class OfflineSyncEngine(
                         } else if (baseline != null && remoteSha != null && baseline.sha256.equals(remoteSha, ignoreCase = true)) {
                             uploadOrKeepBoth(path, localFile, liveSha, remote)
                         } else if (baseline != null && liveSha.equals(baseline.sha256, ignoreCase = true)) {
-                            downloadStandalone(accountKey, repository, mirrorRoot, remote)
+                            val expected = LocalScanned(path, SyncNodeKind.File, localFile, localFile.length(), liveSha)
+                            downloadStandalone(accountKey, repository, mirrorRoot, remote, expected)
                             downloaded++
                         } else {
                             keepBoth(path, localFile, liveSha, remote)
@@ -855,6 +856,7 @@ internal class OfflineSyncEngine(
         repository: TailDriveRepository,
         mirrorRoot: File,
         remote: DriveItem,
+        expected: LocalScanned? = null,
     ) {
         cacheDir.mkdirs()
         val tmp = File.createTempFile("sync-pin-", ".part", cacheDir)
@@ -862,7 +864,12 @@ internal class OfflineSyncEngine(
             repository.download(remote.path, tmp)
             val downloadedSha = tmp.digest().hex
             val target = offline.resolveMirrorPath(mirrorRoot, remote.path)
-            installFileAtomically(tmp, target)
+            installFileAtomically(tmp, target, replace = expected != null) {
+                if (!validateTargetBeforeOverwrite(target, expected)) {
+                    hashCache.remove(target.absolutePath)
+                    throw java.io.IOException("Offline file changed during download. Retry sync.")
+                }
+            }
             cacheStamp(target, target.length(), downloadedSha)
             recordSyncedFile(accountKey, mirrorRoot, remote, target, downloadedSha)
         } finally {
@@ -1006,7 +1013,9 @@ internal class OfflineSyncEngine(
         while (queue.isNotEmpty()) {
             ensureActive()
             val (parentPath, dir) = queue.removeFirst()
-            val children = dir.listFiles().orEmpty()
+            // A failed listing is not evidence that every child was deleted.
+            val children = dir.listFiles()
+                ?: throw java.io.IOException("Cannot read offline folder. Check storage access and retry.")
             for (child in children) {
                 if (isIgnoredMirrorName(child.name)) continue
                 if (Files.isSymbolicLink(child.toPath())) continue

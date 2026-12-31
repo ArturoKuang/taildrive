@@ -855,6 +855,76 @@ class OfflineMirrorAndSyncTest {
         assertFalse(legacyFile.exists())
     }
 
+    @Test
+    fun trashRenamePropagatesDeletionWithoutUploadingAndroidMetadata() = runBlocking {
+        val repo = InMemoryTailDriveRepository()
+        repo.putFolder("Docs")
+        repo.putFile("Docs/note.md", "original")
+        val store = OfflineStore(metadataDir) { sharedMirrorDir }
+        val engine = OfflineSyncEngine(store, cacheDir)
+        store.markFolderPinned("acct", "Docs")
+        engine.syncAccount("acct", repo)
+        val dir = File(sharedMirrorDir, "Docs")
+        val trash = File(dir, ".trashed-1800000000-note.md")
+        assertTrue(File(dir, "note.md").renameTo(trash))
+        File(dir, ".nomedia").createNewFile()
+        File(dir, ".thumbnails").mkdir()
+        File(dir, ".thumbnails/preview.jpg").writeText("preview")
+        val result = engine.syncAccount("acct", repo)
+        assertFalse(repo.exists("Docs/note.md"))
+        assertEquals(1, result.deletedRemote)
+        assertEquals(emptyList<String>(), repo.listAll("Docs").map { it.name })
+        assertTrue(trash.exists())
+        store.unpinFolder("acct", "Docs")
+        assertEquals("original", trash.readText())
+    }
+
+    @Test
+    fun standalonePinKeepsConcurrentEditDuringDownload() = runBlocking {
+        val repo = InMemoryTailDriveRepository()
+        repo.putFolder("Docs")
+        repo.putFile("Docs/note.md", "original")
+        val store = OfflineStore(metadataDir) { sharedMirrorDir }
+        val engine = OfflineSyncEngine(store, cacheDir)
+        val staged = File(cacheDir, "note.tmp").apply { writeText("original") }
+        val local = store.installPinnedFile("acct", repo.listAll("Docs").single(), staged, explicitPin = true)
+        repo.putFile("Docs/note.md", "remote")
+        val racing = object : TailDriveRepository by repo {
+            override suspend fun download(path: String, destination: File, progress: (TransferProgress) -> Unit) {
+                repo.download(path, destination, progress)
+                local.writeText("edit")
+            }
+        }
+        val result = engine.syncAccount("acct", racing)
+        assertEquals("edit", local.readText())
+        assertEquals(1, result.skippedErrors)
+        assertEquals(1, engine.syncAccount("acct", repo).conflicts)
+        assertEquals("remote", local.readText())
+    }
+
+    @Test
+    fun unreadableFolderDoesNotDeleteRemoteChildren() = runBlocking {
+        val repo = InMemoryTailDriveRepository()
+        repo.putFolder("Docs")
+        repo.putFile("Docs/note.md", "original")
+        val store = OfflineStore(metadataDir) { sharedMirrorDir }
+        val engine = OfflineSyncEngine(store, cacheDir)
+        store.markFolderPinned("acct", "Docs")
+        engine.syncAccount("acct", repo)
+        val dir = File(sharedMirrorDir, "Docs")
+        try {
+            assertTrue(dir.setReadable(false, false))
+            assertTrue(dir.setExecutable(false, false))
+            org.junit.Assume.assumeTrue(dir.listFiles() == null)
+            val result = runCatching { engine.syncAccount("acct", repo) }
+            assertTrue(repo.exists("Docs/note.md"))
+            assertTrue(result.isFailure)
+        } finally {
+            dir.setExecutable(true, true)
+            dir.setReadable(true, true)
+        }
+    }
+
     private fun fileItem(path: String, content: String, sha: String): DriveItem = DriveItem(
         id = "id:$path",
         name = path.substringAfterLast('/'),

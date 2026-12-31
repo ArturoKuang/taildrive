@@ -31,15 +31,19 @@ jobs:
   formal-verify:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, macOS, ARM64, macmini-ci]
+    # Normal runs take about 4 minutes; the margin covers cold build caches.
+    timeout-minutes: 45
     outputs:
       publish: ${{ steps.scope.outputs.publish }}
     steps:
       - name: Checkout full history
+        timeout-minutes: 5
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
       - name: Check release scope without skipping verification of docs
+        timeout-minutes: 2
         id: scope
         env:
           BEFORE: ${{ github.event.before }}
@@ -59,35 +63,15 @@ jobs:
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
 
       - name: Configure toolchain PATH and SSD caches
-        run: |
-          {
-            echo "/Volumes/T9/ci/tools/bin"
-            echo "/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home/bin"
-            echo "/opt/homebrew/bin"
-            echo "$HOME/.cargo/bin"
-          } >> "$GITHUB_PATH"
-          if [ -d "/Volumes/T9/ci" ] && [ -w "/Volumes/T9/ci" ]; then
-            mkdir -p /Volumes/T9/ci/tlc /Volumes/T9/ci/cargo-target/taildrive /Volumes/T9/ci/cargo-target/taildrive-kani /Volumes/T9/ci/kani-home /Volumes/T9/ci/npm-cache /Volumes/T9/ci/tmp
-            {
-              echo "CI_SSD_ROOT=/Volumes/T9/ci"
-              echo "TLC_META_ROOT=/Volumes/T9/ci/tlc"
-              echo "CARGO_TARGET_DIR=/Volumes/T9/ci/cargo-target/taildrive/$RUNNER_NAME"
-              echo "KANI_TARGET_DIR=/Volumes/T9/ci/cargo-target/taildrive-kani/$RUNNER_NAME"
-              echo "KANI_HOME=/Volumes/T9/ci/kani-home"
-              echo "CARGO_AUDIT_DB=/Volumes/T9/ci/tmp/advisory-db"
-              echo "npm_config_cache=/Volumes/T9/ci/npm-cache"
-            } >> "$GITHUB_ENV"
-          else
-            {
-              echo "TLC_META_ROOT=${{ runner.temp }}"
-              echo "CARGO_AUDIT_DB=${{ runner.temp }}/advisory-db"
-            } >> "$GITHUB_ENV"
-          fi
+        timeout-minutes: 3
+        run: ./scripts/ci-configure-ssd.sh
 
       - name: Install web dependencies
+        timeout-minutes: 10
         run: ./scripts/setup-web.sh
 
       - name: Run formal verification harness (G0 -> G1 -> G1b -> G2 -> G3)
+        timeout-minutes: 30
         env:
           CI: "true"
           JAVA_HOME: /opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home
@@ -115,9 +99,11 @@ jobs:
           ./scripts/formal-verify.sh --mode "$MODE"
 
       - name: Verify native clients and browser fixtures against this commit
+        timeout-minutes: 20
         run: ./td verify --clients
 
       - name: Upload formal verification report
+        timeout-minutes: 5
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -127,6 +113,7 @@ jobs:
           retention-days: 14
 
       - name: Clean up TLC temp state
+        timeout-minutes: 2
         if: always()
         run: |
           rm -rf "${{ runner.temp }}"/tlc-taildrive-*
