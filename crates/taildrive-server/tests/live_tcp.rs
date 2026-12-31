@@ -1027,6 +1027,72 @@ async fn shutdown_does_not_wait_for_a_client_that_stopped_reading() {
     drop(stalled);
 }
 
+/// Holds back the first block read until the test releases it.
+struct SlowFirstRead {
+    inner: LocalFsStorage,
+    opens: AtomicUsize,
+    entered: Notify,
+    release: Notify,
+}
+
+#[async_trait]
+impl StorageBackend for SlowFirstRead {
+    fn driver_name(&self) -> &'static str {
+        self.inner.driver_name()
+    }
+    async fn publish(&self, key: &str, staged: &Path) -> Result<(), StorageError> {
+        self.inner.publish(key, staged).await
+    }
+    async fn open(&self, key: &str, range: Range<u64>) -> Result<ByteStream, StorageError> {
+        if self.opens.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        self.inner.open(key, range).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), StorageError> {
+        self.inner.delete(key).await
+    }
+    async fn disk_free_bytes(&self) -> Result<Option<u64>, StorageError> {
+        self.inner.disk_free_bytes().await
+    }
+}
+
+#[tokio::test]
+async fn closing_one_download_does_not_fail_another_reader_of_the_same_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(SlowFirstRead {
+        inner: LocalFsStorage::new(dir.path()).await.unwrap(),
+        opens: AtomicUsize::new(0),
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let server = Server::start(config(&dir, 1000), Some(storage.clone())).await;
+    let client = server.typed();
+    put(&client, "clip.mp4", b"moving pictures").await;
+
+    let first = tokio::spawn({
+        let client = client.clone();
+        async move { client.download("clip.mp4", None).await }
+    });
+    storage.entered.notified().await;
+    let second = tokio::spawn({
+        let client = client.clone();
+        async move { client.download("clip.mp4", None).await }
+    });
+    // Let the second request join the read that the first one started.
+    sleep(Duration::from_millis(200)).await;
+    first.abort();
+    let response = timeout(Duration::from_secs(5), second)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.bytes().await.unwrap(), b"moving pictures"[..]);
+    storage.release.notify_one();
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn public_shares_are_read_only_expire_and_can_be_revoked() {
     let dir = tempfile::tempdir().unwrap();
