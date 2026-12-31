@@ -54,6 +54,11 @@ struct LocalMirror {
     private var hashes: [String: (FileStamp, String)] = [:]
     private var placeholders: [String: (FileStamp, PlaceholderStub)] = [:]
 
+    /// Items the last scan could not name or read, by path. Sync leaves both copies of these alone.
+    private(set) var skipped: [String: Error] = [:]
+    /// Items that disappeared during the last scan. The next scan decides what happened to them.
+    private(set) var vanished: Set<String> = []
+
     init(root: URL) { self.root = root }
 
     private static func isIgnoredSystemFile(_ name: String) -> Bool {
@@ -94,34 +99,61 @@ struct LocalMirror {
         var nextPlaceholders: [String: (FileStamp, PlaceholderStub)] = [:]
         nextPlaceholders.reserveCapacity(placeholders.count)
         var uncachedFiles: [(path: String, filePath: String, stamp: FileStamp)] = []
+        var nextSkipped: [String: Error] = [:]
+        var nextVanished: Set<String> = []
+        func skip(_ path: String, at filePath: String, _ error: Error) {
+            if Self.lstatMode(filePath) == nil {
+                nextVanished.insert(path)
+            } else {
+                nextSkipped[path] = error
+            }
+        }
+        func childPath(_ parent: String, _ name: String, at filePath: String) -> String? {
+            do {
+                return try Self.normalizeChildPath(parent: parent, name: name)
+            } catch {
+                skip(parent.isEmpty ? name : "\(parent)/\(name)", at: filePath, error)
+                return nil
+            }
+        }
         var pending: [(String, String)] = [("", root.path)]
         while let (parent, dirPath) = pending.popLast() {
             try autoreleasepool {
-                try requireDirectoryPath(dirPath)
-                let childNames = try files.contentsOfDirectory(atPath: dirPath)
+                let childNames: [String]
+                do {
+                    try requireDirectoryPath(dirPath)
+                    childNames = try files.contentsOfDirectory(atPath: dirPath)
+                } catch where !parent.isEmpty {
+                    skip(parent, at: dirPath, error)
+                    return
+                }
                 let dirPrefix = dirPath == "/" ? "/" : dirPath + "/"
                 for name in childNames {
                     if Self.isIgnoredSystemFile(name) { continue }
-                    let childPath = dirPrefix + name
+                    let filePath = dirPrefix + name
 
                     var status = stat()
-                    if lstat(childPath, &status) != 0 {
-                        if errno == ENOENT { continue }
-                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    if lstat(filePath, &status) != 0 {
+                        let code = errno
+                        if code == ENOENT { continue }
+                        if let path = childPath(parent, name, at: filePath) {
+                            nextSkipped[path] = POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+                        }
+                        continue
                     }
                     let type = status.st_mode & S_IFMT
                     guard type == S_IFDIR || type == S_IFREG else { continue }
                     let stamp = FileStamp(status)
 
                     if type == S_IFDIR {
-                        let path = try Self.normalizeChildPath(parent: parent, name: name)
+                        guard let path = childPath(parent, name, at: filePath) else { continue }
                         if let existing = entries[path], existing.materialization != .placeholder {
                             throw SyncError.message("Multiple local items map to \(path).")
                         }
                         entries[path] = LocalEntry(
                             kind: .folder, size: 0, sha256: nil, materialization: .full, stamp: stamp
                         )
-                        pending.append((path, childPath))
+                        pending.append((path, filePath))
                         continue
                     }
 
@@ -133,7 +165,7 @@ struct LocalMirror {
                             stub = cached.1
                         } else {
                             stub = PlaceholderStub.read(
-                                from: URL(fileURLWithPath: childPath, isDirectory: false),
+                                from: URL(fileURLWithPath: filePath, isDirectory: false),
                                 expectedPath: logicalPath
                             )
                         }
@@ -153,7 +185,7 @@ struct LocalMirror {
                         }
                     }
 
-                    let path = try Self.normalizeChildPath(parent: parent, name: name)
+                    guard let path = childPath(parent, name, at: filePath) else { continue }
                     if let existing = entries[path], existing.materialization == .full {
                         throw SyncError.message("Multiple local items map to \(path).")
                     }
@@ -175,34 +207,23 @@ struct LocalMirror {
                             materialization: .full,
                             stamp: stamp
                         )
-                        uncachedFiles.append((path: path, filePath: childPath, stamp: stamp))
+                        uncachedFiles.append((path: path, filePath: filePath, stamp: stamp))
                     }
                 }
             }
         }
 
-        if uncachedFiles.count == 1, let single = uncachedFiles.first {
-            let hash = try TailDriveFFI.hashFileSha256(localPath: single.filePath)
-            nextHashes[single.path] = (single.stamp, hash)
-            entries[single.path] = LocalEntry(
-                kind: .file,
-                size: UInt64(single.stamp.size),
-                sha256: hash,
-                materialization: .full,
-                stamp: single.stamp
-            )
-        } else if uncachedFiles.count > 1 {
+        if !uncachedFiles.isEmpty {
             let workerCount = min(uncachedFiles.count, max(2, min(4, ProcessInfo.processInfo.activeProcessorCount)))
             let lock = NSLock()
             var hashedResults: [(path: String, stamp: FileStamp, hash: String)] = []
             hashedResults.reserveCapacity(uncachedFiles.count)
-            var firstError: Error?
+            var failures: [(path: String, filePath: String, error: Error)] = []
             let sem = DispatchSemaphore(value: workerCount)
             let group = DispatchGroup()
             let queue = DispatchQueue(label: "com.taildrive.macos.scan.hash", qos: .utility, attributes: .concurrent)
 
             for item in uncachedFiles {
-                if lock.withLock({ firstError != nil }) { break }
                 sem.wait()
                 group.enter()
                 queue.async {
@@ -210,21 +231,23 @@ struct LocalMirror {
                         sem.signal()
                         group.leave()
                     }
-                    if lock.withLock({ firstError != nil }) { return }
                     do {
                         let hash = try TailDriveFFI.hashFileSha256(localPath: item.filePath)
                         lock.withLock {
                             hashedResults.append((item.path, item.stamp, hash))
                         }
                     } catch {
-                        lock.withLock {
-                            if firstError == nil { firstError = error }
-                        }
+                        lock.withLock { failures.append((item.path, item.filePath, error)) }
                     }
                 }
             }
             group.wait()
-            if let firstError { throw firstError }
+            // A lost root is a failed scan, not a folder full of unreadable files.
+            if !failures.isEmpty { try requireDirectoryPath(root.path) }
+            for failure in failures {
+                entries.removeValue(forKey: failure.path)
+                skip(failure.path, at: failure.filePath, failure.error)
+            }
             for result in hashedResults {
                 nextHashes[result.path] = (result.stamp, result.hash)
                 entries[result.path] = LocalEntry(
@@ -239,6 +262,8 @@ struct LocalMirror {
 
         hashes = nextHashes
         placeholders = nextPlaceholders
+        skipped = nextSkipped
+        vanished = nextVanished
         return entries
     }
 

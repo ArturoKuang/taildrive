@@ -316,6 +316,7 @@ final class SyncWorker: @unchecked Sendable {
     private var lastEvictionCheckUptime: TimeInterval = -.infinity
     private var pendingThumbnailBackfill = false
     private var rootWentMissing = false
+    private var reportedSkips: Set<String> = []
     private var verifiedPlaceholders: [String: FileStamp] = [:]
     private var verifiedThumbnails: [String: (stamp: FileStamp, sha256: String)] = [:]
     private var thumbnailRetryAfter: [String: (sha256: String, attempts: Int, nextAttempt: TimeInterval)] = [:]
@@ -449,6 +450,18 @@ final class SyncWorker: @unchecked Sendable {
         lastLocalScanUptime = ProcessInfo.processInfo.systemUptime
         let state = SyncCycleState(local: localSnap, remote: remoteSnap, quota: health.quota)
 
+        // Hold back items the scan could not read, and everything below them, in both directions.
+        let skippedPaths = Set(mirror.skipped.keys)
+        state.unavailable = skippedPaths.union(mirror.vanished)
+        for path in reportedSkips.subtracting(skippedPaths) {
+            control.unblock(path)
+            safeDeliver(.finished(path))
+        }
+        for (path, error) in mirror.skipped.sorted(by: { $0.key < $1.key }) {
+            safeDeliver(.blocked(path, error, .upload))
+        }
+        reportedSkips = skippedPaths
+
         // Ensure any dirty checkpoint edits are flushed even if the cycle exits early or throws.
         defer {
             stateLock.withLock {
@@ -479,8 +492,8 @@ final class SyncWorker: @unchecked Sendable {
 
         let actions = try TailDriveFFI.planFolderSync(
             localEntries: localEntries, remoteEntries: remoteEntries, baselineEntries: baselineEntries
-        )
-        let planned = Set(actions.map(\.path))
+        ).filter { !state.unavailable.contains($0.path) && !hasAncestor($0.path, in: state.unavailable) }
+        let planned = Set(actions.map(\.path)).union(skippedPaths)
         let current = Set(state.local.keys).union(state.remote.keys)
         let initialRecent: [String] = try stateLock.withLock {
             var dirty = false
@@ -713,7 +726,8 @@ final class SyncWorker: @unchecked Sendable {
         // Cache converged remote tree snapshot keyed by server `changeSeq` only when this cycle
         // did not mutate the server and had no skipped/unavailable paths.
         stateLock.withLock {
-            if let seq = fetchedChangeSeq, !state.didMutateRemote, state.unavailable.isEmpty {
+            if let seq = fetchedChangeSeq, !state.didMutateRemote,
+               state.unavailable.isSubset(of: skippedPaths) {
                 cachedRemoteSnapshot = state.remote
                 cachedRemoteChangeSeq = seq
             } else if state.didMutateRemote {

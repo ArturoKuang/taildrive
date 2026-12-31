@@ -189,4 +189,40 @@ extension TailDriveSyncKitTests {
             XCTAssertEqual(status, 200)
         }
     }
+
+    func testOneUnsyncableNameDoesNotStopEverythingElse() throws {
+        try withRig { rig in
+            let worker = try rig.worker()
+            try Data("bad".utf8).write(to: rig.folder.appendingPathComponent("a\\b.txt"))
+            try Data("good".utf8).write(to: rig.folder.appendingPathComponent("good.txt"))
+            var blocked: [String] = []
+            try worker.sync { if case .blocked(let path, _, _) = $0 { blocked.append(path) } }
+            XCTAssertEqual(try rig.remotePaths(), ["good.txt"])
+            XCTAssertEqual(blocked, ["a\\b.txt"])
+        }
+    }
+
+    func testUnreadableItemsAreSkippedAndTheirCloudCopiesKept() throws {
+        try withRig { rig in
+            let files = FileManager.default
+            try rig.seed("locked/inner.txt", "inner")
+            try rig.seed("secret.txt", "secret")
+            let worker = try rig.worker()
+            try worker.sync { _ in }
+            let locked = rig.folder.appendingPathComponent("locked")
+            let secret = rig.folder.appendingPathComponent("secret.txt")
+            try files.setAttributes([.posixPermissions: 0o000], ofItemAtPath: locked.path)
+            try files.setAttributes([.posixPermissions: 0o000], ofItemAtPath: secret.path)
+            defer { try? files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path) }
+            try Data("good".utf8).write(to: rig.folder.appendingPathComponent("good.txt"))
+
+            try worker.sync { _ in }
+            XCTAssertEqual(try rig.remotePaths(), ["good.txt", "locked", "locked/inner.txt", "secret.txt"])
+
+            try files.setAttributes([.posixPermissions: 0o644], ofItemAtPath: secret.path)
+            try Data("edited".utf8).write(to: secret)
+            try worker.sync { _ in }
+            XCTAssertEqual(try rig.remoteText("secret.txt"), "edited")
+        }
+    }
 }
