@@ -1142,8 +1142,6 @@ final class SyncWorker: @unchecked Sendable {
             self.emit(update, via: deliver)
         }
         let path = try TailDriveFFI.normalizeDrivePath(raw: rawPath)
-        let target = try mirror.destination(for: path)
-        let files = FileManager.default
 
         hydrationCondition.lock()
         while inFlightHydrations.contains(path) {
@@ -1158,9 +1156,8 @@ final class SyncWorker: @unchecked Sendable {
             hydrationCondition.unlock()
         }
 
-        // Already hydrated on disk: clean up any stale stub and open immediately.
-        if let type = try? files.attributesOfItem(atPath: target.path)[.type] as? FileAttributeType,
-           type == .typeRegular {
+        let target = try mirror.destination(for: path)
+        if try mirror.isDownloaded(target, path: path) {
             mirror.removeStalePlaceholderIfPresent(for: path)
             return target
         }
@@ -1251,17 +1248,12 @@ final class SyncWorker: @unchecked Sendable {
     }
 
     func localRevealURL(for path: String) -> URL {
-        guard let target = try? mirror.destination(for: path) else {
-            return mirror.root.appendingPathComponent(path)
+        guard let target = try? mirror.destination(for: path) else { return mirror.root }
+        if (try? mirror.hasExactPath(path)) == true { return target }
+        if (try? mirror.hasExactPath(path + PlaceholderStub.suffix)) == true {
+            return PlaceholderStub.placeholderURL(for: target)
         }
-        if FileManager.default.fileExists(atPath: target.path) {
-            return target
-        }
-        let stub = PlaceholderStub.placeholderURL(for: target)
-        if FileManager.default.fileExists(atPath: stub.path) {
-            return stub
-        }
-        return target
+        return mirror.root
     }
 
     private func shouldMaterialize(_ item: FileItem) -> Bool {

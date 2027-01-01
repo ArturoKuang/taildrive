@@ -459,6 +459,9 @@ public final class SyncModel: ObservableObject {
                 case .success(let localURL):
                     self.syncNow()
                     completion(.success(localURL))
+                case .failure(let error as PreviewError):
+                    // The HUD already shows the name. Keep the advice visible even for long names.
+                    completion(.failure(error))
                 case .failure(let error):
                     if let ffi = error as? FfiError, case .Cancelled = ffi {
                         completion(.failure(PreviewError("Download cancelled.")))
