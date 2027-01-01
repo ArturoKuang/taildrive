@@ -5,12 +5,12 @@ description: Run and maintain TailDrive's formal verification suite — TLA+/TLC
 
 # Formal Verification Skill: `taildrive`
 
-Synchronized to commit **`451e80d`** (`451e80de414c84e6f5e7a43cbf829bce9e505fc3`).
+Synchronized to commit **`8505599`** (`8505599ae19f9955e51d632468f679bf45035ee3`).
 Manifest source of truth: `formal/manifest.json` (pinned `tla2tools.jar` SHA-256 `18e0d9caa517a6553ef50c7105191b1bfcfe5cc630bdbceefc087093e0520ce3`).
 
 ---
 
-## 1. Coverage Map (`sync_commit: 451e80d`)
+## 1. Coverage Map (`sync_commit: 8505599`)
 
 ### TLA+ Protocol & Concurrency Models (Gate G1)
 
@@ -143,7 +143,7 @@ When TLC or a Rust formal harness fails:
 3. **Classify the root cause**:
    - **Real product bug**: the counterexample trace is reproducible in the actual Rust/Swift code (for example, an unguarded TOCTOU window, a missing commit-time re-check, or an unconditional `DELETE` racing with a concurrent edit). Fix the product code and add a regression test in the matching G2 harness.
    - **Spec drift**: the product code intentionally changed its contract or atomic boundary since `sync_commit` (check `./scripts/check-formal-drift.sh`), so the TLA+ model no longer matches the real implementation.
-4. **Known real-code edge cases audited at `451e80d`** (do not mask these in models):
+4. **Known real-code edge cases audited at `8505599`** (do not mask these in models):
    - Requests without a precondition still overwrite or delete whatever is at the path: older app versions, and deletes a user confirms in an app. Sync writes are conditional, and the `unconditional_delete_race` and `unconditional_create_race` canaries show what happens without that.
    - `reader/store.rs:673-677`: Fast-forwarding `head` while a conflict is open leaves `conflict_sides` unchanged, so the new `head` is absent from `conflict.sides` while the superseded head remains in side 0 (clients resolving conflicts must inspect `envelope.payload` alongside `conflict.sides`).
 

@@ -486,10 +486,43 @@ struct LocalMirror {
     func placeholderDestination(for path: String) throws -> URL {
         let target = try destination(for: path)
         let stubURL = PlaceholderStub.placeholderURL(for: target)
-        if try Self.lstatMode(stubURL.path) == S_IFLNK {
-            throw SyncError.message("Sync cannot follow the symbolic link at \(stubURL.path).")
+        if let type = try Self.lstatMode(stubURL.path) {
+            if type == S_IFLNK {
+                throw SyncError.message("Sync cannot follow the symbolic link at \(stubURL.path).")
+            }
+            guard try hasExactPath(path + PlaceholderStub.suffix) else { throw SyncError.changed(path) }
         }
         return stubURL
+    }
+
+    /// Check the spelling on disk, including parent folders. Swift string equality accepts
+    /// canonically equivalent Unicode spellings but keeps case distinct, just like the scan.
+    func hasExactPath(_ path: String) throws -> Bool {
+        // A fresh URL avoids cached names after a rename. Compare only the part inside the mirror
+        // (e.g. /var may resolve to /private/var), without listing a large directory for every file.
+        let url = root.appendingPathComponent(path, isDirectory: false)
+        if let actual = try? url.resourceValues(forKeys: [.canonicalPathKey]).canonicalPath {
+            return actual.hasSuffix("/" + path)
+        }
+        guard try Self.lstatMode(url.path) != nil else { return false }
+        var directory = root.path
+        for segment in path.split(separator: "/") {
+            guard try Self.childNames(directory).contains(String(segment)) else { return false }
+            directory += "/" + segment
+        }
+        return true
+    }
+
+    /// A renamed placeholder can still carry its old path until the next sync. Opening it
+    /// must not return an unrelated file that now has that name.
+    func isDownloaded(_ target: URL, path: String) throws -> Bool {
+        let type = try Self.lstatMode(target.path)
+        let collision = PreviewError("Names differ only by case. Rename one file or folder.")
+        if type != nil, try !hasExactPath(path) { throw collision }
+        let stub = PlaceholderStub.placeholderURL(for: target)
+        if PlaceholderStub.read(from: stub, expectedPath: path) != nil,
+           try !hasExactPath(path + PlaceholderStub.suffix) { throw collision }
+        return type == S_IFREG
     }
 
     var rootExists: Bool { (try? Self.lstatMode(root.path)) == S_IFDIR }
@@ -514,6 +547,11 @@ struct LocalMirror {
                 case .placeholder, .notPlaceholder: break
                 }
             }
+            if let slash = path.lastIndex(of: "/"),
+               try Self.lstatMode(url.deletingLastPathComponent().path) == S_IFDIR,
+               try !hasExactPath(String(path[..<slash])) {
+                throw SyncError.changed(path)
+            }
             return
         }
         switch expected.kind {
@@ -535,6 +573,8 @@ struct LocalMirror {
                 }
             }
         }
+        let actualPath = expected.materialization == .placeholder ? path + PlaceholderStub.suffix : path
+        guard try hasExactPath(actualPath) else { throw SyncError.changed(path) }
     }
 
     /// Confirms `path` is still gone before its remote copy is deleted. After a case-only rename,
@@ -730,7 +770,10 @@ struct LocalMirror {
 
     private func removeStalePlaceholderIfPresent(at target: URL, path: String) {
         let stubURL = PlaceholderStub.placeholderURL(for: target)
-        guard PlaceholderStub.read(from: stubURL, expectedPath: path) != nil else { return }
+        // A renamed stub can still contain its old path until the next sync adopts it.
+        guard PlaceholderStub.read(from: stubURL, expectedPath: path) != nil,
+              (try? hasExactPath(path)) == true,
+              (try? hasExactPath(path + PlaceholderStub.suffix)) == true else { return }
         try? files.removeItem(at: stubURL)
     }
 
