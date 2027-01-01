@@ -160,6 +160,7 @@ swiftc -O -parse-as-library \
     -Xlinker -e -Xlinker _NSExtensionMain \
     -framework AppKit -framework FinderSync -framework Foundation \
     "$repo_root/clients/macos/FinderSyncExtension/FinderSync.swift" \
+    "$repo_root/clients/macos/Sources/TailDriveSyncKit/FinderLink.swift" \
     -o "$findersync_appex/Contents/MacOS/TailDriveFinderSync"
 chmod 755 "$findersync_appex/Contents/MacOS/TailDriveFinderSync"
 
@@ -206,7 +207,8 @@ cat > "$findersync_appex/Contents/Info.plist" <<EOF
 EOF
 
 thumb_entitlements=$(mktemp)
-trap 'rm -f "$thumb_entitlements"' EXIT
+findersync_entitlements=$(mktemp)
+trap 'rm -f "$thumb_entitlements" "$findersync_entitlements"' EXIT
 cat > "$thumb_entitlements" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -214,6 +216,23 @@ cat > "$thumb_entitlements" <<'EOF'
 <dict>
 	<key>com.apple.security.app-sandbox</key>
 	<true/>
+</dict>
+</plist>
+EOF
+
+# The Finder extension may also read, never write, the one domain the app publishes for it
+# (FinderBridge.domain in FinderLink.swift). This works with ad-hoc signing, unlike an app group.
+cat > "$findersync_entitlements" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<key>com.apple.security.temporary-exception.shared-preference.read-only</key>
+	<array>
+		<string>com.taildrive.macos.finder</string>
+	</array>
 </dict>
 </plist>
 EOF
@@ -345,7 +364,7 @@ EOF
 
 codesign --force --sign - --entitlements "$thumb_entitlements" "$thumb_appex"
 codesign --force --sign - --entitlements "$thumb_entitlements" "$preview_appex"
-codesign --force --sign - --entitlements "$thumb_entitlements" "$findersync_appex"
+codesign --force --sign - --entitlements "$findersync_entitlements" "$findersync_appex"
 codesign --force --sign - "$app_bundle"
 codesign --verify --deep --strict "$app_bundle"
 

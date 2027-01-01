@@ -180,7 +180,7 @@ final class TailDriveSyncKitTests: XCTestCase {
     }
 
     /// Completes another device's change from inside a sync callback.
-    private func race(_ change: @escaping () throws -> Void) {
+    func race(_ change: @escaping () throws -> Void) {
         let done = DispatchSemaphore(value: 0)
         DispatchQueue.global().async {
             defer { done.signal() }
@@ -205,6 +205,8 @@ final class TailDriveSyncKitTests: XCTestCase {
             let worker = try makeWorker(server, folder: folder, root: root)
             let notes = folder.appendingPathComponent("Notes")
             try FileManager.default.createDirectory(at: notes, withIntermediateDirectories: true)
+            // An emptied sync folder would be restored instead.
+            try Data("kept".utf8).write(to: folder.appendingPathComponent("kept.txt"))
             let file = notes.appendingPathComponent("report.txt")
             try Data("baseline".utf8).write(to: file)
             try worker.sync { _ in }
@@ -245,6 +247,8 @@ final class TailDriveSyncKitTests: XCTestCase {
             let worker = try makeWorker(server, folder: folder, root: root)
             let notes = folder.appendingPathComponent("Notes")
             try FileManager.default.createDirectory(at: notes, withIntermediateDirectories: true)
+            // An emptied sync folder would be restored instead.
+            try Data("kept".utf8).write(to: folder.appendingPathComponent("kept.txt"))
             try worker.sync { _ in }
 
             try FileManager.default.removeItem(at: notes)
@@ -260,7 +264,7 @@ final class TailDriveSyncKitTests: XCTestCase {
                 }
             }
             XCTAssertTrue(raced)
-            XCTAssertEqual(try other.listFiles(path: "", cursor: nil, limit: nil).items.map(\.kind), [.file])
+            XCTAssertEqual(try other.listFiles(path: "", cursor: nil, limit: nil).items.map(\.path), ["Notes", "kept.txt"])
 
             try worker.sync { _ in }
             XCTAssertEqual(try Data(contentsOf: notes), Data("now a file".utf8))
@@ -494,6 +498,7 @@ final class TailDriveSyncKitTests: XCTestCase {
             try Data("note 1".utf8).write(to: aiNotesA.appendingPathComponent("note1.md"))
             try Data("note 2".utf8).write(to: subA.appendingPathComponent("note2.md"))
             try Data("root note".utf8).write(to: folderA.appendingPathComponent("root.md"))
+            try Data("kept".utf8).write(to: folderA.appendingPathComponent("kept.md"))
 
             // Sync A -> server -> B.
             try workerA.sync { _ in }
@@ -521,7 +526,7 @@ final class TailDriveSyncKitTests: XCTestCase {
             XCTAssertFalse(files.fileExists(atPath: aiNotesA.path))
             XCTAssertFalse(files.fileExists(atPath: emptyA.path))
             XCTAssertFalse(files.fileExists(atPath: folderA.appendingPathComponent("root.md").path))
-            XCTAssertEqual(try clientA.listFiles(path: "", cursor: nil, limit: nil).items, [])
+            XCTAssertEqual(try clientA.listFiles(path: "", cursor: nil, limit: nil).items.map(\.path), ["kept.md"])
 
             // Sync B twice to verify remote deletes propagate locally and do not re-upload.
             try workerB.sync { _ in }
@@ -530,7 +535,7 @@ final class TailDriveSyncKitTests: XCTestCase {
             XCTAssertFalse(files.fileExists(atPath: aiNotesB.path))
             XCTAssertFalse(files.fileExists(atPath: emptyB.path))
             XCTAssertFalse(files.fileExists(atPath: rootB.path))
-            XCTAssertEqual(try clientA.listFiles(path: "", cursor: nil, limit: nil).items, [])
+            XCTAssertEqual(try clientA.listFiles(path: "", cursor: nil, limit: nil).items.map(\.path), ["kept.md"])
 
             // Recreating a previously deleted folder + file syncs cleanly again.
             try files.createDirectory(at: aiNotesA, withIntermediateDirectories: true)
@@ -568,6 +573,7 @@ final class TailDriveSyncKitTests: XCTestCase {
             try files.createDirectory(at: dirA, withIntermediateDirectories: true)
             try Data("v1".utf8).write(to: dirA.appendingPathComponent("edited.md"))
             try Data("untouched".utf8).write(to: dirA.appendingPathComponent("old.md"))
+            try Data("kept".utf8).write(to: folderA.appendingPathComponent("kept.md"))
 
             try workerA.sync { _ in }
             try workerB.sync { _ in }
@@ -644,7 +650,8 @@ final class TailDriveSyncKitTests: XCTestCase {
             )
             try legacyData.write(to: checkpointURL)
 
-            // User deletes SyncedDir locally right after upgrading.
+            // SyncedDir is gone from disk when the upgraded app starts. The old baseline cannot tell
+            // whether this is still the same folder.
             try files.removeItem(at: syncedDir)
 
             let upgradedWorker = try SyncWorker(
@@ -654,14 +661,19 @@ final class TailDriveSyncKitTests: XCTestCase {
             upgradedWorker.control.setRunning(true)
             try upgradedWorker.sync { _ in }
 
-            // SyncedDir (and a.md) were deleted remotely; UntrackedDir (and b.md) were downloaded, NOT deleted!
-            XCTAssertFalse(files.fileExists(atPath: syncedDir.path))
+            // Both folders are restored, NOT deleted!
+            XCTAssertEqual(try Data(contentsOf: syncedDir.appendingPathComponent("a.md")), Data("hello".utf8))
             XCTAssertEqual(
                 try Data(contentsOf: folder.appendingPathComponent("UntrackedDir/b.md")),
                 Data("world".utf8)
             )
-            let remoteRoot = try client.listFiles(path: "", cursor: nil, limit: nil).items.map(\.path)
-            XCTAssertEqual(remoteRoot, ["UntrackedDir"])
+            let remoteRoot = { try client.listFiles(path: "", cursor: nil, limit: nil).items.map(\.path) }
+            XCTAssertEqual(try remoteRoot(), ["SyncedDir", "UntrackedDir"])
+
+            // From then on a delete is a delete.
+            try files.removeItem(at: syncedDir)
+            try upgradedWorker.sync { _ in }
+            XCTAssertEqual(try remoteRoot(), ["UntrackedDir"])
         }
     }
 
@@ -880,18 +892,18 @@ final class TailDriveSyncKitTests: XCTestCase {
         }
     }
 
-    private func makeClient(_ server: URL) throws -> TailDriveFfiClient {
+    func makeClient(_ server: URL) throws -> TailDriveFfiClient {
         try TailDriveFfiClient(baseUrl: server.absoluteString, bearerToken: "phase4a-test-token")
     }
 
-    private func withTemporaryDirectory(_ body: (URL) throws -> Void) throws {
+    func withTemporaryDirectory(_ body: (URL) throws -> Void) throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }
         try body(root)
     }
 
-    private func withTestServer(_ run: (URL, URL) throws -> Void) throws {
+    func withTestServer(_ run: (URL, URL) throws -> Void) throws {
         try withTemporaryDirectory { root in
             let repository = URL(fileURLWithPath: #filePath)
                 .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()

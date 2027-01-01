@@ -21,7 +21,9 @@ public struct Transfer: Identifiable {
 
     public enum State {
         case active
-        case retrying(Int)
+        case retrying(Int, reason: String)
+        /// The file changes while it is read, so it uploads after the changes stop.
+        case stillChanging
         case failed(String)
         case cancelled
     }
@@ -160,9 +162,12 @@ public final class SyncModel: ObservableObject {
             let token = token.trimmingCharacters(in: .whitespacesAndNewlines)
             saving = true
             worker?.control.setRunning(false)
+            // An unfinished upload can only be cleaned up by the client that started it.
+            let current = self.configuration?.server == configuration.server
+                && (try? store.token(for: configuration.server)) == token ? worker?.client : nil
             queue.async { [weak self] in
                 let result = Result {
-                    let client = try Self.makeClient(configuration, token: token)
+                    let client = try current ?? Self.makeClient(configuration, token: token)
                     let health = try client.health()
                     let worker = try SyncWorker(
                         configuration: configuration,
@@ -237,7 +242,7 @@ public final class SyncModel: ObservableObject {
         for transfer in transfers {
             guard !cancelledPaths.contains(transfer.path) else { continue }
             switch transfer.state {
-            case .failed, .retrying:
+            case .failed, .retrying, .stillChanging:
                 attempts.removeValue(forKey: transfer.path)
                 retryDates.removeValue(forKey: transfer.path)
                 worker.control.unblock(transfer.path)
@@ -592,7 +597,7 @@ public final class SyncModel: ObservableObject {
         if inline {
             items.append(URLQueryItem(name: "disposition", value: "inline"))
         }
-        components?.queryItems = items
+        components?.setFormQuery(items)
         return components?.url
     }
 
@@ -613,6 +618,17 @@ public final class SyncModel: ObservableObject {
         worker?.control.setRunning(false)
     }
 
+    /// Stops syncing, and calls `completion` once the results of running uploads are saved. The
+    /// native call needs up to 5 seconds for that. The updater waits 15 seconds for the app to exit.
+    public func finishForShutdown(timeout: TimeInterval = 8, completion: @escaping @MainActor () -> Void) {
+        prepareForShutdown()
+        guard let worker else { return completion() }
+        DispatchQueue.global(qos: .userInitiated).async {
+            worker.finishUploads(timeout: timeout)
+            DispatchQueue.main.async { completion() }
+        }
+    }
+
     private func start(_ configuration: DriveConfiguration, token: String) throws {
         let client = try Self.makeClient(configuration, token: token)
         install(
@@ -631,11 +647,15 @@ public final class SyncModel: ObservableObject {
         try TailDriveFfiClient(baseUrl: configuration.server.absoluteString, bearerToken: token.isEmpty ? nil : token)
     }
 
-    private func install(_ next: SyncWorker, configuration: DriveConfiguration) {
+    func install(_ next: SyncWorker, configuration: DriveConfiguration) {
         worker?.control.setRunning(false)
         worker = next
         next.control.setRunning(!paused)
         self.configuration = configuration
+        // Debug builds must not redirect the installed app's Finder extension.
+        if Bundle.main.bundleIdentifier == "com.taildrive.macos" {
+            FinderBridge.publish(folder: configuration.folder)
+        }
         syncError = nil
         statusNotice = nil
         quota = nil
@@ -714,7 +734,7 @@ public final class SyncModel: ObservableObject {
         }
     }
 
-    private func receive(_ update: SyncUpdate, from sender: SyncWorker) {
+    func receive(_ update: SyncUpdate, from sender: SyncWorker) {
         guard sender === worker else { return }
         switch update {
         case .health(let health):
@@ -762,7 +782,19 @@ public final class SyncModel: ObservableObject {
                 transfers.removeAll { settled.contains($0.path) }
             }
         case .blocked(let path, let error, let direction):
-            guard sender.control.permits(path) else { return }
+            guard sender.control.permits(path) else {
+                // Already blocked. Only the reason may have changed.
+                guard !cancelledPaths.contains(path), !Self.isRetryable(error),
+                      let transfer = transfers.first(where: { $0.path == path }) else { return }
+                let message = Self.message(for: error)
+                if case .failed(message) = transfer.state { return }
+                attempts.removeValue(forKey: path)
+                retryDates.removeValue(forKey: path)
+                updateTransfer(Transfer(
+                    path: path, progress: nil, bytesPerSecond: 0, state: .failed(message), direction: direction
+                ))
+                return
+            }
             let attempts = self.attempts[path, default: 0]
             let state: Transfer.State
             if Self.isRetryable(error) {
@@ -771,12 +803,18 @@ public final class SyncModel: ObservableObject {
                 retryDates[path] = retryDate
                 scanDate = min(scanDate, retryDate)
                 self.attempts[path] = attempts + 1
-                state = .retrying(attempts + 1)
+                if case .Http(_, "ERR_SOURCE_CHANGED", _, _)? = error as? FfiError {
+                    state = .stillChanging
+                } else {
+                    state = .retrying(attempts + 1, reason: Self.message(for: error))
+                }
             } else {
                 state = .failed(Self.message(for: error))
             }
             sender.control.block(path)
             updateTransfer(Transfer(path: path, progress: nil, bytesPerSecond: 0, state: state, direction: direction))
+        case .notice(let message):
+            statusNotice = message
         case .rescan:
             pendingRescan = true
             if !scanning {

@@ -66,6 +66,12 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate {
         registerBundleAndExtensionsIfNeeded()
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let model = Self.model else { return .terminateNow }
+        model.finishForShutdown { sender.reply(toApplicationShouldTerminate: true) }
+        return .terminateLater
+    }
+
     func applicationShouldOpenUntitledFile(_ sender: NSApplication) -> Bool {
         false
     }
@@ -107,7 +113,8 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate {
 
     private static func handleOpenedURLs(_ urls: [URL], model: SyncModel) {
         for url in urls where url.scheme?.lowercased() == "taildrive" {
-            handleCustomSchemeURL(url, model: model)
+            // Leave the open-URL callback first, since this may show a question.
+            DispatchQueue.main.async { handleCustomSchemeURL(url, model: model) }
         }
         let placeholders = urls.filter {
             $0.isFileURL && $0.pathExtension.lowercased() == PlaceholderStub.fileExtension
@@ -146,42 +153,62 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
+    private static let linkGate = FinderLinkGate()
+
     private static func handleCustomSchemeURL(_ url: URL, model: SyncModel) {
-        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              let action = components.host?.lowercased() else {
-            return
-        }
-        let items = components.queryItems ?? []
-        let localURLs = items
-            .filter { $0.name == "local" }
-            .compactMap(\.value)
-            .map { URL(fileURLWithPath: $0) }
-
-        switch action {
-        case "set-sync-mode":
-            let modeRaw = items.first(where: { $0.name == "mode" })?.value
-            let mode: SyncMode = modeRaw == "online_only" ? .onlineOnly : .offline
-            guard !localURLs.isEmpty else { return }
-            model.setSyncModeForLocalURLs(localURLs, mode: mode)
-
-        case "copy-link":
-            guard let target = localURLs.first else { return }
-            model.createShareLinkForLocalURL(target) { result in
-                if case .success(let shareURL) = result {
-                    let pb = NSPasteboard.general
-                    pb.clearContents()
-                    pb.setString(shareURL.absoluteString, forType: .string)
+        linkGate.handle(url, confirm: confirmLink) { action in
+            switch action {
+            case .setSyncMode(let files, let onlineOnly):
+                model.setSyncModeForLocalURLs(files, mode: onlineOnly ? .onlineOnly : .offline)
+            case .copyShareLink(let file):
+                model.createShareLinkForLocalURL(file) { result in
+                    if case .success(let shareURL) = result {
+                        let pb = NSPasteboard.general
+                        pb.clearContents()
+                        pb.setString(shareURL.absoluteString, forType: .string)
+                    }
                 }
+            case .openWeb(let file):
+                if let webURL = model.webURLForLocalURL(file) { NSWorkspace.shared.open(webURL) }
             }
-
-        case "open-web":
-            guard let target = localURLs.first,
-                  let webURL = model.webURLForLocalURL(target) else { return }
-            NSWorkspace.shared.open(webURL)
-
-        default:
-            break
         }
+    }
+
+    /// Asks about a link that did not come from TailDrive's own Finder menu.
+    private static func confirmLink(_ action: FinderLinkAction) -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        let files: [URL]
+        let consequence: String
+        let button: String
+        switch action {
+        case .setSyncMode(let urls, let onlineOnly):
+            files = urls
+            alert.messageText = onlineOnly
+                ? "Make these items online-only?" : "Make these items available offline?"
+            consequence = onlineOnly
+                ? "Synced local copies will be replaced with placeholders."
+                : "Full copies will be downloaded to this Mac."
+            button = onlineOnly ? "Make Online-Only" : "Make Available Offline"
+        case .copyShareLink(let url):
+            files = [url]
+            alert.messageText = "Create a share link?"
+            consequence = "Anyone with the link can open this file for 7 days."
+            button = "Create Link"
+        case .openWeb:
+            return true
+        }
+        let shown = files.prefix(5).map { url in
+            let path = url.path.components(separatedBy: .controlCharacters).joined(separator: " ")
+            return path.count > 160 ? "…" + path.suffix(160) : path
+        }
+        let more = files.count > shown.count ? ["and \(files.count - shown.count) more"] : []
+        alert.informativeText = "Another app or a web page asked for this. \(consequence)\n\n"
+            + (shown + more).joined(separator: "\n")
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: button)
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertSecondButtonReturn
     }
 
     private func registerBundleAndExtensionsIfNeeded() {

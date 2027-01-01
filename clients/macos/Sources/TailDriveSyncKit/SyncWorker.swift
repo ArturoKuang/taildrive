@@ -42,7 +42,23 @@ struct Checkpoint: Codable, Equatable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case files, folders, recent, hydratedPaths, hydratedAt
+        case files, folders, recent, hydratedPaths, hydratedAt, folder, pendingOnlineOnly, unexplained, heldBy
+        case sentUploads
+    }
+
+    /// Content that was sent to the server without a recorded result.
+    struct SentUpload: Codable, Equatable {
+        let sha256: String
+        let at: Date
+        /// The file and the server agreed on other content since. If this content appears in the cloud
+        /// now, it may be a late save or another device's file. Nil if unset or written before this existed.
+        var reverted: Bool?
+
+        /// The server may take 10 minutes to save an upload after its client is gone. Later, or if
+        /// the clock was set back, the same content in the cloud says nothing about this upload.
+        func mayStillBeSaved(at now: Date) -> Bool {
+            (0..<15 * 60).contains(now.timeIntervalSince(at))
+        }
     }
 
     var files: [String: Version] = [:]
@@ -50,19 +66,32 @@ struct Checkpoint: Codable, Equatable {
     var recent: [String] = []
     var hydratedPaths: Set<String> = []
     var hydratedAt: [String: Date] = [:]
+    /// The local folder this baseline describes. Nil if an older version wrote it.
+    var folder: FolderIdentity?
+    /// Renamed online-only folders whose new name does not have the mode on the server yet.
+    var pendingOnlineOnly: Set<String> = []
+    /// Fingerprints of the items the last scan could not identify, by path.
+    var unexplained: [String: Data] = [:]
+    /// The lost items each of those may be. Their cloud copies stay while it is there.
+    var heldBy: [String: Set<String>] = [:]
+    /// Uploads by path that the server may have saved even though they were cancelled or cut off.
+    /// If the cloud file has this content, it is this Mac's own version and not a rival.
+    var sentUploads: [String: [SentUpload]] = [:]
 
     init(
         files: [String: Version] = [:],
         folders: Set<String> = [],
         recent: [String] = [],
         hydratedPaths: Set<String> = [],
-        hydratedAt: [String: Date] = [:]
+        hydratedAt: [String: Date] = [:],
+        folder: FolderIdentity? = nil
     ) {
         self.files = files
         self.folders = folders
         self.recent = recent
         self.hydratedPaths = hydratedPaths
         self.hydratedAt = hydratedAt
+        self.folder = folder
     }
 
     init(from decoder: Decoder) throws {
@@ -71,6 +100,11 @@ struct Checkpoint: Codable, Equatable {
         recent = try container.decodeIfPresent([String].self, forKey: .recent) ?? []
         hydratedPaths = try container.decodeIfPresent(Set<String>.self, forKey: .hydratedPaths) ?? []
         hydratedAt = try container.decodeIfPresent([String: Date].self, forKey: .hydratedAt) ?? [:]
+        folder = try container.decodeIfPresent(FolderIdentity.self, forKey: .folder)
+        pendingOnlineOnly = try container.decodeIfPresent(Set<String>.self, forKey: .pendingOnlineOnly) ?? []
+        unexplained = try container.decodeIfPresent([String: Data].self, forKey: .unexplained) ?? [:]
+        heldBy = try container.decodeIfPresent([String: Set<String>].self, forKey: .heldBy) ?? [:]
+        sentUploads = try container.decodeIfPresent([String: [SentUpload]].self, forKey: .sentUploads) ?? [:]
         if let decodedFolders = try container.decodeIfPresent(Set<String>.self, forKey: .folders) {
             folders = decodedFolders
         } else {
@@ -98,22 +132,75 @@ struct Checkpoint: Codable, Equatable {
             let next = Version(sha256: hash, etag: item.etag, version: item.version)
             let changed = files[item.path] != next
             if changed { files[item.path] = next }
+            // An upload of other content can still be saved, even if the baseline changed: ETags are
+            // content hashes, so its `If-Match` holds again once the file has its old content.
+            let sent = sentUploads[item.path]
+            let open = sent?.filter { $0.sha256 != hash }.map { SentUpload(sha256: $0.sha256, at: $0.at, reverted: true) }
+            sentUploads[item.path] = open?.isEmpty == true ? nil : open
             let removedFolder = folders.remove(item.path) != nil
-            return changed || removedFolder
+            return changed || sentUploads[item.path] != sent || removedFolder
         }
         return false
     }
 
+    /// Forgets an item, and everything in it if it is a folder. What stays here but is missing on
+    /// disk looks like something the user deleted. Below a file that took the place of a folder,
+    /// that is true, so those entries stay.
     @discardableResult
-    mutating func remove(_ path: String) -> Bool {
-        let r1 = files.removeValue(forKey: path) != nil
-        let r2 = folders.remove(path) != nil
+    mutating func remove(_ path: String, isFolder: Bool) -> Bool {
+        var paths: Set<String> = [path]
+        if isFolder {
+            let contents = path + "/"
+            for known in [Set(files.keys), folders, Set(recent), hydratedPaths, Set(hydratedAt.keys), Set(sentUploads.keys)] {
+                paths.formUnion(known.filter { $0.hasPrefix(contents) })
+            }
+        }
+        var changed = false
+        for path in paths {
+            if files.removeValue(forKey: path) != nil { changed = true }
+            if folders.remove(path) != nil { changed = true }
+            if hydratedPaths.remove(path) != nil { changed = true }
+            if hydratedAt.removeValue(forKey: path) != nil { changed = true }
+            if sentUploads.removeValue(forKey: path) != nil { changed = true }
+        }
         let oldRecentCount = recent.count
-        recent.removeAll { $0 == path }
-        let r3 = recent.count != oldRecentCount
-        let r4 = hydratedPaths.remove(path) != nil
-        let r5 = hydratedAt.removeValue(forKey: path) != nil
-        return r1 || r2 || r3 || r4 || r5
+        recent.removeAll { paths.contains($0) }
+        return changed || recent.count != oldRecentCount
+    }
+
+    /// Returns the entry of an earlier upload of the same content.
+    @discardableResult
+    mutating func noteSent(_ sha256: String, to path: String) -> SentUpload? {
+        let earlier = sentUploads[path]?.first { $0.sha256 == sha256 }
+        let others = (sentUploads[path] ?? []).filter { $0.sha256 != sha256 }
+        sentUploads[path] = others.suffix(3) + [SentUpload(sha256: sha256, at: Date())]
+        return earlier
+    }
+
+    /// The server did not save this upload. An `earlier` one of the same content may still be saved.
+    mutating func noteRefused(_ sha256: String, to path: String, earlier: SentUpload?) {
+        let left = (sentUploads[path] ?? []).filter { $0.sha256 != sha256 } + (earlier.map { [$0] } ?? [])
+        sentUploads[path] = left.isEmpty ? nil : left
+    }
+
+    /// Records the cloud file if its content came from this Mac.
+    mutating func recordIfSent(_ item: FileItem, now: Date = Date()) -> Bool {
+        guard let sent = openUpload(of: item, now: now), sent.reverted != true else { return false }
+        record(item)
+        return true
+    }
+
+    /// Forgets the baseline if the cloud file may be a late save of a reverted edit. Without one, the
+    /// planner keeps both versions, or brings the file back if it is missing here.
+    mutating func forgetIfReverted(_ item: FileItem, now: Date = Date()) -> Bool {
+        guard openUpload(of: item, now: now)?.reverted == true else { return false }
+        files.removeValue(forKey: item.path)
+        sentUploads.removeValue(forKey: item.path)
+        return true
+    }
+
+    private func openUpload(of item: FileItem, now: Date) -> SentUpload? {
+        sentUploads[item.path]?.first { $0.sha256 == item.sha256 && $0.mayStillBeSaved(at: now) }
     }
 
     @discardableResult
@@ -155,6 +242,7 @@ enum SyncUpdate {
     case reconcileFinished(keeping: Set<String>)
     case blocked(String, Error, Transfer.Direction)
     case rescan
+    case notice(String)
 }
 
 final class SyncControl: @unchecked Sendable {
@@ -264,11 +352,17 @@ private final class SyncCycleState: @unchecked Sendable {
     var reservedUploadGrowth: UInt64 = 0
     var didMutateRemote = false
     var transportError: FfiError?
+    var moved: [String: MovedPlaceholder] = [:]
+    var unexplained: [String: UnexplainedItem]
 
-    init(local: [String: LocalEntry], remote: [String: FileItem], quota: QuotaInfo) {
+    init(
+        local: [String: LocalEntry], remote: [String: FileItem], quota: QuotaInfo,
+        unexplained: [String: UnexplainedItem]
+    ) {
         self.local = local
         self.remote = remote
         self.quota = quota
+        self.unexplained = unexplained
     }
 }
 
@@ -289,9 +383,11 @@ final class SyncWorker: @unchecked Sendable {
     private static let checkpointSaveCoalesceInterval: TimeInterval = 2.0
     private static let thumbnailFailureBackoffSeconds: [TimeInterval] = [60, 300, 900, 1800]
 
-    private let client: TailDriveFfiClient
+    let client: TailDriveFfiClient
     private let serverURL: URL
-    private var mirror: LocalMirror
+    var mirror: LocalMirror
+    /// Replaceable in tests, to fail a request.
+    var changeSyncMode: (String, SyncMode) throws -> FileItem
     private let stateFile: URL
     private var checkpoint: Checkpoint
     private var checkpointDirty = false
@@ -299,6 +395,7 @@ final class SyncWorker: @unchecked Sendable {
     private let previewCache = PreviewCache()
     private let stateLock = NSLock()
     private let deliverLock = NSLock()
+    private let uploadsInFlight = DispatchGroup()
     private let hydrationCondition = NSCondition()
     private var inFlightHydrations: Set<String> = []
     private let policyLock = NSLock()
@@ -315,6 +412,9 @@ final class SyncWorker: @unchecked Sendable {
     private var lastLocalScanUptime: TimeInterval = -.infinity
     private var lastEvictionCheckUptime: TimeInterval = -.infinity
     private var pendingThumbnailBackfill = false
+    private var rootWentMissing = false
+    private var forgotMissingFolder = false
+    private var reportedSkips: Set<String> = []
     private var verifiedPlaceholders: [String: FileStamp] = [:]
     private var verifiedThumbnails: [String: (stamp: FileStamp, sha256: String)] = [:]
     private var thumbnailRetryAfter: [String: (sha256: String, attempts: Int, nextAttempt: TimeInterval)] = [:]
@@ -342,10 +442,12 @@ final class SyncWorker: @unchecked Sendable {
         self.maxConcurrentDownloads = max(1, maxConcurrentDownloads)
         let files = FileManager.default
         let folder = configuration.folder.standardizedFileURL
+        let folderWasMissing = !files.fileExists(atPath: folder.path)
         try files.createDirectory(at: folder, withIntermediateDirectories: true)
         mirror = LocalMirror(root: folder.resolvingSymlinksInPath())
         self.serverURL = configuration.server
         self.client = client
+        changeSyncMode = { try client.setSyncMode(path: $0, syncMode: $1).item }
         let state = try stateDirectory ?? files.url(
             for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
         ).appendingPathComponent("TailDrive", isDirectory: true)
@@ -353,6 +455,12 @@ final class SyncWorker: @unchecked Sendable {
         let digest = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
         stateFile = state.appendingPathComponent(digest + ".json")
         try files.createDirectory(at: state, withIntermediateDirectories: true)
+        // An empty folder we just created is not a user deleting everything. Drop the old baseline
+        // on disk too, so a relaunch before the first sync cannot turn it into remote deletes.
+        if folderWasMissing, files.fileExists(atPath: stateFile.path) {
+            try files.removeItem(at: stateFile)
+            forgotMissingFolder = true
+        }
         if files.fileExists(atPath: stateFile.path) {
             checkpoint = try JSONDecoder().decode(Checkpoint.self, from: Data(contentsOf: stateFile))
         } else {
@@ -422,9 +530,23 @@ final class SyncWorker: @unchecked Sendable {
             fetchedChangeSeq = fetched.changeSeq
         }
 
-        let localSnap = try mirror.scan()
+        let localSnap: [String: LocalEntry]
+        do {
+            localSnap = try mirror.scan()
+        } catch {
+            if !mirror.rootExists { rootWentMissing = true }
+            throw error
+        }
+        if let notice = stateLock.withLock({
+            restoreFromCloudIfFolderChanged(local: localSnap, remote: remoteSnap)
+        }) {
+            safeDeliver(.notice(notice))
+        }
+        stateLock.withLock { recordSentUploads(remote: remoteSnap) }
         lastLocalScanUptime = ProcessInfo.processInfo.systemUptime
-        let state = SyncCycleState(local: localSnap, remote: remoteSnap, quota: health.quota)
+        let state = SyncCycleState(
+            local: localSnap, remote: remoteSnap, quota: health.quota, unexplained: mirror.unexplained
+        )
 
         // Ensure any dirty checkpoint edits are flushed even if the cycle exits early or throws.
         defer {
@@ -437,6 +559,14 @@ final class SyncWorker: @unchecked Sendable {
         for (path, entry) in state.local where entry.kind == .file && entry.materialization == .full {
             mirror.removeStalePlaceholderIfPresent(for: path)
         }
+
+        prepareDisplacedPlaceholders(state: state, deliver: safeDeliver)
+
+        // Leave items the scan could not identify alone, and everything below them, in both directions.
+        let blockedLinks = mirror.special.filter { state.remote[$0] != nil }
+        let skippedPaths = Set(state.unexplained.keys).union(blockedLinks)
+        state.unavailable.formUnion(skippedPaths.union(mirror.vanished).union(mirror.special))
+        let held = withFolders(holdUnprovenRemovals(state: state))
 
         let localEntries = state.local.map { path, entry in
             SyncEntry(path: path, kind: entry.kind, sha256: entry.sha256)
@@ -454,10 +584,29 @@ final class SyncWorker: @unchecked Sendable {
             return entries
         }
 
+        var withheld: Set<String> = []
         let actions = try TailDriveFFI.planFolderSync(
             localEntries: localEntries, remoteEntries: remoteEntries, baselineEntries: baselineEntries
-        )
-        let planned = Set(actions.map(\.path))
+        ).filter {
+            switch $0 {
+            case .deleteRemote(let path), .upload(let path):
+                if held.contains(path) {
+                    withheld.insert(path)
+                    return false
+                }
+            default: break
+            }
+            return !state.unavailable.contains($0.path) && !hasAncestor($0.path, in: state.unavailable)
+        }
+        let actionPaths = Set(actions.map(\.path))
+        for (path, moved) in state.moved where !actionPaths.contains(path) {
+            // Not moving in this cycle, for example because the new path is unreadable. Keep the content.
+            state.unavailable.insert(moved.source)
+        }
+        let planned = actionPaths.union(skippedPaths)
+        reportSkips(skippedPaths, state: state, withheld: withheld, deliver: safeDeliver)
+        // Something moved while the scan ran. Nothing is wrong with the items, so just look again.
+        if !withheld.isEmpty, mirror.unsettled { safeDeliver(.rescan) }
         let current = Set(state.local.keys).union(state.remote.keys)
         let initialRecent: [String] = try stateLock.withLock {
             var dirty = false
@@ -469,6 +618,11 @@ final class SyncWorker: @unchecked Sendable {
             let nextFolders = checkpoint.folders.filter { current.contains($0) }
             if nextFolders.count != checkpoint.folders.count {
                 checkpoint.folders = nextFolders
+                dirty = true
+            }
+            let nextSent = checkpoint.sentUploads.filter { current.contains($0.key) }
+            if nextSent.count != checkpoint.sentUploads.count {
+                checkpoint.sentUploads = nextSent
                 dirty = true
             }
             let nextRecent = checkpoint.recent.filter { state.local[$0] != nil }
@@ -501,9 +655,18 @@ final class SyncWorker: @unchecked Sendable {
         var uploadActions: [SyncAction] = []
         var downloadActions: [SyncAction] = []
         var deletesByDepth: [Int: [SyncAction]] = [:]
+        var relocations: [String] = []
 
         for action in actions {
+            if state.moved[action.path] != nil {
+                relocations.append(action.path)
+                continue
+            }
             switch action {
+            case .conflict(let path) where state.local[path]?.materialization == .placeholder
+                && state.remote[path]?.kind == .file:
+                // A placeholder holds no user edit, so an outdated one is refreshed, not preserved.
+                downloadActions.append(.download(path: path))
             case .createLocalFolder, .conflict:
                 localStructural.append(action)
             case .createRemoteFolder(let path):
@@ -528,6 +691,14 @@ final class SyncWorker: @unchecked Sendable {
             guard control.permits() else { return }
             try runParallelRemoteFolderWave(remoteFoldersByDepth[depth] ?? [], state: state, deliver: safeDeliver)
         }
+
+        // Wave A3: move cloud content to follow placeholders the user renamed, moved or copied.
+        // This runs before uploads and deletes can touch the paths that content still lives at.
+        guard control.permits() else { return }
+        uploadActions += try relocateMovedPlaceholders(
+            relocations, newFolders: Set(remoteFoldersByDepth.values.joined().map(\.path)),
+            state: state, deliver: safeDeliver
+        )
 
         // Wave B: full-duplex parallel file uploads AND downloads.
         guard control.permits() else { return }
@@ -564,6 +735,8 @@ final class SyncWorker: @unchecked Sendable {
 
             let wantFull = shouldMaterialize(item)
             if !wantFull && localEntry.materialization == .full {
+                // A late save may still replace the cloud copy. Until then this is the only safe one.
+                if stateLock.withLock({ checkpoint.sentUploads[path] != nil }) { continue }
                 do {
                     try autoreleasepool {
                         try mirror.writePlaceholder(for: item, server: serverURL, expected: localEntry)
@@ -690,7 +863,8 @@ final class SyncWorker: @unchecked Sendable {
         // Cache converged remote tree snapshot keyed by server `changeSeq` only when this cycle
         // did not mutate the server and had no skipped/unavailable paths.
         stateLock.withLock {
-            if let seq = fetchedChangeSeq, !state.didMutateRemote, state.unavailable.isEmpty {
+            if let seq = fetchedChangeSeq, !state.didMutateRemote,
+               state.unavailable.isSubset(of: skippedPaths.union(mirror.special)) {
                 cachedRemoteSnapshot = state.remote
                 cachedRemoteChangeSeq = seq
             } else if state.didMutateRemote {
@@ -729,7 +903,7 @@ final class SyncWorker: @unchecked Sendable {
         var totalHydratedBytes: UInt64 = 0
 
         let (hydratedPathsSnapshot, hydratedAtSnapshot) = stateLock.withLock {
-            (checkpoint.hydratedPaths, checkpoint.hydratedAt)
+            (checkpoint.hydratedPaths.filter { checkpoint.sentUploads[$0] == nil }, checkpoint.hydratedAt)
         }
         for path in hydratedPathsSnapshot {
             guard let item = remote[path],
@@ -810,7 +984,7 @@ final class SyncWorker: @unchecked Sendable {
         let files = FileManager.default
         let tempDir = files.temporaryDirectory.appendingPathComponent("taildrive-preview-stage", isDirectory: true)
         try files.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        let staged = tempDir.appendingPathComponent("\(UUID().uuidString)-\(stub.name)")
+        let staged = tempDir.appendingPathComponent(UUID().uuidString)
         defer { try? files.removeItem(at: staged) }
 
         let safeDeliver: (SyncUpdate) -> Void = { [weak self] update in
@@ -818,12 +992,10 @@ final class SyncWorker: @unchecked Sendable {
             self.emit(update, via: deliver)
         }
         let observer = PreviewProgressReporter(path: path, deliver: safeDeliver)
+        defer { safeDeliver(.finished(path)) }
         try client.downloadWithProgress(remotePath: path, destLocalPath: staged.path, observer: observer)
-        safeDeliver(.finished(path))
-        // downloadWithProgress already verified X-Content-SHA256 in Rust; avoid re-hashing the whole file.
-        let shaToKey = stub.sha256.isEmpty
-            ? ((try? TailDriveFFI.hashFileSha256(localPath: staged.path)) ?? "")
-            : stub.sha256
+        // The file may have changed on the server since the stub was written, so key by its real hash.
+        let shaToKey = try TailDriveFFI.hashFileSha256(localPath: staged.path)
         return try previewCache.install(from: staged, sha256: shaToKey, filename: stub.name)
     }
 
@@ -1007,7 +1179,13 @@ final class SyncWorker: @unchecked Sendable {
             expected = nil
         }
 
-        try downloadAndInstall(item: item, expected: expected, ignorePaused: true, deliver: safeDeliver)
+        do {
+            try downloadAndInstall(item: item, expected: expected, ignorePaused: true, deliver: safeDeliver)
+        } catch {
+            // The caller reports the error. Clear the transfer row and any cancellation block.
+            safeDeliver(.finished(path))
+            throw error
+        }
         let recent = try stateLock.withLock {
             if item.syncMode == .onlineOnly {
                 checkpoint.hydratedPaths.insert(path)
@@ -1038,6 +1216,8 @@ final class SyncWorker: @unchecked Sendable {
         try stateLock.withLock {
             cachedRemoteSnapshot = nil
             cachedRemoteChangeSeq = nil
+            // The user's own choice replaces a mode change that is still waiting.
+            if checkpoint.pendingOnlineOnly.remove(response.item.path) != nil { checkpointDirty = true }
             if mode == .onlineOnly, checkpoint.clearHydrated(under: response.item.path) {
                 checkpointDirty = true
                 try saveIfDirtyLocked(force: true)
@@ -1364,6 +1544,411 @@ final class SyncWorker: @unchecked Sendable {
         }
     }
 
+    /// The baseline describes one particular folder. If that folder is empty or another one took its
+    /// place, forget the baseline, so everything is restored from the cloud and nothing is deleted.
+    /// Returns what to tell the user if that brings back anything.
+    private func restoreFromCloudIfFolderChanged(
+        local: [String: LocalEntry], remote: [String: FileItem]
+    ) -> String? {
+        let known = Set(checkpoint.files.keys).union(checkpoint.folders)
+        let returning = forgotMissingFolder
+            ? !remote.isEmpty
+            : known.contains { local[$0] == nil && remote[$0] != nil }
+        defer {
+            rootWentMissing = false
+            forgotMissingFolder = false
+        }
+        var notice: String?
+        if returning {
+            notice = mirror.isEmpty
+                ? "The sync folder was empty, so TailDrive is restoring it from the cloud. To delete everything, use TailDrive on the web."
+                : "TailDrive cannot tell whether you deleted the missing files, so it is restoring them from the cloud."
+        }
+        let isBaselineFolder = checkpoint.folder == mirror.identity
+        if mirror.isEmpty || (checkpoint.folder != nil && !isBaselineFolder) {
+            guard checkpoint != Checkpoint(folder: mirror.identity) else { return notice }
+            checkpoint = Checkpoint()
+        } else if rootWentMissing || !isBaselineFolder {
+            // The same folder came back, or the baseline predates folder identities. The files that are
+            // here still match it, but what is missing may not have been removed by the user.
+            checkpoint.files = checkpoint.files.filter { local[$0.key] != nil }
+            checkpoint.folders = checkpoint.folders.filter { local[$0] != nil }
+            checkpoint.sentUploads = checkpoint.sentUploads.filter { local[$0.key] != nil }
+        } else {
+            return forgotMissingFolder ? notice : nil
+        }
+        checkpoint.folder = mirror.identity
+        checkpointDirty = true
+        return notice
+    }
+
+    /// A cancelled upload may have been saved. Then the baseline is that version, whatever the user
+    /// did with the file since.
+    private func recordSentUploads(remote: [String: FileItem]) {
+        let now = Date()
+        for (path, uploads) in checkpoint.sentUploads {
+            if let item = remote[path],
+               checkpoint.recordIfSent(item, now: now) || checkpoint.forgetIfReverted(item, now: now) {
+                checkpointDirty = true
+                continue
+            }
+            let open = uploads.filter { $0.mayStillBeSaved(at: now) }
+            if open.count != uploads.count {
+                checkpoint.sentUploads[path] = open.isEmpty ? nil : open
+                checkpointDirty = true
+            }
+        }
+    }
+
+    /// Whether the server may have saved an upload that ended with `error`. The core sends the request
+    /// that saves the file once, so an answer from the server settles it, including 409 and 404. A 5xx
+    /// can follow the save or come from a proxy, except 507, which the server sends instead of saving.
+    private static func mayHaveSaved(_ error: Error) -> Bool {
+        switch error as? FfiError {
+        case .Http(let status, _, _, _): return status == 408 || (status >= 500 && status != 507)
+        case .Io, .Integrity, .InvalidPath, .Configuration: return false
+        case .Transport, .Cancelled, nil: return true
+        }
+    }
+
+    /// Sends a file and remembers its content while it is unknown whether the server saved it.
+    private func upload(
+        _ file: URL, sha256: String, to path: String, ifMatch: String?, deliver: @escaping (SyncUpdate) -> Void
+    ) throws -> UploadResult {
+        func update<T>(_ change: (inout Checkpoint) -> T) -> T {
+            stateLock.withLock {
+                let result = change(&checkpoint)
+                checkpointDirty = true
+                try? saveIfDirtyLocked(force: false)
+                return result
+            }
+        }
+        let earlier = update { $0.noteSent(sha256, to: path) }
+        do {
+            return try client.uploadWithProgress(
+                remotePath: path, localFilePath: file.path, ifMatch: ifMatch,
+                observer: ProgressReporter(path: path, direction: .upload, control: control, deliver: deliver)
+            )
+        } catch {
+            if Self.mayHaveSaved(error) {
+                update { _ = $0.noteSent(sha256, to: path) }
+            } else {
+                update { $0.noteRefused(sha256, to: path, earlier: earlier) }
+            }
+            throw error
+        }
+    }
+
+    /// Call after `control.setRunning(false)`, before the app exits. A stopped upload may take some
+    /// seconds to find out whether the server saved the file, and that result must reach the disk.
+    func finishUploads(timeout: TimeInterval) {
+        _ = uploadsInFlight.wait(timeout: .now() + timeout)
+        stateLock.withLock { try? saveIfDirtyLocked(force: true) }
+    }
+
+    /// Returns the lost items whose cloud copy must stay, because this scan does not prove that the
+    /// user removed them. An unexplained item may be any of them under a new name. An item is lost if
+    /// it is missing, or if another file took the place of its placeholder.
+    private func holdUnprovenRemovals(state: SyncCycleState) -> Set<String> {
+        stateLock.withLock {
+            let lost = Set(checkpoint.files.keys).union(checkpoint.folders).filter { path in
+                guard let entry = state.local[path] else { return true }
+                return (entry.materialization == .full || state.moved[path] != nil)
+                    && state.remote[path]?.syncMode == .onlineOnly
+                    && checkpoint.files[path].map { $0.sha256 != entry.sha256 } ?? false
+                    && !checkpoint.hydratedPaths.contains(path)
+            }
+            var known: [String: Data] = [:]
+            var heldBy: [String: Set<String>] = [:]
+            for (path, item) in state.unexplained {
+                let isUnchanged = item.fingerprint != nil && item.fingerprint == checkpoint.unexplained[path]
+                // An item that has not changed since an earlier scan cannot hold what went missing after it.
+                let held = isUnchanged ? checkpoint.heldBy[path]?.intersection(lost) ?? [] : lost
+                if !held.isEmpty { heldBy[path] = held }
+                // If something moved during the scan, it may be in this fingerprint and in the listing of
+                // its old folder. Then this scan is no proof for the next one.
+                if isUnchanged || !mirror.unsettled { known[path] = item.fingerprint }
+            }
+            if known != checkpoint.unexplained || heldBy != checkpoint.heldBy {
+                checkpoint.unexplained = known
+                checkpoint.heldBy = heldBy
+                checkpointDirty = true
+            }
+            return mirror.unsettled ? lost : heldBy.values.reduce(into: []) { $0.formUnion($1) }
+        }
+    }
+
+    /// Adds the folders around each path.
+    private func withFolders(_ paths: Set<String>) -> Set<String> {
+        var result = paths
+        for path in paths {
+            var parent = path[...]
+            while let slash = parent.lastIndex(of: "/") {
+                parent = parent[..<slash]
+                guard result.insert(String(parent)).inserted else { break }
+            }
+        }
+        return result
+    }
+
+    private func reportSkips(
+        _ skippedPaths: Set<String>, state: SyncCycleState, withheld: Set<String>, deliver: (SyncUpdate) -> Void
+    ) {
+        for path in reportedSkips.subtracting(skippedPaths) {
+            control.unblock(path)
+            deliver(.finished(path))
+        }
+        for path in skippedPaths.sorted() {
+            guard let item = state.unexplained[path] else {
+                deliver(.blocked(path, SyncError.message("Sync cannot follow the symbolic link at \(path)."), .upload))
+                continue
+            }
+            let held = stateLock.withLock { checkpoint.heldBy[path] } ?? []
+            let error = !withheld.isDisjoint(with: withFolders(held))
+                ? SyncError.message(
+                    "\(item.error.localizedDescription) Items you deleted or replaced stay in the cloud until this is fixed."
+                )
+                : item.error
+            deliver(.blocked(path, error, .upload))
+        }
+        reportedSkips = skippedPaths
+    }
+
+    /// Reconciles placeholders that do not match their path before planning, so none of them is
+    /// mistaken for an empty user file or makes its cloud copy look deleted.
+    private func prepareDisplacedPlaceholders(state: SyncCycleState, deliver: (SyncUpdate) -> Void) {
+        for (path, actual) in mirror.damaged {
+            // A synced file of the user's that happens to have this name.
+            guard state.remote[actual] == nil, let empty = state.local.removeValue(forKey: actual) else { continue }
+            guard state.local[path] == nil, let item = state.remote[path], item.kind == .file else {
+                state.unexplained[actual] = UnexplainedItem(
+                    error: SyncError.message("This placeholder lost the name of its cloud file."),
+                    fingerprint: empty.stamp.map(LocalMirror.fingerprint)
+                )
+                continue
+            }
+            do {
+                try mirror.repairPlaceholder(for: item, server: serverURL)
+                state.local[path] = LocalEntry(
+                    kind: .file, size: item.sizeBytes, sha256: item.sha256, materialization: .placeholder
+                )
+            } catch {
+                state.unavailable.formUnion([path, actual])
+            }
+        }
+        for (path, moved) in mirror.moved {
+            do {
+                if state.local[path] != nil {
+                    // A real item already has this name. Keep both and follow the placeholder next time.
+                    state.unavailable.insert(moved.source)
+                    try mirror.setAside(moved, at: path, occupiedRemotePaths: Set(state.remote.keys))
+                    deliver(.rescan)
+                } else if let item = state.remote[path], item.kind == .file, item.sha256 == moved.stub.sha256 {
+                    // The content is already here, for example after quitting mid-move.
+                    try mirror.adopt(moved, as: item, server: serverURL)
+                    state.local[path] = LocalEntry(
+                        kind: .file, size: item.sizeBytes, sha256: item.sha256, materialization: .placeholder
+                    )
+                } else {
+                    state.local[path] = moved.entry
+                    state.moved[path] = moved
+                }
+            } catch {
+                state.unavailable.formUnion([path, moved.source])
+            }
+        }
+    }
+
+    /// Copies cloud content to the new path of each moved placeholder. The planner then deletes the
+    /// old path only if the user really moved it. A failure keeps the old path untouched.
+    /// Returns uploads for content that had to be brought back to disk first.
+    private func relocateMovedPlaceholders(
+        _ paths: [String],
+        newFolders: Set<String>,
+        state: SyncCycleState,
+        deliver: @escaping (SyncUpdate) -> Void
+    ) throws -> [SyncAction] {
+        restoreOnlineOnlyMode(for: paths, newFolders: newFolders, state: state)
+        guard !paths.isEmpty else { return [] }
+        // Swapped or chained names overwrite each other's source, so those go through local disk.
+        let targets = Set(paths)
+        let needsLocalCopy = Set(paths.filter { state.moved[$0].map { targets.contains($0.source) } ?? false })
+
+        for wave in [paths.filter(needsLocalCopy.contains), paths.filter { !needsLocalCopy.contains($0) }] {
+            let queue = DispatchQueue(label: "com.taildrive.macos.relocate", qos: .utility, attributes: .concurrent)
+            let sem = DispatchSemaphore(value: maxConcurrentDownloads)
+            let group = DispatchGroup()
+            for path in wave {
+                guard let moved = state.moved[path] else { continue }
+                sem.wait()
+                group.enter()
+                queue.async { [self] in
+                    defer {
+                        sem.signal()
+                        group.leave()
+                    }
+                    do {
+                        try relocate(
+                            moved, to: path, keepLocal: needsLocalCopy.contains(path), state: state, deliver: deliver
+                        )
+                        deliver(.finished(path))
+                    } catch {
+                        stateLock.withLock {
+                            state.unavailable.formUnion([path, moved.source])
+                            if let ffi = error as? FfiError, case .Transport = ffi, state.transportError == nil {
+                                state.transportError = ffi
+                            }
+                        }
+                        switch error {
+                        case SyncError.changed: deliver(.finished(path))
+                        case FfiError.Cancelled: break
+                        default: deliver(.blocked(path, error, .upload))
+                        }
+                    }
+                }
+            }
+            group.wait()
+            if let transport = stateLock.withLock({ state.transportError }) { throw transport }
+        }
+        return needsLocalCopy.filter { !state.unavailable.contains($0) }.sorted().map { .upload(path: $0) }
+    }
+
+    /// A renamed online-only folder arrives as a new folder. Carry its mode over before filling it.
+    /// A failed request is repeated in later cycles, because the folder is new only once.
+    private func restoreOnlineOnlyMode(for paths: [String], newFolders: Set<String>, state: SyncCycleState) {
+        var wanted = stateLock.withLock { checkpoint.pendingOnlineOnly }
+            .filter { state.remote[$0]?.kind == .folder && state.local[$0]?.kind == .folder }
+        for path in paths {
+            guard let source = state.moved[path]?.source else { continue }
+            var old = source.split(separator: "/").dropLast()
+            var new = path.split(separator: "/").dropLast()
+            while !old.isEmpty, !new.isEmpty {
+                let folder = new.joined(separator: "/")
+                let origin = old.joined(separator: "/")
+                if newFolders.contains(folder), !state.unavailable.contains(folder), state.local[origin] == nil,
+                   let item = state.remote[origin], item.syncMode == .onlineOnly, !item.syncModeInherited {
+                    wanted.insert(folder)
+                }
+                guard old.last == new.last else { break }
+                old.removeLast()
+                new.removeLast()
+            }
+        }
+        var failed: Set<String> = []
+        for folder in wanted.sorted() {
+            do {
+                state.remote[folder] = try changeSyncMode(folder, .onlineOnly)
+                state.didMutateRemote = true
+            } catch {
+                // Without the mode everything inside would download, so the folder waits.
+                failed.insert(folder)
+            }
+        }
+        state.unavailable.formUnion(failed)
+        stateLock.withLock {
+            if checkpoint.pendingOnlineOnly != failed {
+                checkpoint.pendingOnlineOnly = failed
+                checkpointDirty = true
+            }
+        }
+    }
+
+    private func relocate(
+        _ moved: MovedPlaceholder,
+        to path: String,
+        keepLocal: Bool,
+        state: SyncCycleState,
+        deliver: @escaping (SyncUpdate) -> Void
+    ) throws {
+        uploadsInFlight.enter()
+        defer { uploadsInFlight.leave() }
+        let (origin, existing, ready) = stateLock.withLock {
+            (state.remote[moved.source], state.remote[path],
+             state.transportError == nil && control.permits(path) && !state.unavailable.contains(path)
+                 && !hasAncestor(path, in: state.unavailable))
+        }
+        guard ready else { throw FfiError.Cancelled }
+        guard let origin, origin.kind == .file, let hash = origin.sha256 else {
+            throw SyncError.message("The cloud copy of \(moved.source) no longer exists.")
+        }
+        let baseline = stateLock.withLock { checkpoint.files[path]?.sha256 }
+        if let existing, existing.kind == .file, existing.sha256 == hash {
+            // Another device already stored the same content under the new name.
+            try mirror.adopt(moved, as: existing, server: serverURL)
+            stateLock.withLock {
+                state.local[path] = LocalEntry(
+                    kind: .file, size: existing.sizeBytes, sha256: hash, materialization: .placeholder
+                )
+                if checkpoint.record(existing) { checkpointDirty = true }
+            }
+            return
+        }
+        if let existing, existing.kind != .file || existing.sha256 != baseline {
+            // Someone else's content is at the new name. Use a conflict name and retry.
+            let occupied = try stateLock.withLock { () -> Set<String> in
+                try forgetBeforeMoveLocked(path, isFolder: false)
+                return Set(state.remote.keys)
+            }
+            try mirror.setAside(moved, at: path, occupiedRemotePaths: occupied)
+            deliver(.rescan)
+            throw SyncError.changed(path)
+        }
+
+        let files = FileManager.default
+        let work = try files.url(
+            for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: mirror.root, create: true
+        )
+        defer { try? files.removeItem(at: work) }
+        let staged = work.appendingPathComponent("content")
+        try client.downloadWithProgress(
+            remotePath: moved.source, destLocalPath: staged.path,
+            observer: ProgressReporter(path: path, direction: .download, control: control, deliver: deliver)
+        )
+        guard try TailDriveFFI.hashFileSha256(localPath: staged.path) == hash else { throw SyncError.changed(path) }
+
+        if keepLocal {
+            try mirror.materialize(moved, from: staged, at: path)
+            stateLock.withLock {
+                state.local[path] = LocalEntry(kind: .file, size: origin.sizeBytes, sha256: hash)
+            }
+            return
+        }
+
+        let result: UploadResult
+        do {
+            // Replaces only the version from the snapshot, or creates the file if there was none.
+            result = try upload(staged, sha256: hash, to: path, ifMatch: existing?.etag, deliver: deliver)
+        } catch let error as FfiError {
+            guard case .Http(409, "ERR_CONFLICT", let message, _) = error else { throw error }
+            guard try remoteItem(path)?.etag != existing?.etag else { throw retryLater(message) }
+            // Another device wrote to the new path first. The next cycle moves the placeholder to a
+            // conflict name, or adopts the file if it has the same content.
+            deliver(.rescan)
+            throw SyncError.changed(path)
+        }
+        var item = result.item
+        stateLock.withLock {
+            state.didMutateRemote = true
+            state.quota = result.quota
+            state.remote[path] = item
+        }
+        if origin.syncMode == .onlineOnly, !origin.syncModeInherited, item.syncMode != .onlineOnly {
+            item = try client.setSyncMode(path: path, syncMode: .onlineOnly).item
+        }
+        // The old path may go only while the new one holds this content.
+        guard item.sha256 == hash else { throw SyncError.changed(path) }
+        try mirror.adopt(moved, as: item, server: serverURL)
+        try stateLock.withLock {
+            state.remote[path] = item
+            state.local[path] = LocalEntry(
+                kind: .file, size: item.sizeBytes, sha256: item.sha256, materialization: .placeholder
+            )
+            checkpoint.record(item)
+            checkpointDirty = true
+            try saveIfDirtyLocked(force: false)
+        }
+    }
+
     private func runFullDuplexTransferWave(
         uploads: [SyncAction],
         downloads: [SyncAction],
@@ -1422,7 +2007,8 @@ final class SyncWorker: @unchecked Sendable {
         for action in uploads {
             let path = action.path
             let blocked = stateLock.withLock {
-                !control.permits(path) || hasAncestor(path, in: state.unavailable)
+                !control.permits(path) || state.unavailable.contains(path)
+                    || hasAncestor(path, in: state.unavailable)
             }
             if blocked {
                 markUnavailable(path, in: state)
@@ -1495,6 +2081,8 @@ final class SyncWorker: @unchecked Sendable {
         state: SyncCycleState,
         deliver: @escaping (SyncUpdate) -> Void
     ) {
+        uploadsInFlight.enter()
+        defer { uploadsInFlight.leave() }
         var reservedGrowth: UInt64 = 0
         defer {
             if reservedGrowth > 0 {
@@ -1535,14 +2123,21 @@ final class SyncWorker: @unchecked Sendable {
             guard let (localEntry, current, etag) = prep else { return }
 
             let target = try mirror.destination(for: path)
-            try mirror.validate(target, expected: localEntry, path: path)
+            do {
+                try mirror.validate(target, expected: localEntry, path: path)
+            } catch SyncError.changed where FileManager.default.fileExists(atPath: target.path) {
+                // The path is not blocked, so the next scan may upload the new version at once.
+                markUnavailable(path, in: state)
+                deliver(.transfer(Transfer(
+                    path: path, progress: nil, bytesPerSecond: 0, state: .stillChanging, direction: .upload
+                )))
+                return
+            }
             if current == nil, try remoteItem(path) != nil { throw SyncError.changed(path) }
 
-            let observer = ProgressReporter(path: path, direction: .upload, control: control, deliver: deliver)
+            guard let hash = localEntry.sha256 else { throw SyncError.changed(path) }
             do {
-                let result = try client.uploadWithProgress(
-                    remotePath: path, localFilePath: target.path, ifMatch: etag, observer: observer
-                )
+                let result = try upload(target, sha256: hash, to: path, ifMatch: etag, deliver: deliver)
                 let (newQuota, recent) = try stateLock.withLock { () -> (QuotaInfo, [String]) in
                     if reservedGrowth > 0 {
                         state.reservedUploadGrowth = state.reservedUploadGrowth >= reservedGrowth
@@ -1562,10 +2157,15 @@ final class SyncWorker: @unchecked Sendable {
                 deliver(.finished(path))
                 deliver(.recent(recent))
             } catch let error as FfiError {
-                guard case .Http(409, "ERR_CONFLICT", _, _) = error else { throw error }
+                guard case .Http(409, "ERR_CONFLICT", let message, _) = error else { throw error }
                 let winner = try remoteItem(path)
-                // Another device is still uploading here, so there is nothing to compare yet.
-                if etag == nil ? winner == nil : winner?.etag == etag { throw error }
+                if etag == nil ? winner == nil : winner?.etag == etag { throw retryLater(message) }
+                // An earlier upload from this Mac that seemed cancelled. The next cycle replaces it.
+                if let winner, stateLock.withLock({ checkpoint.recordIfSent(winner) }) {
+                    stateLock.withLock { checkpointDirty = true }
+                    deliver(.rescan)
+                    throw SyncError.changed(path)
+                }
                 // Deleted, or the same content. The next cycle uploads or records it.
                 if winner == nil || winner?.sha256 == localEntry.sha256 {
                     deliver(.rescan)
@@ -1664,7 +2264,8 @@ final class SyncWorker: @unchecked Sendable {
             guard control.permits() else { return }
             let path = action.path
             let blocked = stateLock.withLock {
-                !control.permits(path) || hasDescendant(path, in: state.unavailable)
+                !control.permits(path) || state.unavailable.contains(path)
+                    || hasDescendant(path, in: state.unavailable)
             }
             if blocked {
                 markUnavailable(path, in: state)
@@ -1678,7 +2279,7 @@ final class SyncWorker: @unchecked Sendable {
                     try mirror.delete(target, expected: localEntry, path: path)
                     let recent = try stateLock.withLock { () -> [String] in
                         state.local.removeValue(forKey: path)
-                        if checkpoint.remove(path) { checkpointDirty = true }
+                        if checkpoint.remove(path, isFolder: localEntry.kind == .folder) { checkpointDirty = true }
                         try saveIfDirtyLocked(force: false)
                         return checkpoint.recent
                     }
@@ -1721,8 +2322,7 @@ final class SyncWorker: @unchecked Sendable {
                     guard let planned = stateLock.withLock({ state.remote[path] }) else {
                         throw SyncError.changed(path)
                     }
-                    let target = try mirror.destination(for: path)
-                    try mirror.validate(target, expected: nil, path: path)
+                    try mirror.validateAbsent(path)
                     var updatedQuota: QuotaInfo?
                     do {
                         let result = try client.deleteUnchanged(path: path, id: planned.id, etag: planned.etag)
@@ -1743,7 +2343,7 @@ final class SyncWorker: @unchecked Sendable {
                         state.didMutateRemote = true
                         if let updatedQuota { state.quota = updatedQuota }
                         state.remote.removeValue(forKey: path)
-                        if checkpoint.remove(path) { checkpointDirty = true }
+                        if checkpoint.remove(path, isFolder: planned.kind == .folder) { checkpointDirty = true }
                         try saveIfDirtyLocked(force: false)
                         return checkpoint.recent
                     }
@@ -1865,14 +2465,24 @@ final class SyncWorker: @unchecked Sendable {
         try mirror.install(staged, expected: expected, path: item.path)
     }
 
+    /// The server refused a write although the version there is the one from the snapshot. Usually
+    /// another device is still uploading to this path, so there is nothing to compare yet.
+    private func retryLater(_ message: String) -> FfiError {
+        .Http(status: 409, code: "ERR_CONFLICT", message: message, retryable: true)
+    }
+
+    /// Call before moving the item at `path` to a conflict name. After a crash, a path that is in
+    /// the checkpoint but not on disk looks like one the user deleted.
+    private func forgetBeforeMoveLocked(_ path: String, isFolder: Bool) throws {
+        if checkpoint.remove(path, isFolder: isFolder) { checkpointDirty = true }
+        try saveIfDirtyLocked(force: true)
+    }
+
     private func saveConflictLocked(
         path: String, local: LocalEntry, remote: [String: FileItem]
     ) throws {
         guard control.permits(path) else { throw FfiError.Cancelled }
-        // Forget the path before the move. After a crash, a path that is in the checkpoint but not
-        // on disk looks like one the user deleted.
-        if checkpoint.remove(path) { checkpointDirty = true }
-        try saveIfDirtyLocked(force: true)
+        try forgetBeforeMoveLocked(path, isFolder: local.kind == .folder)
         let sibling = try mirror.preserveConflict(
             path: path, expected: local, occupiedRemotePaths: Set(remote.keys)
         )

@@ -61,7 +61,7 @@ public final class PreviewCache: @unchecked Sendable {
         try files.moveItem(at: tempURL, to: target)
         try? files.setAttributes([.posixPermissions: 0o444], ofItemAtPath: target.path)
         touchAccessDate(target)
-        pruneIfNeededLocked()
+        pruneIfNeededLocked(keeping: dir)
         return target
     }
 
@@ -84,7 +84,7 @@ public final class PreviewCache: @unchecked Sendable {
         )
     }
 
-    private func pruneIfNeededLocked() {
+    private func pruneIfNeededLocked(keeping kept: URL) {
         let files = FileManager.default
         guard let dirs = try? files.contentsOfDirectory(
             at: root,
@@ -126,6 +126,7 @@ public final class PreviewCache: @unchecked Sendable {
         let target = maxBytes * 3 / 4
         for bucket in buckets {
             if total <= target { break }
+            if bucket.dir.lastPathComponent == kept.lastPathComponent { continue }
             if let children = try? files.contentsOfDirectory(at: bucket.dir, includingPropertiesForKeys: nil) {
                 for child in children {
                     try? files.setAttributes([.posixPermissions: 0o644], ofItemAtPath: child.path)
