@@ -95,10 +95,7 @@ impl Drop for OpeningBlock<'_> {
         {
             guard.inflight.remove(self.key);
         }
-        self.block.fail(BlockError::Io(
-            io::ErrorKind::Interrupted,
-            "download interrupted before first chunk".into(),
-        ));
+        self.block.fail(BlockError::Abandoned);
     }
 }
 
@@ -191,7 +188,7 @@ impl StreamEngine {
         let total_blocks = file_size.div_ceil(BLOCK_SIZE);
 
         let first_source = self
-            .acquire_block(&key_arc, first_block, file_size, true)
+            .acquire_block(&key_arc, first_block, file_size)
             .await?;
 
         let ahead = self.record_access(&key_arc, first_block);
@@ -338,35 +335,33 @@ impl StreamEngine {
         key: &Arc<str>,
         block: u64,
         file_size: u64,
-        eager_open: bool,
     ) -> Result<BlockSource, StorageError> {
         let bkey = BlockKey {
             key: key.clone(),
             block,
         };
-        let (inflight, is_owner) = {
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|_| StorageError::Io(io::Error::other("stream cache lock poisoned")))?;
-            if let Some(bytes) = guard.get_cached(&bkey) {
-                return Ok(BlockSource::Cached(bytes));
-            }
-            if let Some(existing) = guard.inflight.get(&bkey) {
-                (existing.clone(), false)
-            } else {
-                let fresh = Arc::new(InflightBlock::new());
-                guard.inflight.insert(bkey.clone(), fresh.clone());
-                (fresh, true)
+        let inflight = loop {
+            let joined = {
+                let mut guard = self.state.lock().map_err(|_| {
+                    StorageError::Io(io::Error::other("stream cache lock poisoned"))
+                })?;
+                if let Some(bytes) = guard.get_cached(&bkey) {
+                    return Ok(BlockSource::Cached(bytes));
+                }
+                let Some(existing) = guard.inflight.get(&bkey) else {
+                    let fresh = Arc::new(InflightBlock::new());
+                    guard.inflight.insert(bkey.clone(), fresh.clone());
+                    break fresh;
+                };
+                existing.clone()
+            };
+            match joined.wait_ready().await {
+                Ok(()) => return Ok(BlockSource::Inflight(joined)),
+                // Its owner disconnected. That is not this reader's failure, so read it again.
+                Err(_) if joined.abandoned() => {}
+                Err(err) => return Err(err),
             }
         };
-
-        if !is_owner {
-            if eager_open {
-                inflight.wait_ready().await?;
-            }
-            return Ok(BlockSource::Inflight(inflight));
-        }
 
         let range = block_range(block, file_size);
         let total_blocks = file_size.div_ceil(BLOCK_SIZE);
@@ -479,7 +474,7 @@ async fn poll_cursor(
 
         let source = cursor
             .engine
-            .acquire_block(&cursor.key, next_block, cursor.file_size, false)
+            .acquire_block(&cursor.key, next_block, cursor.file_size)
             .await?;
         let base = next_block * BLOCK_SIZE;
         let end = (cursor
@@ -636,10 +631,10 @@ mod tests {
         assert_eq!(backend.opens.load(Ordering::SeqCst), 1);
         drop(owner);
 
-        assert!(matches!(
-            futures_util::poll!(&mut waiter),
-            std::task::Poll::Ready(Err(StorageError::Io(_)))
-        ));
+        // The waiter takes over the read instead of failing with its owner.
+        let data = waiter.await.unwrap().try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(data.concat(), b"test");
+        assert_eq!(backend.opens.load(Ordering::SeqCst), 2);
         let data = read().await.unwrap().try_collect::<Vec<_>>().await.unwrap();
         assert_eq!(data.concat(), b"test");
         assert_eq!(backend.opens.load(Ordering::SeqCst), 2);

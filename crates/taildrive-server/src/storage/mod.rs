@@ -2,11 +2,13 @@ mod local;
 mod s3;
 
 use std::{
+    fs::TryLockError,
     io::{self, IoSlice, Read, Write},
     ops::Range,
     path::{Path, PathBuf},
     pin::Pin,
     sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -92,6 +94,7 @@ pub trait StorageBackend: Send + Sync + 'static {
 }
 
 pub(crate) struct Spool {
+    _lock: std::fs::File,
     dir: PathBuf,
     tasks: TaskTracker,
 }
@@ -102,8 +105,57 @@ pub(crate) struct StagedFile {
 }
 
 impl Spool {
-    pub(crate) fn new(dir: PathBuf, tasks: TaskTracker) -> Self {
-        Self { dir, tasks }
+    /// A previous server may still be finishing its responses, so this waits up to `lock_wait` for
+    /// it to exit.
+    pub(crate) async fn open(
+        data_dir: PathBuf,
+        tasks: TaskTracker,
+        lock_wait: Duration,
+    ) -> io::Result<Self> {
+        tokio::task::spawn_blocking(move || {
+            let dir = data_dir.join("tmp");
+            std::fs::create_dir_all(&dir)?;
+            // An overlapping startup must never remove another server's active writes.
+            let lock = std::fs::File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(data_dir.join("spool.lock"))?;
+            let deadline = Instant::now() + lock_wait;
+            while let Err(error) = lock.try_lock() {
+                match error {
+                    TryLockError::WouldBlock if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    TryLockError::WouldBlock => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "another TailDrive server is using this data directory",
+                        ));
+                    }
+                    TryLockError::Error(error) => return Err(error),
+                }
+            }
+            for entry in std::fs::read_dir(&dir)? {
+                let entry = entry?;
+                // NamedTempFile's default names. Committed parts live in blob
+                // storage and Reader has a separate resumable upload directory.
+                let name = entry.file_name();
+                let name = name.to_str().unwrap_or_default();
+                if let Some(suffix) = name.strip_prefix(".tmp")
+                    && suffix.len() == 6
+                    && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+                    && entry.file_type()?.is_file()
+                    && let Err(error) = std::fs::remove_file(entry.path())
+                {
+                    // It only costs disk space. Refusing to start would cost the whole drive.
+                    tracing::warn!(name, %error, "could not remove an abandoned upload");
+                }
+            }
+            Ok(Self { dir, tasks, _lock: lock })
+        })
+        .await?
     }
 
     pub(crate) async fn stage(

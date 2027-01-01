@@ -5,26 +5,27 @@ description: Run and maintain TailDrive's formal verification suite — TLA+/TLC
 
 # Formal Verification Skill: `taildrive`
 
-Synchronized to commit **`d0fc306`** (`d0fc3067f1fbb897b3580787b39c56fd4d7be2b2`).
+Synchronized to commit **`ced1187`** (`ced11870a8649455a22267108121cf9b62e81b97`).
 Manifest source of truth: `formal/manifest.json` (pinned `tla2tools.jar` SHA-256 `18e0d9caa517a6553ef50c7105191b1bfcfe5cc630bdbceefc087093e0520ce3`).
 
 ---
 
-## 1. Coverage Map (`sync_commit: d0fc306`)
+## 1. Coverage Map (`sync_commit: ced1187`)
 
 ### TLA+ Protocol & Concurrency Models (Gate G1)
 
 | Model | Spec & Configs | Covered Source Files | Covered Symbols | Canary (`BUG_MODE`) -> Expected Invariant |
 | --- | --- | --- | --- | --- |
-| `ReaderSyncProtocol` | `formal/tla/ReaderSyncProtocol.{tla,cfg,_Deep.cfg,_Canary.cfg}` | `docs/reader-sync/SYNC_SPEC.md`, `crates/taildrive-server/src/reader/wire.rs`, `crates/taildrive-server/src/reader/store.rs`, `crates/taildrive-server/src/reader/blobs.rs` | `wire::{same, decide, position_rejection, decide_position}`, `store::{push, apply, apply_position, apply_record, write_head, write_new, open_conflict, append_side, pull, resolve, register_book}`, `blobs::Blobs::put` | `skip_conflict_check` -> `NoSilentOverwrite` |
+| `ReaderSyncProtocol` | `formal/tla/ReaderSyncProtocol.{tla,cfg,_Deep.cfg,_Canary.cfg}` | `docs/reader-sync/SYNC_SPEC.md`, `crates/taildrive-server/src/reader/wire.rs`, `crates/taildrive-server/src/reader/store.rs`, `crates/taildrive-server/src/reader/blobs.rs`, `crates/taildrive-server/src/capacity.rs` | `wire::{same, decide, position_rejection, decide_position}`, `store::{push, apply, apply_position, apply_record, write_head, write_new, open_conflict, append_side, pull, resolve, register_book}`, `blobs::Blobs::{put, finish, finish_received, recover}`, `capacity::reserve_book` | `skip_conflict_check` -> `NoSilentOverwrite` |
 | `TailDriveSync3Way` | `formal/tla/TailDriveSync3Way.{tla,cfg,_Deep.cfg,_Canary.cfg,_CanaryDeleteRace.cfg,_CanaryCreateRace.cfg,_CanaryConflictOrder.cfg}` | `crates/taildrive-ffi/src/sync.rs`, Android `ThreeWaySyncPlanner.kt` and `OfflineSyncEngine.kt`, `clients/macos/Sources/TailDriveSyncKit/SyncWorker.swift`, `clients/macos/Sources/TailDriveSyncKit/LocalMirror.swift` | `plan_folder_sync`, `SyncEntry`, `SyncAction`, `ThreeWaySyncPlanner::plan`, `OfflineSyncEngine::{runFolderSyncPass, preserveLocalConflict}`, `SyncWorker::{sync, runFullDuplexTransferWave, executeUploadAction, runDeleteWave, saveConflictLocked}`, `Checkpoint`, `LocalMirror::{preserveConflict, delete, validate}` | `drop_keep_folder_guard` -> `NonEmptyFolderProtected`; `unconditional_delete_race`, `unconditional_create_race` -> `NoSilentEditLoss`; `conflict_move_before_baseline` -> `ConflictMoveIsNotADelete` |
-| `TailDriveQuotaStorage` | `formal/tla/TailDriveQuotaStorage.{tla,cfg,_Deep.cfg,_Canary.cfg}` | `crates/taildrive-server/src/drive.rs`, `crates/taildrive-server/src/db.rs`, `crates/taildrive-server/src/precondition.rs`, `crates/taildrive-server/src/storage/mod.rs` | `Drive::{put, reserve_file, reserve_part, init_upload, put_part, complete, commit_file, publish, abort, delete, open_file, collect_garbage}`, `Reserved::collect`, `BlobRollback`, `Precondition::check`, `db::{check_target, write_file, delete_tree, used_bytes, pending_bytes, record_part, remove_upload, enqueue_garbage, forget_garbage}`, `Spool::stage` | `skip_commit_quota_recheck` -> `QuotaNeverExceeded` |
+| `TailDriveQuotaStorage` | `formal/tla/TailDriveQuotaStorage.{tla,cfg,_Deep.cfg,_Canary.cfg}` | `crates/taildrive-server/src/{drive.rs,drive/sessions.rs,drive/reads.rs,drive/rollback.rs,capacity.rs}`, `crates/taildrive-server/src/{db.rs,db/upload_quota.rs}`, `crates/taildrive-server/src/precondition.rs`, `crates/taildrive-server/src/storage/mod.rs` | `Drive::{put, reserve_file, reserve_part, init_upload, expire_idle, made_room, put_part, complete, commit_file, publish, abort, delete, open_file, open_pinned, collect_garbage}`, `Reserved::collect`, `BlobRollback`, `Precondition::check`, `db::{check_target, write_file, delete_tree, used_bytes, pending_bytes, release_quota_on_conflict, upload_reserved, record_part, remove_upload, finish_upload, enqueue_garbage, forget_garbage}`, `Spool::{open, stage}`, `Reads::defer_if_reading` | `skip_commit_quota_recheck` -> `QuotaNeverExceeded` |
 
 ### Interpreting the models
 
 - Run `./td test offline-sync` to exercise the shared planner cases in Rust, Kotlin and Swift. A valid 64-digit hex digest identifies one content value regardless of letter case. The sync model compares content values and sequential planner actions. Swift executes independent transfers in waves after folder creation and before bottom-up deletes. The model does not exhaustively schedule worker threads, hydration or thumbnail activity.
 - The sync model lets another client edit, create, delete or replace a path between the snapshot and the conditional upload or delete. An upload can also be refused because another one to the same path is in progress. The client can stop during a sync, including between the two steps of a conflict move. Each of these uses one of the `MaxEdits`. Keep `MaxEdits = 2`: with 3, `NoSilentEditLoss` also reports a user who deletes the folder that holds a conflict copy, because the ghost set does not track deliberate deletes of copies.
-- The quota model serializes metadata and reservation mutations. The implementation uses the write side of an RwLock for mutations and permits concurrent read-side opens. Part assembly debits the same disk reservation as streaming writes. The model abstracts away buffers, stream caches and the order of independent garbage deletions.
+- The quota model serializes metadata and reservation mutations. The implementation uses the write side of an RwLock for mutations and permits concurrent read-side opens. Part assembly debits the same disk reservation as streaming writes. A completion conflict releases the quota claim and retains the verified parts. Every later attempt reserves its growth again. A selected response pins an immutable object until close or cancellation. Recovery drops staging files and moves outstanding publication intents into garbage. The model abstracts away buffers, stream caches and the order of independent garbage deletions.
+- Every `init_upload` opens its own session, because nothing tells two devices apart. Sessions of one path share one quota claim, and the first to complete ends the others, so an older client without `If-Match` cannot silently replace a file it never saw. `init_upload` may also end an idle session at the same path, and `expire_idle` ends sessions after a day. `abort` ends a session at any time, even while a part or completion is running, and that request rolls back when it commits. The quota model omits both time limits and treats all three as the same step, without the lock that the idle checks also need. A write that finds the disk too full ends expired sessions, collects their garbage and tries once more, which is a sequence of steps the model already allows.
 - Reader live-payload validation precedes the SQLite transaction. Resolution identity includes the conflict ID. The replay and conflict harness tests cover these wire details. The model treats the request as one abstract identity. The core streaming hash now uses ring, with digest equivalence checked in the property harness.
 
 ### Rust Code-Level Formal Harnesses (Gate G2)
@@ -33,8 +34,8 @@ Manifest source of truth: `formal/manifest.json` (pinned `tla2tools.jar` SHA-256
 | --- | --- | --- |
 | `crates/taildrive-core/tests/formal_properties.rs` | `crates/taildrive-core/src/path.rs`, `crates/taildrive-core/src/hash.rs` | Path canonicalization (NFC/NFD equivalence, traversal/control-char rejection, conflict-path round-trip bounds) and SHA-256 determinism. |
 | `crates/taildrive-ffi/tests/formal_sync_3way.rs` | `crates/taildrive-ffi/src/sync.rs` | Stateful refinement & property tests of `plan_folder_sync` across randomized nested trees, deletes, kind conflicts, and convergence, plus another device winning the race against one planned upload or delete. |
-| `crates/taildrive-server/tests/formal_reader_sync.rs` | `crates/taildrive-server/src/reader/{wire.rs,store.rs,blobs.rs}` | Exhaustive §6 merge matrix, word-id fixture, idempotency, crash-before-commit rollback, register rules 1–3, and `disk_full` isolation against real SQLite `reader.db`. |
-| `crates/taildrive-server/tests/formal_drive_quota.rs` | `crates/taildrive-server/src/{drive.rs,db.rs,precondition.rs,storage/mod.rs}` | Concurrent `put`, resumable uploads, `delete`, `open_file`, `If-Match` / `If-None-Match` races, `BlobRollback`, disk-floor, and GC invariants against real `Drive` + SQLite `taildrive.db`. |
+| `crates/taildrive-server/tests/formal_reader_sync.rs` | `crates/taildrive-server/src/reader/{wire.rs,store.rs,blobs.rs}`, `crates/taildrive-server/src/capacity.rs` | Exhaustive §6 merge matrix, word-id fixture, idempotency, crash-before-commit rollback, register rules 1–3, and `disk_full` isolation against real SQLite `reader.db`. |
+| `crates/taildrive-server/tests/formal_drive_quota.rs` | `crates/taildrive-server/src/{drive.rs,drive/sessions.rs,drive/reads.rs,drive/rollback.rs,capacity.rs,db.rs,db/upload_quota.rs,precondition.rs,storage/mod.rs}` | Concurrent `put`, resumable uploads, `delete`, `open_file`, `If-Match` / `If-None-Match` races, `BlobRollback`, disk-floor, and GC invariants against real `Drive` + SQLite `taildrive.db`. |
 
 ---
 
@@ -99,6 +100,7 @@ rm -rf "$META"
 - **`IdenticalContentNeverConflicts`**: Pushing content canonically equal to head or an open side is always a `noop`; every open conflict retains at least two canonically distinct sides. *Prevents:* redundant "2 versions" conflicts when two devices make identical edits or deletes.
 - **`NoSilentOverwrite`**: Every concurrent divergent edit (`baseVersion < head.version`) stays visible as either `head` or a side in `conflict_sides` until explicitly fast-forwarded or resolved. *Prevents:* silent loss of offline annotations.
 - **`BookRegisterDeterministic`**: `register_book` Rules 1 (`existing`), 2 (`attached` on matching `(format, docId)`), and 3 (`created`) execute atomically and never merge distinct formats. *Prevents:* split highlight histories after re-saving a PDF or cross-format corruption.
+- **`BookCapacitySafe`** models two different digests competing for one remaining unit of book quota. Admission counts outstanding reservations. The SQLite commit converts a reservation into committed usage. A local rename before that commit remains pending. Startup rechecks the digest and quota before retrying the commit. Drive and Reader share disk reservations while their logical quotas remain independent.
 - **`DiskFullNeverBlocksRecords`**: Free-disk floor enforcement (`507 disk_full`) gates only book blob uploads (`Blobs::put`); record pushes, positions, resolves, and registers continue unimpeded. *Prevents:* note/highlight sync outages when large book uploads pause near the disk floor.
 
 ### `TailDriveSync3Way`
@@ -113,8 +115,8 @@ rm -rf "$META"
 - **`QuotaNeverExceeded`**: Committed live bytes (`usage.used_bytes`) never exceed `quota_limit`, even under concurrent overwrite-vs-delete-vs-upload interleavings. *Prevents:* quota overruns bypassing initial admission checks.
 - **`UsageMatchesLiveFiles`**: SQLite trigger-maintained `usage.used_bytes` always equals `SUM(files.size_bytes)`. *Prevents:* permanent quota accounting drift.
 - **`DiskFloorRespected`**: Actual free disk (counting both published blobs and staged spool files) never dips below `free_floor_bytes`. *Prevents:* disk exhaustion breaking macOS or SQLite WAL durability.
-- **`NoDanglingLiveBlob` & `NoOrphanedBlob`**: Every live file and live upload part references a present non-garbage blob (`open_file` never sees a deleted blob), and every stored blob is accounted for by a live file, live part, active `BlobRollback`, or `garbage`. *Prevents:* broken downloads (`404`/`500`) and silent disk leaks.
-- **`GarbageEventuallyReclaimed` (liveness)**: Under weak fairness of `CollectGarbage` and `BlobRollback`, every retired/rolled-back blob in `garbage` is eventually deleted from storage and removed from SQLite. *Prevents:* unbounded retired-blob accumulation starving disk headroom.
+- **`NoDanglingLiveBlob` & `NoOrphanedBlob`**: Every live file and live upload part references a present non-garbage blob (`open_file` never sees a deleted blob), and every stored blob is accounted for by a live file, live part, durable `BlobRollback` intent, or `garbage`. *Prevents:* broken downloads (`404`/`500`) and silent disk leaks.
+- **`GarbageEventuallyReclaimed` (liveness)**: Under weak fairness of `CollectGarbage`, `BlobRollback` and `CloseResponse`, every retired/rolled-back blob in `garbage` is eventually deleted from storage and removed from SQLite. *Prevents:* unbounded retired-blob accumulation starving disk headroom.
 
 ---
 
@@ -138,9 +140,8 @@ When TLC or a Rust formal harness fails:
 3. **Classify the root cause**:
    - **Real product bug**: the counterexample trace is reproducible in the actual Rust/Swift code (for example, an unguarded TOCTOU window, a missing commit-time re-check, or an unconditional `DELETE` racing with a concurrent edit). Fix the product code and add a regression test in the matching G2 harness.
    - **Spec drift**: the product code intentionally changed its contract or atomic boundary since `sync_commit` (check `./scripts/check-formal-drift.sh`), so the TLA+ model no longer matches the real implementation.
-4. **Known real-code edge cases audited at `d0fc306`** (do not mask these in models):
+4. **Known real-code edge cases audited at `ced1187`** (do not mask these in models):
    - Requests without a precondition still overwrite or delete whatever is at the path: older app versions, and deletes a user confirms in an app. Sync writes are conditional, and the `unconditional_delete_race` and `unconditional_create_race` canaries show what happens without that.
-   - `reader/blobs.rs:245-274`: `Blobs::put` locks only per-SHA and checks `free_bytes` / `reader_book_quota_bytes` without global in-flight reservations or a commit-time re-check in `finish()`, so two concurrent uploads of distinct SHAs can both pass admission and exceed the optional book quota or dip below `free_floor_bytes`.
    - `reader/store.rs:673-677`: Fast-forwarding `head` while a conflict is open leaves `conflict_sides` unchanged, so the new `head` is absent from `conflict.sides` while the superseded head remains in side 0 (clients resolving conflicts must inspect `envelope.payload` alongside `conflict.sides`).
 
 ---

@@ -290,6 +290,8 @@ struct DbAudit {
     active_part_keys: BTreeSet<String>,
     active_upload_ids: Vec<String>,
     garbage_keys: BTreeSet<String>,
+    publishing: usize,
+    conflicted_uploads: usize,
 }
 
 fn read_db_audit(db_path: &Path) -> DbAudit {
@@ -344,6 +346,12 @@ fn read_db_audit(db_path: &Path) -> DbAudit {
         active_part_keys,
         active_upload_ids,
         garbage_keys,
+        publishing: conn
+            .query_row("SELECT COUNT(*) FROM publishing", [], |r| r.get(0))
+            .unwrap(),
+        conflicted_uploads: conn
+            .query_row("SELECT COUNT(*) FROM conflicted_uploads", [], |r| r.get(0))
+            .unwrap(),
     }
 }
 
@@ -486,6 +494,12 @@ fn verify_drive_invariants(
                 "expected no active uploads after drain, found uploads={:?} parts={:?}",
                 snap.db.active_upload_ids, snap.db.active_part_keys
             ));
+        }
+        if snap.db.publishing != 0 {
+            return Err("uncommitted publication intents after drain".to_owned());
+        }
+        if snap.db.conflicted_uploads != 0 {
+            return Err("orphaned session conflict markers after drain".to_owned());
         }
         if !snap.db.garbage_keys.is_empty() {
             return Err(format!(
@@ -753,15 +767,21 @@ async fn drive_stateful_interleaved_phases_and_concurrent_waves() {
                     match client.init_upload(&req).await {
                         Ok(init) => {
                             stats.resumable_init_ok += 1;
-                            // Test idempotent re-init returns exact same upload_id
-                            let again = client.init_upload(&req).await.expect("idempotent re-init");
-                            assert_eq!(again, init);
-                            if !pending_uploads.iter().any(|u| u.id == init.upload_id) {
+                            // Another device gets its own session, within the same quota claim.
+                            let other = client.init_upload(&req).await.expect("second session");
+                            assert_ne!(other.upload_id, init.upload_id);
+                            let other_data = rng.payload(size);
+                            let other_sha = sha256_hex(&other_data);
+                            for (id, data, sha256) in [
+                                (init.upload_id, data, sha),
+                                (other.upload_id, other_data, other_sha),
+                            ] {
+                                assert!(!pending_uploads.iter().any(|u| u.id == id));
                                 pending_uploads.push(PendingUpload {
-                                    id: init.upload_id,
+                                    id,
                                     path: parse_path(path).unwrap().to_string(),
                                     data,
-                                    sha256: sha,
+                                    sha256,
                                     part_uploaded: false,
                                 });
                             }
@@ -1548,6 +1568,8 @@ fn canary_drive_invariant_oracle_catches_violations() {
             active_part_keys: BTreeSet::new(),
             active_upload_ids: vec![],
             garbage_keys: BTreeSet::new(),
+            publishing: 0,
+            conflicted_uploads: 0,
         },
     };
 
@@ -1584,4 +1606,13 @@ fn canary_drive_invariant_oracle_catches_violations() {
     let mut bad6 = good.clone();
     bad6.tmp_files_on_disk.push(PathBuf::from("/tmp/leaked"));
     assert!(verify_drive_invariants(&bad6, true).is_err());
+
+    // Canary 7: an intent left behind could retire live data on restart.
+    let mut bad7 = good.clone();
+    bad7.db.publishing = 1;
+    assert!(verify_drive_invariants(&bad7, true).is_err());
+
+    let mut bad8 = good.clone();
+    bad8.db.conflicted_uploads = 1;
+    assert!(verify_drive_invariants(&bad8, true).is_err());
 }

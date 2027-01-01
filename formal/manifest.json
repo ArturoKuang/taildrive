@@ -1,6 +1,6 @@
 {
   "repo": "ArturoKuang/taildrive",
-  "sync_commit": "d0fc3067f1fbb897b3580787b39c56fd4d7be2b2",
+  "sync_commit": "ced11870a8649455a22267108121cf9b62e81b97",
   "tla2tools_sha256": "18e0d9caa517a6553ef50c7105191b1bfcfe5cc630bdbceefc087093e0520ce3",
   "models": [
     {
@@ -14,7 +14,8 @@
         "docs/reader-sync/SYNC_SPEC.md",
         "crates/taildrive-server/src/reader/wire.rs",
         "crates/taildrive-server/src/reader/store.rs",
-        "crates/taildrive-server/src/reader/blobs.rs"
+        "crates/taildrive-server/src/reader/blobs.rs",
+        "crates/taildrive-server/src/capacity.rs"
       ],
       "covered_symbols": [
         "wire::same",
@@ -32,7 +33,10 @@
         "store::pull",
         "store::resolve",
         "store::register_book",
-        "blobs::Blobs::put"
+        "blobs::Blobs::put",
+        "blobs::Blobs::finish",
+        "blobs::Blobs::recover",
+        "capacity::reserve_book"
       ],
       "properties": [
         {
@@ -74,6 +78,11 @@
           "name": "DiskFullNeverBlocksRecords",
           "summary": "When free disk falls below TailDrive's free-disk floor, book blob uploads fail with HTTP 507 disk_full while record pushes, positions, conflict resolutions, and book registrations continue unimpeded.",
           "harm": "Highlights, notes, and vocabulary stop syncing just because the Mac mini's disk is near its floor for large PDF/EPUB blobs."
+        },
+        {
+          "name": "BookCapacitySafe",
+          "summary": "Committed and in-flight book uploads fit within the configured book quota, with each digest charged once.",
+          "harm": "Concurrent uploads each claim the same free capacity."
         },
         {
           "name": "SeqNeverDecreases",
@@ -214,7 +223,12 @@
       "canary_expected_invariant": "QuotaNeverExceeded",
       "covered_files": [
         "crates/taildrive-server/src/drive.rs",
+        "crates/taildrive-server/src/drive/sessions.rs",
+        "crates/taildrive-server/src/drive/reads.rs",
+        "crates/taildrive-server/src/drive/rollback.rs",
+        "crates/taildrive-server/src/capacity.rs",
         "crates/taildrive-server/src/db.rs",
+        "crates/taildrive-server/src/db/upload_quota.rs",
         "crates/taildrive-server/src/precondition.rs",
         "crates/taildrive-server/src/storage/mod.rs"
       ],
@@ -223,6 +237,8 @@
         "Drive::reserve_file",
         "Drive::reserve_part",
         "Drive::init_upload",
+        "Drive::expire_idle",
+        "Drive::made_room",
         "Drive::put_part",
         "Drive::complete",
         "Drive::commit_file",
@@ -230,6 +246,9 @@
         "Drive::abort",
         "Drive::delete",
         "Drive::open_file",
+        "Drive::open_pinned",
+        "Reads::defer_if_reading",
+        "Spool::open",
         "Drive::collect_garbage",
         "Reserved::collect",
         "BlobRollback",
@@ -239,8 +258,11 @@
         "db::delete_tree",
         "db::used_bytes",
         "db::pending_bytes",
+        "db::release_quota_on_conflict",
+        "db::upload_reserved",
         "db::record_part",
         "db::remove_upload",
+        "db::finish_upload",
         "db::enqueue_garbage",
         "db::forget_garbage",
         "Spool::stage"
@@ -268,17 +290,17 @@
         },
         {
           "name": "NoDanglingLiveBlob",
-          "summary": "Every live file and every recorded resumable upload part points to a present blob of exact matching size in storage that is not in garbage; open_file never reads a deleted or retired blob.",
+          "summary": "Every live file and every recorded resumable upload part points to a present blob of exact matching size in storage that is not in garbage. A response can finish reading a retired object until its last lease closes.",
           "harm": "404/500 download failures or corrupted resumable upload reassembly when GC races with open_file or complete."
         },
         {
           "name": "NoOrphanedBlob",
-          "summary": "Every blob occupying storage is accounted for by a live file, a live upload part, an active publish/BlobRollback guard, or the SQLite garbage queue.",
+          "summary": "Every blob occupying storage is accounted for by a live file, a live upload part, a durable publication intent, or the SQLite garbage queue.",
           "harm": "Silent disk leaks from failed commits, aborted uploads, or rolled-back If-Match conflicts."
         },
         {
           "name": "GarbageEventuallyReclaimed",
-          "summary": "Temporal liveness property proving that under weak fairness of CollectGarbage and BlobRollback, every retired or rolled-back blob in garbage is eventually deleted from storage and forgotten from SQLite.",
+          "summary": "Temporal liveness property proving that under weak fairness of CollectGarbage, BlobRollback and response closure, every retired or rolled-back blob in garbage is eventually deleted from storage and forgotten from SQLite.",
           "harm": "Retired blobs accumulating forever and starving free disk space below the floor."
         }
       ],
@@ -286,6 +308,7 @@
         "standard": {
           "Paths": 2,
           "Workers": 2,
+          "Sessions": 2,
           "Sizes": [2, 3],
           "QuotaLimit": 4,
           "DiskTotal": 12,
@@ -295,6 +318,7 @@
         "deep": {
           "Paths": 2,
           "Workers": 2,
+          "Sessions": 2,
           "Sizes": [1, 2, 3],
           "QuotaLimit": 4,
           "DiskTotal": 10,
@@ -338,14 +362,20 @@
       "covered_files": [
         "crates/taildrive-server/src/reader/wire.rs",
         "crates/taildrive-server/src/reader/store.rs",
-        "crates/taildrive-server/src/reader/blobs.rs"
+        "crates/taildrive-server/src/reader/blobs.rs",
+        "crates/taildrive-server/src/capacity.rs"
       ]
     },
     {
       "path": "crates/taildrive-server/tests/formal_drive_quota.rs",
       "covered_files": [
         "crates/taildrive-server/src/drive.rs",
+        "crates/taildrive-server/src/drive/sessions.rs",
+        "crates/taildrive-server/src/drive/reads.rs",
+        "crates/taildrive-server/src/drive/rollback.rs",
+        "crates/taildrive-server/src/capacity.rs",
         "crates/taildrive-server/src/db.rs",
+        "crates/taildrive-server/src/db/upload_quota.rs",
         "crates/taildrive-server/src/precondition.rs",
         "crates/taildrive-server/src/storage/mod.rs"
       ]

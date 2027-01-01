@@ -23,6 +23,11 @@ Zero app or client changes required:
 ./deploy/switch-storage-root.sh --target /Volumes/TailDriveSSD --quota-gb 1000 --dry-run
 ./deploy/switch-storage-root.sh --target /Volumes/TailDriveSSD --quota-gb 1000
 ```
+The script copies the folders in Garage's current configuration. It stops both services, waits until their processes are gone, and stops if anything about them or the target is unclear. Services that were off stay off.
+
+- If a step fails before Garage starts on the new storage, the script goes back to the old settings. Run it again with the same target to replace the unfinished copy.
+- If a step fails after that, the new storage stays configured, because Garage may have written to it. The script prints where the previous settings are.
+- It never changes or removes the old storage. Delete that yourself once the new one works.
 
 ## 4. Scale Horizontally to Machine #2 / #3 Over Tailscale
 1. Install `garage` on the new machine and configure it from `deploy/garage-multinode.toml.example` using the shared `rpc_secret` from `~/.taildrive/garage/config.toml` and each machine's Tailscale `100.x` IP (`rpc_bind_addr` / `rpc_public_addr`).

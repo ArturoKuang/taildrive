@@ -45,12 +45,18 @@ fn write_canonical(value: &Value, out: &mut Vec<u8>) {
 pub(crate) fn json_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => {
-            if let (Some(x), Some(y)) = (x.as_i64(), y.as_i64()) {
-                x == y
-            } else if let (Some(x), Some(y)) = (x.as_u64(), y.as_u64()) {
+            // Preserve all 64 integer bits when comparing against a JSON float.
+            // Casting the integer to f64 would round adjacent values above 2^53.
+            let exact_integer = |n: &serde_json::Number| {
+                n.as_i128().or_else(|| {
+                    let value = n.as_f64()?;
+                    (value.fract() == 0.0).then_some(value as i128)
+                })
+            };
+            if x.is_f64() == y.is_f64() {
                 x == y
             } else {
-                x.as_f64() == y.as_f64()
+                exact_integer(x) == exact_integer(y)
             }
         }
         (Value::Array(x), Value::Array(y)) => {
@@ -280,6 +286,9 @@ mod tests {
     fn canonical_equality_ignores_order_and_number_format() {
         assert!(payload_equal(Some(r#"{"a":1,"b":[1.0,2]}"#), Some(r#"{ "b": [1, 2.0], "a": 1.0 }"#)));
         assert!(!payload_equal(Some(r#"{"a":1,"extras":{"x":1}}"#), Some(r#"{"a":1,"extras":{}}"#)));
+        assert!(json_equal(&json!(-1.0), &json!(-1)));
+        assert!(!json_equal(&json!(1.5), &json!(1)));
+        assert!(!json_equal(&json!(u64::MAX), &json!(18_446_744_073_709_551_616.0)));
         assert!(payload_equal(None, None));
         assert!(!payload_equal(Some(A), None));
         assert_eq!(

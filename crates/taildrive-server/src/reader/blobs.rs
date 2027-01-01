@@ -3,10 +3,10 @@
 //! resume by offset, and are SHA-256 verified before they are published.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::Read,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
 
@@ -25,6 +25,7 @@ use super::{
     store::{self, Store},
 };
 use crate::{
+    capacity::{Reservation, Reservations, Reserved, reserve_book},
     content,
     storage::{StorageBackend, free_on_disk},
 };
@@ -42,6 +43,7 @@ pub(crate) struct Blobs {
     floor: u64,
     /// Book-store quota, separate from TailDrive's files quota. `None` = no cap (the default).
     quota: Option<u64>,
+    reservations: Reservations,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -54,13 +56,14 @@ fn etag(sha: &str) -> String {
 }
 
 impl Blobs {
-    pub(crate) fn new(storage: Arc<dyn StorageBackend>, data_dir: PathBuf, floor: u64, quota: Option<u64>) -> Self {
+    pub(crate) fn new(storage: Arc<dyn StorageBackend>, data_dir: PathBuf, floor: u64, quota: Option<u64>, reservations: Reservations) -> Self {
         Self {
             storage,
             uploads_dir: data_dir.join("reader").join("uploads"),
             data_dir,
             floor,
             quota,
+            reservations,
             locks: Mutex::new(HashMap::new()),
         }
     }
@@ -86,25 +89,46 @@ impl Blobs {
         })
     }
 
+    async fn check_capacity(&self, store: &Store, reserved: &Reserved, total: u64, remaining: u64) -> SyncResult<()> {
+        // The free-disk floor gates book uploads only, so a full Mac mini pauses books while
+        // highlights, notes and words keep syncing. 507 disk_full lets clients show that state.
+        let free = self.free_bytes().await?;
+        if self.floor.checked_add(reserved.disk).and_then(|n| n.checked_add(remaining)).is_none_or(|n| n > free) {
+            return Err(SyncError::new(
+                StatusCode::INSUFFICIENT_STORAGE,
+                "disk_full",
+                "the server is below its free-disk floor; book uploads are paused, records still sync",
+            ));
+        }
+        self.check_quota(store, reserved.books, total).await
+    }
+
+    async fn check_quota(&self, store: &Store, pending: u64, total: u64) -> SyncResult<()> {
+        if let Some(quota) = self.quota {
+            let used = store.run(|conn, _| Ok(store::blob_bytes_total(conn)?)).await?;
+            if used.checked_add(pending).and_then(|n| n.checked_add(total)).is_none_or(|n| n > quota) {
+                return Err(SyncError::new(StatusCode::INSUFFICIENT_STORAGE, "quota_exceeded", "the book store quota is full"));
+            }
+        }
+        Ok(())
+    }
+
     /// Startup (§8.4): a full-size `.part` whose hash matches is finished, a mismatching one is
     /// deleted, uploads older than 7 days are dropped, and orphan `.part` files are removed.
     pub(crate) async fn recover(&self, store: &Store) -> SyncResult<()> {
         fs::create_dir_all(&self.uploads_dir).await?;
         let uploads = store.run(|conn, _| Ok(store::uploads(conn)?)).await?;
         let now = store.clock.now().unix_timestamp();
-        let mut known = Vec::new();
+        let mut known = HashSet::new();
         for (sha, total, started_at) in uploads {
-            let len = fs::metadata(self.part(&sha)).await.map(|m| m.len()).ok();
             let stale = now - started_at > STALE_UPLOAD.as_secs() as i64;
-            match len {
-                Some(len) if len == total && !stale => {
-                    if self.finish(store, &sha, total).await.is_err() {
-                        tracing::warn!(%sha, "discarded a complete upload whose hash did not match");
-                    }
-                }
-                Some(_) if !stale => known.push(format!("{sha}.part")),
-                _ => self.discard(store, &sha).await?,
+            // One damaged upload must not keep the others, or the server, from starting.
+            if let Err(error) = self.recover_upload(store, &sha, total, stale).await {
+                tracing::warn!(%sha, code = error.code, "could not finish Reader upload during recovery");
             }
+            // The next start tries again, so what is left of it is not an orphan. A finished or
+            // discarded upload has no part.
+            known.insert(format!("{sha}.part"));
         }
         let mut dir = fs::read_dir(&self.uploads_dir).await?;
         while let Some(entry) = dir.next_entry().await? {
@@ -114,6 +138,34 @@ impl Blobs {
             }
         }
         Ok(())
+    }
+
+    async fn recover_upload(&self, store: &Store, sha: &str, total: u64, stale: bool) -> SyncResult<()> {
+        // Older servers could commit the blob and leave the upload row.
+        // Never move a committed object back into staging.
+        let lookup = sha.to_owned();
+        if store.run(move |conn, _| Ok(store::blob_size(conn, &lookup)?)).await?.is_some() {
+            return self.discard(store, sha).await;
+        }
+        // Local publication renames the part before the SQLite commit.
+        // Restore an interrupted rename to the normal hash and quota checks.
+        let part = self.part(sha);
+        if let Some(object) = self.storage.local_blob_path(&object_key(sha))
+            && !fs::try_exists(&part).await?
+            && fs::try_exists(&object).await?
+            && fs::symlink_metadata(&object).await?.is_file()
+        {
+            fs::rename(object, &part).await?;
+        }
+        if stale {
+            return self.discard(store, sha).await;
+        }
+        match fs::metadata(part).await {
+            Ok(meta) if meta.len() == total => self.finish(store, sha, total, None).await,
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.discard(store, sha).await,
+            Err(error) => Err(error.into()),
+        }
     }
 
     async fn discard(&self, store: &Store, sha: &str) -> SyncResult<()> {
@@ -127,7 +179,7 @@ impl Blobs {
     }
 
     /// Hash the complete `.part`; publish it under its content key on a match.
-    async fn finish(&self, store: &Store, sha: &str, total: u64) -> SyncResult<()> {
+    async fn finish(&self, store: &Store, sha: &str, total: u64, reservation: Option<Arc<Reservation>>) -> SyncResult<()> {
         let path = self.part(sha);
         let hash_path = path.clone();
         let actual = spawn_blocking(move || -> std::io::Result<String> {
@@ -153,19 +205,87 @@ impl Blobs {
                 "upload discarded: content does not match its SHA-256",
             ));
         }
+        // Recheck after staging and hashing. Recovery runs exclusively before
+        // serving requests, and must respect a quota lowered since the crash.
+        if reservation.is_some() {
+            let mut slots = self.reservations.write().await;
+            let reserved = Reserved::collect(&mut slots, reservation.as_ref());
+            self.check_capacity(store, &reserved, total, 0).await?;
+        } else {
+            self.check_quota(store, 0, total).await?;
+        }
         let key = object_key(sha);
         self.storage.publish(&key, &path).await?;
-        // local-fs renames the file away; other backends copy it, so drop the spool copy.
-        let _ = fs::remove_file(&path).await;
         let sha = sha.to_owned();
+        // Make the transition from pending to committed visible atomically
+        // to admission checks. Never hold this lock during a body or publish.
+        let slots = self.reservations.clone().write_owned().await;
         store
-            .run(move |conn, store| Ok(store::insert_blob(conn, &sha, total, &key, store.clock.now())?))
-            .await
+            .run(move |conn, store| {
+                // Store::run may outlive a disconnected request.
+                let _slots = slots;
+                let _reservation = reservation;
+                let tx = conn.transaction()?;
+                store::insert_blob(&tx, &sha, total, &key, store.clock.now())?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await?;
+        // Only drop a copied spool file after the metadata is durable.
+        if let Err(error) = fs::remove_file(&path).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%error, "could not remove published Reader staging file");
+        }
+        Ok(())
+    }
+
+    /// A client that hung up during the final hash leaves a complete `.part`. No range can start at
+    /// its end, so the client cannot resume it. Finish it here instead.
+    async fn finish_received(&self, store: &Store, sha: &str) -> SyncResult<Option<u64>> {
+        let key = sha.to_owned();
+        let total = store.run(move |conn, _| Ok(store::upload_total(conn, &key)?)).await?;
+        let Some(total) = total.filter(|total| *total > 0) else {
+            return Ok(None);
+        };
+        if self.part_len(sha).await != total {
+            return Ok(None);
+        }
+        // The upload that received the last byte may still be finishing the book.
+        let _guard = self.lock(sha).lock_owned().await;
+        let key = sha.to_owned();
+        if let Some(size) = store.run(move |conn, _| Ok(store::blob_size(conn, &key)?)).await? {
+            return Ok(Some(size));
+        }
+        // An upload may have restarted before the lock was taken.
+        if self.part_len(sha).await != total {
+            return Ok(None);
+        }
+        // The bytes are already on disk, so only the quota has to admit them.
+        let reservation = {
+            let mut slots = self.reservations.write().await;
+            let reserved = Reserved::collect(&mut slots, None);
+            self.check_quota(store, reserved.books, total).await.map(|()| reserve_book(&mut slots, total, 0))
+        };
+        let finished = match reservation {
+            Ok(reservation) => self.finish(store, sha, total, Some(reservation)).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = finished {
+            tracing::warn!(%sha, code = error.code, "could not finish a fully received book");
+            return Ok(None);
+        }
+        Ok(Some(total))
     }
 
     pub(crate) async fn head(&self, store: &Store, sha: String) -> SyncResult<Response> {
         let lookup = sha.clone();
-        match store.run(move |conn, _| Ok(store::blob_size(conn, &lookup)?)).await? {
+        let stored = store.run(move |conn, _| Ok(store::blob_size(conn, &lookup)?)).await?;
+        let size = match stored {
+            None => self.finish_received(store, &sha).await?,
+            size => size,
+        };
+        match size {
             Some(size) => Ok((
                 StatusCode::OK,
                 [
@@ -216,6 +336,10 @@ impl Blobs {
     }
 
     pub(crate) async fn put(&self, store: &Store, sha: String, headers: &HeaderMap, body: Body) -> SyncResult<Response> {
+        let lock = self.lock(&sha);
+        let Ok(_guard) = lock.try_lock_owned() else {
+            return Err(offset_mismatch("another upload of this blob is in progress", self.part_len(&sha).await));
+        };
         let lookup = sha.clone();
         if let Some(size) = store.run(move |conn, _| Ok(store::blob_size(conn, &lookup)?)).await? {
             // Duplicate upload: the content is already stored once. The body is never read.
@@ -242,36 +366,22 @@ impl Blobs {
         if total > MAX_BLOB_BYTES {
             return Err(SyncError::too_large("books are limited to 4 GiB"));
         }
-        let lock = self.lock(&sha);
-        let Ok(_guard) = lock.try_lock_owned() else {
-            return Err(offset_mismatch("another upload of this blob is in progress", self.part_len(&sha).await));
-        };
         let key = sha.clone();
         let known_total = store.run(move |conn, _| Ok(store::upload_total(conn, &key)?)).await?;
-        let mut offset = if known_total == Some(total) { self.part_len(&sha).await } else { 0 };
-        if start == 0 {
-            offset = 0; // a whole-body PUT (or a resume from zero) restarts the upload
-        }
-        if start != offset {
-            return Err(offset_mismatch("Content-Range start must equal Upload-Offset", offset));
-        }
-        // The free-disk floor gates book uploads only, so a full Mac mini pauses books while
-        // highlights, notes and words keep syncing. 507 disk_full lets clients show that state.
-        let free = self.free_bytes().await?;
-        let remaining = total - start;
-        if self.floor.saturating_add(remaining) > free {
-            return Err(SyncError::new(
-                StatusCode::INSUFFICIENT_STORAGE,
-                "disk_full",
-                "the server is below its free-disk floor; book uploads are paused, records still sync",
-            ));
-        }
-        if let Some(quota) = self.quota {
-            let used = store.run(|conn, _| Ok(store::blob_bytes_total(conn)?)).await?;
-            if used.saturating_add(total) > quota {
-                return Err(SyncError::new(StatusCode::INSUFFICIENT_STORAGE, "quota_exceeded", "the book store quota is full"));
+        // Only a whole-body PUT may replace a partial upload. A ranged retry
+        // must agree with the current offset even when it starts at zero.
+        if headers.contains_key(header::CONTENT_RANGE) {
+            let offset = self.part_len(&sha).await;
+            if start != offset || (offset > 0 && known_total != Some(total)) {
+                return Err(offset_mismatch("Content-Range must match the partial upload", offset));
             }
         }
+        let reservation = {
+            let mut slots = self.reservations.write().await;
+            let reserved = Reserved::collect(&mut slots, None);
+            self.check_capacity(store, &reserved, total, total - start).await?;
+            reserve_book(&mut slots, total, total - start)
+        };
         let key = sha.clone();
         store
             .run(move |conn, store| Ok(store::start_upload(conn, &key, total, store.clock.now())?))
@@ -293,7 +403,8 @@ impl Blobs {
             };
             let room = (length - written) as usize;
             if chunk.len() > room {
-                file.write_all(&chunk[..room]).await?;
+                // Nothing in this request can be trusted. Go back to the offset it started from.
+                file.set_len(start).await?;
                 file.sync_data().await?;
                 return Err(SyncError::bad("body is longer than the declared range"));
             }
@@ -302,6 +413,7 @@ impl Blobs {
             since_sync += chunk.len() as u64;
             if since_sync >= FSYNC_EVERY {
                 file.sync_data().await?;
+                reservation.disk_remaining.store(total - start - written, Ordering::Relaxed);
                 since_sync = 0;
             }
         }
@@ -316,7 +428,8 @@ impl Blobs {
             return Ok((StatusCode::ACCEPTED, [(UPLOAD_OFFSET, offset.to_string())], axum::Json(json!({ "uploadOffset": offset })))
                 .into_response());
         }
-        self.finish(store, &sha, total).await?;
+        reservation.disk_remaining.store(0, Ordering::Relaxed);
+        self.finish(store, &sha, total, Some(reservation)).await?;
         Ok((StatusCode::CREATED, axum::Json(json!({ "sha256": sha, "size": total }))).into_response())
     }
 }

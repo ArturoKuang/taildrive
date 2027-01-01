@@ -29,7 +29,7 @@ use axum::{
 };
 use serde::Deserialize;
 
-use crate::{App, auth, config::Config, db::StartupResult, storage::StorageBackend};
+use crate::{App, auth, config::Config, db::StartupResult, storage::StorageBackend, upload_body::UploadBody};
 use blobs::Blobs;
 use error::{SyncError, SyncResult};
 use store::{Device, Store};
@@ -53,12 +53,15 @@ fn crash_hook() -> Option<String> {
 }
 
 impl Reader {
-    pub(crate) async fn open(config: &Config, storage: Arc<dyn StorageBackend>) -> StartupResult<Arc<Self>> {
+    pub(crate) async fn open(config: &Config, storage: Arc<dyn StorageBackend>, reservations: crate::capacity::Reservations) -> StartupResult<Arc<Self>> {
         tokio::fs::create_dir_all(config.data_dir.join("reader").join("uploads")).await?;
         let hook = crash_hook();
         let store = Store::open(config.data_dir.join("reader.db"), hook.as_deref() == Some("push_before_commit")).await?;
-        let blobs = Blobs::new(storage, config.data_dir.clone(), config.free_floor_bytes, config.reader_book_quota_bytes);
-        blobs.recover(&store).await.map_err(|e| format!("reader upload recovery failed: {}", e.message))?;
+        let blobs = Blobs::new(storage, config.data_dir.clone(), config.free_floor_bytes, config.reader_book_quota_bytes, reservations);
+        // Uploads that were not recovered stay on disk for the next start. The drive must come up.
+        if let Err(error) = blobs.recover(&store).await {
+            tracing::warn!(error = error.message, "could not recover every Reader upload");
+        }
         Ok(Arc::new(Self {
             store,
             blobs,
@@ -310,10 +313,17 @@ fn blob_sha(sha: String) -> SyncResult<String> {
     if store::is_sha256(&sha) { Ok(sha) } else { Err(SyncError::bad("blob path must be 64 lowercase hex")) }
 }
 
+/// A received book is moved into place before it is recorded. A client that hangs up must not stop
+/// the server in between.
+async fn to_the_end(work: impl Future<Output = SyncResult<Response>> + Send + 'static) -> SyncResult<Response> {
+    tokio::spawn(work).await.map_err(SyncError::internal)?
+}
+
 async fn head_blob(State(app): State<App>, headers: HeaderMap, Path(sha): Path<String>) -> SyncResult<Response> {
     let reader = reader(&app);
     device(&reader, &headers).await?;
-    reader.blobs.head(&reader.store, blob_sha(sha)?).await
+    let sha = blob_sha(sha)?;
+    to_the_end(async move { reader.blobs.head(&reader.store, sha).await }).await
 }
 
 async fn get_blob(State(app): State<App>, headers: HeaderMap, Path(sha): Path<String>) -> SyncResult<Response> {
@@ -325,5 +335,7 @@ async fn get_blob(State(app): State<App>, headers: HeaderMap, Path(sha): Path<St
 async fn put_blob(State(app): State<App>, headers: HeaderMap, Path(sha): Path<String>, body: Body) -> SyncResult<Response> {
     let reader = reader(&app);
     device(&reader, &headers).await?;
-    reader.blobs.put(&reader.store, blob_sha(sha)?, &headers, body).await
+    let body = Body::from_stream(UploadBody::new(body));
+    let sha = blob_sha(sha)?;
+    to_the_end(async move { reader.blobs.put(&reader.store, sha, &headers, body).await }).await
 }

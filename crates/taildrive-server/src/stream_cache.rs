@@ -208,6 +208,8 @@ impl<T> SlruState<T> {
 }
 
 pub(crate) enum BlockError {
+    /// The request that started the read went away before any byte arrived.
+    Abandoned,
     NotFound,
     BodyInterrupted,
     Io(io::ErrorKind, String),
@@ -225,6 +227,7 @@ impl BlockError {
 
     pub(crate) fn to_storage(&self) -> StorageError {
         match self {
+            Self::Abandoned => StorageError::Io(io::ErrorKind::Interrupted.into()),
             Self::NotFound => StorageError::NotFound,
             Self::BodyInterrupted => StorageError::BodyInterrupted,
             Self::Io(kind, msg) => StorageError::Io(io::Error::new(*kind, msg.clone())),
@@ -299,6 +302,12 @@ impl InflightBlock {
             *guard = BlockProgress::Failed(err);
         }
         self.notify.notify_waiters();
+    }
+
+    pub(crate) fn abandoned(&self) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|state| matches!(*state, BlockProgress::Failed(BlockError::Abandoned)))
     }
 
     pub(crate) async fn wait_ready(&self) -> Result<(), StorageError> {

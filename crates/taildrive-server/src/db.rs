@@ -19,6 +19,9 @@ use crate::{
     precondition::Precondition,
 };
 
+mod upload_quota;
+pub(crate) use upload_quota::{pending_bytes, release_quota_on_conflict, upload_reserved};
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS files (
     id TEXT PRIMARY KEY,
@@ -52,7 +55,7 @@ END;
 
 CREATE TABLE IF NOT EXISTS uploads (
     id TEXT PRIMARY KEY,
-    path TEXT NOT NULL UNIQUE,
+    path TEXT NOT NULL,
     size_bytes INTEGER NOT NULL,
     mime TEXT NOT NULL,
     part_size INTEGER NOT NULL
@@ -63,6 +66,11 @@ CREATE TABLE IF NOT EXISTS upload_parts (
     object_key TEXT NOT NULL,
     size_bytes INTEGER NOT NULL,
     PRIMARY KEY (upload_id, part_num)
+);
+-- A conflicted session keeps its parts for retry, but no longer promises
+-- capacity. Existing uploads remain reserved when upgrading the database.
+CREATE TABLE IF NOT EXISTS conflicted_uploads (
+    upload_id TEXT PRIMARY KEY REFERENCES uploads(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS shares (
@@ -75,6 +83,14 @@ CREATE TABLE IF NOT EXISTS shares (
 CREATE INDEX IF NOT EXISTS shares_file ON shares (file_id);
 
 CREATE TABLE IF NOT EXISTS garbage (object_key TEXT PRIMARY KEY);
+
+-- A publish intent is removed atomically with the commit that references its key.
+-- Exclusive startup means all remaining intents belong to interrupted publishes.
+CREATE TABLE IF NOT EXISTS publishing (object_key TEXT PRIMARY KEY);
+BEGIN IMMEDIATE;
+INSERT OR IGNORE INTO garbage SELECT object_key FROM publishing;
+DELETE FROM publishing;
+COMMIT;
 ";
 
 #[derive(Clone)]
@@ -92,6 +108,7 @@ impl Db {
             connection.execute_batch(SCHEMA)?;
             crate::sync_mode::ensure_schema(&connection)?;
             crate::tree::ensure_schema(&connection)?;
+            crate::drive::sessions::ensure_schema(&connection)?;
             Ok(connection)
         })
         .await??;
@@ -392,15 +409,6 @@ pub(crate) fn used_bytes(conn: &Connection) -> ApiResult<u64> {
     )?)
 }
 
-pub(crate) fn pending_bytes(conn: &Connection, exclude: Option<&str>) -> ApiResult<u64> {
-    let mut stmt = conn.prepare(
-        "SELECT MAX(uploads.size_bytes - COALESCE(files.size_bytes, 0), 0)
-         FROM uploads LEFT JOIN files ON uploads.path = files.path WHERE (?1 IS NULL OR uploads.id <> ?1)",
-    )?;
-    let mut values = stmt.query_map([exclude], |row| row.get::<_, u64>(0))?;
-    values.try_fold(0_u64, |sum, size| Ok(sum.saturating_add(size?)))
-}
-
 #[derive(Debug)]
 pub(crate) struct Upload {
     pub id: String,
@@ -430,14 +438,11 @@ pub(crate) struct Part {
     pub size: u64,
 }
 
-fn find_upload(conn: &Connection, column: &str, value: &str) -> ApiResult<Option<Upload>> {
-    // Only the two static column names in the callers below reach this query.
+pub(crate) fn require_upload(conn: &Connection, id: &str) -> ApiResult<Upload> {
     let raw = conn
         .query_row(
-            &format!(
-                "SELECT id, path, size_bytes, mime, part_size FROM uploads WHERE {column} = ?1"
-            ),
-            [value],
+            "SELECT id, path, size_bytes, mime, part_size FROM uploads WHERE id = ?1",
+            [id],
             |row| {
                 Ok((
                     row.get(0)?,
@@ -449,24 +454,15 @@ fn find_upload(conn: &Connection, column: &str, value: &str) -> ApiResult<Option
             },
         )
         .optional()?;
-    raw.map(|(id, path, size, mime, part_size)| {
-        Ok(Upload {
-            id,
-            path: parse_path(&path).map_err(ApiError::internal)?,
-            size,
-            mime,
-            part_size,
-        })
+    let (id, path, size, mime, part_size) =
+        raw.ok_or_else(|| ApiError::not_found("no such upload"))?;
+    Ok(Upload {
+        id,
+        path: parse_path(&path).map_err(ApiError::internal)?,
+        size,
+        mime,
+        part_size,
     })
-    .transpose()
-}
-
-pub(crate) fn find_upload_at(conn: &Connection, path: &DrivePath) -> ApiResult<Option<Upload>> {
-    find_upload(conn, "path", path.as_str())
-}
-
-pub(crate) fn require_upload(conn: &Connection, id: &str) -> ApiResult<Upload> {
-    find_upload(conn, "id", id)?.ok_or_else(|| ApiError::not_found("no such upload"))
 }
 
 pub(crate) fn insert_upload(conn: &Connection, upload: &Upload) -> ApiResult<()> {
@@ -521,6 +517,7 @@ pub(crate) fn record_part(
          ON CONFLICT(upload_id, part_num) DO UPDATE SET object_key = excluded.object_key, size_bytes = excluded.size_bytes",
         params![id, number, key, size],
     )?;
+    crate::drive::sessions::touch(conn, id)?;
     Ok(retired)
 }
 
@@ -531,6 +528,19 @@ pub(crate) fn remove_upload(conn: &Connection, id: &str) -> ApiResult<()> {
         [id],
     )?;
     conn.execute("DELETE FROM uploads WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// The first upload to finish ends every session for its path. Clients that predate `If-Match`
+/// complete without a condition, so a later one would silently replace a file it never saw.
+pub(crate) fn finish_upload(conn: &Connection, id: &str) -> ApiResult<()> {
+    let path = require_upload(conn, id)?.path;
+    conn.execute(
+        "INSERT INTO garbage SELECT object_key FROM upload_parts
+         WHERE upload_id IN (SELECT id FROM uploads WHERE path = ?1)",
+        [path.as_str()],
+    )?;
+    conn.execute("DELETE FROM uploads WHERE path = ?1", [path.as_str()])?;
     Ok(())
 }
 
