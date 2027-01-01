@@ -1018,12 +1018,12 @@ async fn upload_cut_off_after_a_pause_can_be_retried() {
 
 #[tokio::test]
 async fn rejected_upload_reports_its_error_instead_of_a_connection_reset() {
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
 
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(config(&dir, 1000), None).await;
     let addr = server.addr;
-    let answer = tokio::task::spawn_blocking(move || {
+    let (head, body) = tokio::task::spawn_blocking(move || {
         let body = vec![b'x'; 16 * 1024 * 1024];
         let mut socket = std::net::TcpStream::connect(addr).unwrap();
         write!(
@@ -1034,14 +1034,29 @@ async fn rejected_upload_reports_its_error_instead_of_a_connection_reset() {
         )
         .unwrap();
         socket.write_all(&body)?;
-        let mut status = [0; 12];
-        socket.read_exact(&mut status)?;
-        Ok::<_, std::io::Error>(status)
+        // Read the whole answer. Closing with part of it unread aborts the connection, and macOS
+        // sometimes does not tell the server, which then waits for the body until its grace period.
+        let mut answer = BufReader::new(socket);
+        let (mut head, mut length) = (String::new(), 0);
+        while !head.ends_with("\r\n\r\n") {
+            let start = head.len();
+            if answer.read_line(&mut head)? == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            if let Some(value) = head[start..].to_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        answer.read_exact(&mut body)?;
+        Ok::<_, std::io::Error>((head, body))
     })
     .await
     .unwrap()
     .expect("the server reset the connection before the client read the 507");
-    assert_eq!(&answer, b"HTTP/1.1 507");
+    assert!(head.starts_with("HTTP/1.1 507"), "{head}");
+    let body: ErrorEnvelope = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body.error.code, "ERR_QUOTA_EXCEEDED");
     server.stop().await;
 }
 
