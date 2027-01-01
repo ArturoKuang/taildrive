@@ -143,6 +143,22 @@ try {
     passed++;
   }
 
+  // An unchecked row must not anchor a range, even when another file stays checked.
+  {
+    const { context, page, pageErrors } = await openFileList();
+    const check = (name) => page.getByRole('checkbox', { name: 'Select ' + name });
+    await check('a.txt').click();
+    await check('c.pdf').click();
+    await check('c.pdf').click();
+    await check('d.txt').click({ modifiers: ['Shift'] });
+    assert.deepEqual(await page.locator('.file-row:has(input:checked) .file-name-text').allTextContents(), ['a.txt', 'd.txt']);
+    await check('b.pdf').click({ modifiers: ['Shift'] });
+    assert.equal(await page.locator('.file-row input:checked').count(), 4, 'd.txt starts the next range');
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+    passed++;
+  }
+
   // Every way to end a selection must forget the previous Shift-click anchor.
   for (const action of ['Clear', 'Download 1 selected', 'Uncheck', 'Uncheck all']) {
     const { context, page, pageErrors } = await openFileList();

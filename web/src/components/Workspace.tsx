@@ -120,8 +120,9 @@ export function Workspace({
   const refreshShares = () => setSharesRefresh((value) => value + 1);
 
   useEffect(() => {
-    // Search can hide checked files without ending the selection.
-    if (!checkedItems.length) lastCheckedPath.current = null;
+    // Search can hide an anchor. Unchecking or removing it ends the range.
+    const anchor = lastCheckedPath.current;
+    if (anchor && !checkedItems.some((item) => item.path === anchor)) lastCheckedPath.current = null;
   }, [checkedItems]);
 
   useEffect(() => {
