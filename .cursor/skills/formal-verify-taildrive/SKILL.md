@@ -5,12 +5,12 @@ description: Run and maintain TailDrive's formal verification suite — TLA+/TLC
 
 # Formal Verification Skill: `taildrive`
 
-Synchronized to commit **`c90ebed`** (`c90ebedbd6b2a5099aaf468f7811be274bddfd49`).
+Synchronized to commit **`f89d502`** (`f89d502137c8508b7be28ae87b1f77badfa921ad`).
 Manifest source of truth: `formal/manifest.json` (pinned `tla2tools.jar` SHA-256 `18e0d9caa517a6553ef50c7105191b1bfcfe5cc630bdbceefc087093e0520ce3`).
 
 ---
 
-## 1. Coverage Map (`sync_commit: c90ebed`)
+## 1. Coverage Map (`sync_commit: f89d502`)
 
 ### TLA+ Protocol & Concurrency Models (Gate G1)
 
@@ -98,7 +98,7 @@ rm -rf "$META"
 
 ### `ReaderSyncProtocol`
 - **`SeqStrictlyMonotonic` & `SeqNeverDecreases`**: Global `meta.seq` never regresses, `record_versions` seqs strictly increase with version, and every live record holds a unique `seq`. *Prevents:* offline devices skipping edits or looping pull feeds forever.
-- **`IdempotentReplaySound`** checks that identical batches and final results replay without advancing `seq`. Only `unknown_book` permits rechecking the same change in a new batch. `RetryTrace` adds one pre-registration change and an optional intervening write to check that a retry cannot overwrite a later edit. Changing the body gives `change_id_reused`. A crash before commit rolls back atomically.
+- **`IdempotentReplaySound`** checks that identical batches and final results replay without advancing `seq`. Only `unknown_book` permits rechecking the same change in a new batch. `RetryTrace` adds one pre-registration change and up to three intervening writes. A retry cannot overwrite a later edit or use an unseen version to open or join a conflict. Changing the body gives `change_id_reused`. A crash before commit rolls back atomically.
 - **`PositionNeverConflicts`** covers owner-only writes, rejected deletes (`bad_request`) and updates independent of `baseVersion`. Fresh positions advance on differing content. An `unknown_book` retry cannot displace a later position on any device.
 - **`IdenticalContentNeverConflicts`**: Pushing content canonically equal to head or an open side is always a `noop`; every open conflict retains at least two canonically distinct sides. *Prevents:* redundant "2 versions" conflicts when two devices make identical edits or deletes.
 - **`NoSilentOverwrite`**: Every concurrent divergent edit (`baseVersion < head.version`) stays visible as either `head` or a side in `conflict_sides` until explicitly fast-forwarded or resolved. *Prevents:* silent loss of offline annotations.
@@ -143,7 +143,7 @@ When TLC or a Rust formal harness fails:
 3. **Classify the root cause**:
    - **Real product bug**: the counterexample trace is reproducible in the actual Rust/Swift code (for example, an unguarded TOCTOU window, a missing commit-time re-check, or an unconditional `DELETE` racing with a concurrent edit). Fix the product code and add a regression test in the matching G2 harness.
    - **Spec drift**: the product code intentionally changed its contract or atomic boundary since `sync_commit` (check `./scripts/check-formal-drift.sh`), so the TLA+ model no longer matches the real implementation.
-4. **Known real-code edge cases audited at `c90ebed`** (do not mask these in models):
+4. **Known real-code edge cases audited at `f89d502`** (do not mask these in models):
    - Requests without a precondition still overwrite or delete whatever is at the path: older app versions, and deletes a user confirms in an app. Sync writes are conditional, and the `unconditional_delete_race` and `unconditional_create_race` canaries show what happens without that.
    - In `reader/store.rs`, `apply_record` leaves `conflict_sides` unchanged when it fast-forwards an open conflict. The superseded head remains in side 0. Clients resolving conflicts must inspect `envelope.payload` alongside `conflict.sides`.
 
