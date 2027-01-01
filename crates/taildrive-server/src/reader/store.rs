@@ -582,18 +582,23 @@ pub(crate) fn push(conn: &mut Connection, store: &Store, device_id: &str, body: 
 }
 
 fn apply(tx: &Transaction<'_>, device_id: &str, change: &Change) -> SyncResult<Value> {
-    if let Some((hash, result)) = tx
+    let prior = tx
         .query_row(
             "SELECT request_hash, result FROM applied_changes WHERE change_id = ?1",
             [&change.change_id],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )
-        .optional()?
-    {
-        if hash == change.hash {
-            return serde_json::from_str(&result).map_err(SyncError::internal);
+        .optional()?;
+    let retry_after_unknown_book = prior.is_some();
+    if let Some((hash, result)) = prior {
+        if hash != change.hash {
+            return Ok(rejection(&change.change_id, "change_id_reused", "changeId reused with a different body"));
         }
-        return Ok(rejection(&change.change_id, "change_id_reused", "changeId reused with a different body"));
+        let result: Value = serde_json::from_str(&result).map_err(SyncError::internal)?;
+        // §5.3: only this rejection is provisional. The original batch response stays immutable.
+        if result["status"] != "rejected" || result["error"]["code"] != "unknown_book" {
+            return Ok(result);
+        }
     }
     let book_live: bool = tx
         .query_row(
@@ -604,12 +609,13 @@ fn apply(tx: &Transaction<'_>, device_id: &str, change: &Change) -> SyncResult<V
     let result = if !book_live {
         rejection(&change.change_id, "unknown_book", "book is not registered")
     } else if change.kind == "position" {
-        apply_position(tx, device_id, change)?
+        apply_position(tx, device_id, change, retry_after_unknown_book)?
     } else {
-        apply_record(tx, device_id, change)?
+        apply_record(tx, device_id, change, retry_after_unknown_book)?
     };
     tx.execute(
-        "INSERT INTO applied_changes (change_id, device_id, request_hash, result) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO applied_changes (change_id, device_id, request_hash, result) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(change_id) DO UPDATE SET device_id = excluded.device_id, result = excluded.result",
         params![change.change_id, device_id, change.hash, String::from_utf8(wire::canonical_bytes(&result)).expect("utf8")],
     )?;
     Ok(result)
@@ -658,13 +664,25 @@ fn noop(change: &Change, version: i64, conflict_id: Option<&str>) -> Value {
     result
 }
 
-fn apply_position(tx: &Transaction<'_>, device_id: &str, change: &Change) -> SyncResult<Value> {
+fn apply_position(tx: &Transaction<'_>, device_id: &str, change: &Change, retry: bool) -> SyncResult<Value> {
     if let Some(code) = wire::position_rejection(&change.book_id, &change.id, change.payload.as_deref(), device_id, change.deleted) {
         let message = if code == "bad_request" { "positions are never deleted" } else { "position is owned by another device" };
         return Ok(rejection(&change.change_id, code, message));
     }
     let head = fetch(tx, &change.book_id, &change.kind, &change.id)?;
-    Ok(match wire::decide_position(head_of(&head), incoming(change)) {
+    let decision = wire::decide_position(head_of(&head), incoming(change));
+    // Even a different device's position would be displaced by a new highest seq (§3.4).
+    if retry && !matches!(decision, Decision::NoopHead(_)) {
+        let advanced: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM records WHERE book_id = ?1 AND kind = 'position')",
+            [&change.book_id],
+            |row| row.get(0),
+        )?;
+        if advanced {
+            return Ok(rejection(&change.change_id, "bad_base", "position advanced since the first push"));
+        }
+    }
+    Ok(match decision {
         Decision::Create => write_new(tx, device_id, change, 1, None, None)?,
         Decision::FastForward => {
             let head = head.expect("fast-forward has a head");
@@ -675,7 +693,7 @@ fn apply_position(tx: &Transaction<'_>, device_id: &str, change: &Change) -> Syn
     })
 }
 
-fn apply_record(tx: &Transaction<'_>, device_id: &str, change: &Change) -> SyncResult<Value> {
+fn apply_record(tx: &Transaction<'_>, device_id: &str, change: &Change, retry: bool) -> SyncResult<Value> {
     let head = fetch(tx, &change.book_id, &change.kind, &change.id)?;
     let conflict_id = head.as_ref().and_then(|h| h.conflict_id.clone());
     let sides = open_sides(tx, conflict_id.as_deref())?;
@@ -683,6 +701,8 @@ fn apply_record(tx: &Transaction<'_>, device_id: &str, change: &Change) -> SyncR
     let decision = wire::decide(head_of(&head), &side_views, incoming(change));
     Ok(match decision {
         Decision::Create => write_new(tx, device_id, change, 1, None, None)?,
+        // No version that appeared after registration was a valid base for the original edit.
+        Decision::FastForward if retry => rejection(&change.change_id, "bad_base", "record advanced since the first push"),
         Decision::FastForward => {
             let head = head.expect("fast-forward has a head");
             // An open conflict stays open across a fast-forward of the head.

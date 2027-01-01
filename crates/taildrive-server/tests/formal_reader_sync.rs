@@ -692,21 +692,24 @@ impl RefModel {
         let chg_hash = sha256_hex(canonical_json(chg));
 
         // 1. Per-change idempotency (§5.3)
-        if let Some((prior_hash, prior_result)) = self.applied_changes.get(&change_id) {
-            if prior_hash == &chg_hash {
+        let prior = self.applied_changes.get(&change_id);
+        if let Some((prior_hash, prior_result)) = prior {
+            if prior_hash != &chg_hash {
+                if actual["status"] != "rejected" || actual["error"]["code"] != "change_id_reused" {
+                    return Err(format!(
+                        "reused changeId {change_id} with different body expected rejected change_id_reused, got {actual}"
+                    ));
+                }
+                return Ok(());
+            }
+            if prior_result["error"]["code"] != "unknown_book" {
                 if !json_eq(actual, prior_result) {
                     return Err(format!(
                         "replayed changeId {change_id} returned {actual}, expected {prior_result}"
                     ));
                 }
-            } else if actual["status"].as_str() != Some("rejected")
-                || actual["error"]["code"].as_str() != Some("change_id_reused")
-            {
-                return Err(format!(
-                    "reused changeId {change_id} with different body expected rejected change_id_reused, got {actual}"
-                ));
+                return Ok(());
             }
-            return Ok(());
         }
 
         // 2. Book existence check
@@ -770,6 +773,22 @@ impl RefModel {
                 if !json_eq(actual, &expected) {
                     return Err(format!(
                         "position identical expected {expected}, got {actual}"
+                    ));
+                }
+                self.applied_changes
+                    .insert(change_id, (chg_hash, actual.clone()));
+                return Ok(());
+            }
+
+            if prior.is_some()
+                && self
+                    .records
+                    .keys()
+                    .any(|k| k.book_id == book_id && k.kind == "position")
+            {
+                if actual["status"] != "rejected" || actual["error"]["code"] != "bad_base" {
+                    return Err(format!(
+                        "late position must preserve the newer page: {actual}"
                     ));
                 }
                 self.applied_changes
@@ -879,13 +898,15 @@ impl RefModel {
             return Ok(());
         }
 
-        // Future base -> bad_base
-        if base_version > head_snapshot.version {
+        // The first push could not have observed a version created after registration.
+        if base_version > head_snapshot.version
+            || (prior.is_some() && base_version == head_snapshot.version)
+        {
             if actual["status"].as_str() != Some("rejected")
                 || actual["error"]["code"].as_str() != Some("bad_base")
             {
                 return Err(format!(
-                    "future base expected rejected bad_base, got {actual}"
+                    "unseen base expected rejected bad_base, got {actual}"
                 ));
             }
             self.applied_changes
@@ -1826,6 +1847,22 @@ async fn run_seeded_trace(seed: u64, steps: usize, stats: &mut CoverageStats) {
         let fmt = if init_i == 0 { "pdf" } else { "epub" };
         let doc_id = Some(format!("doc_{init_i}"));
         let (dev_id, cred) = &devices[init_i % devices.len()];
+        // Exercise an outbox entry across registration, including both batch and change replay.
+        let book_id = format!("sha256:{sha}");
+        let change = json!({
+            "changeId": format!("early_{init_i}"), "bookId": book_id, "baseVersion": 0,
+            "kind": "note", "id": "n_early", "deleted": false, "payload": {"body": "early"}
+        });
+        let push = async |model: &mut RefModel, batch: &str| {
+            let body = json!({"batchId": format!("{batch}_{init_i}"), "changes": [change]});
+            let (status, bytes, resp) = srv
+                .send_json(Method::POST, cred, "/v1/changes", Some(&body))
+                .await;
+            model
+                .apply_push_batch(dev_id, &body, status, &bytes, &resp)
+                .unwrap();
+        };
+        push(&mut model, "first").await;
         let req = json!({
             "sha256": sha,
             "size": bytes.len(),
@@ -1857,6 +1894,9 @@ async fn run_seeded_trace(seed: u64, steps: usize, stats: &mut CoverageStats) {
             )
             .unwrap_or_else(|e| panic!("seed={seed} initial register model error: {e}"));
         stats.register_created += 1;
+        for batch in ["retry", "first", "again"] {
+            push(&mut model, batch).await;
+        }
         known_files.push((bytes, sha, fmt, doc_id));
     }
 

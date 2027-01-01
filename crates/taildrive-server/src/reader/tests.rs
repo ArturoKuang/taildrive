@@ -508,6 +508,100 @@ async fn batch_rules_idempotency_and_exact_payload_bytes() {
 }
 
 #[tokio::test]
+async fn unknown_book_retries_only_the_original_change_in_a_new_batch() {
+    let srv = fresh().await;
+    let a = srv.pair("a", "macos").await;
+    let book = fp(b"late");
+    let edit = change("edit", &book, "note", "n", 0, note("first"));
+    let batch = json!({"batchId":"old", "changes":[edit]}).to_string();
+    let original = srv.push_raw(&a, batch.clone()).await;
+    assert_eq!(original.0, StatusCode::OK);
+    let rejected: Value = serde_json::from_str(&original.1).unwrap();
+    assert_eq!(rejected["results"][0]["error"]["code"], "unknown_book");
+    assert_eq!(srv.one(&a, "early", edit.clone()).await, rejected["results"][0]);
+
+    let srv = start(srv.stop().await, |_| {}).await;
+    srv.register(&a, b"late", None, "pdf").await;
+    let changed = change("edit", &book, "note", "n", 0, note("different"));
+    assert_eq!(srv.one(&a, "reuse", changed).await["error"]["code"], "change_id_reused");
+    srv.app.state.reader.store.fail_next_push.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(srv.push(&a, "retry", vec![edit.clone()]).await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(srv.seq().await, 1);
+    let applied = srv.one(&a, "retry", edit.clone()).await;
+    assert_eq!(applied["status"], "applied");
+    assert_eq!(applied["version"], 1);
+    let next = change("next", &book, "note", "n", 1, note("later"));
+    assert_eq!(srv.one(&a, "next", next).await["version"], 2);
+    assert_eq!(srv.one(&a, "again", edit).await, applied);
+    assert_eq!(srv.push_raw(&a, batch).await, original);
+    assert_eq!(srv.record(&a, "note", "n").await["payload"], note("later"));
+    assert_eq!(srv.seq().await, 3);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn unknown_book_retry_preserves_intervening_edits_and_final_rejections() {
+    let srv = fresh().await;
+    let a = srv.pair("a", "macos").await;
+    let book = fp(b"late");
+    let edits = vec![
+        change("stale", &book, "note", "n", 0, note("old")),
+        tombstone("future", &book, "note", "m", 1),
+    ];
+    let (_, first) = srv.push(&a, "early", edits.clone()).await;
+    assert_eq!(first["results"][0]["error"]["code"], "unknown_book");
+    assert_eq!(first["results"][1]["error"]["code"], "unknown_book");
+    srv.register(&a, b"late", None, "pdf").await;
+    let bad = change("bad", &book, "note", "n", 1, note("invalid"));
+    assert_eq!(srv.one(&a, "bad", bad.clone()).await["error"]["code"], "bad_base");
+    for id in ["n", "m"] {
+        assert_eq!(srv.one(&a, id, change(id, &book, "note", id, 0, note("new"))).await["version"], 1);
+    }
+    assert_eq!(srv.one(&a, "still_bad", bad).await["error"]["code"], "bad_base");
+    let (_, retry) = srv.push(&a, "retry", edits.clone()).await;
+    assert_eq!(retry["results"][0]["status"], "conflict");
+    assert_eq!(retry["results"][1]["error"]["code"], "bad_base");
+    assert_eq!(srv.push(&a, "again", edits).await.1["results"], retry["results"]);
+    let head = srv.record(&a, "note", "n").await;
+    assert_eq!(head["payload"], note("new"));
+    assert_eq!(head["conflict"]["sides"][1]["payload"], note("old"));
+    assert_eq!(srv.record(&a, "note", "m").await["deleted"], false);
+    assert_eq!(srv.seq().await, 4);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn unknown_book_position_retry_cannot_overtake_a_later_page() {
+    let srv = fresh().await;
+    let a = srv.pair("a", "macos").await;
+    let b = srv.pair("b", "android").await;
+    let book = fp(b"late");
+    let position = |cid: &str, owner: &str, page: i64| {
+        let payload = json!({"bookId": book, "deviceId": owner, "locator": {"format": "pdf", "page": page}, "extras": {}});
+        change(cid, &book, "position", &format!("p_{book}_{owner}"), 0, payload)
+    };
+    let first = position("first", "a", 3);
+    let old = position("old", "a", 1);
+    let other = position("other", "b", 2);
+    let foreign = position("foreign", "a", 20);
+    let delete = tombstone("delete", &book, "position", &format!("p_{book}_a"), 0);
+    for (cred, edit) in [(&a, &old), (&b, &other), (&a, &first), (&b, &foreign), (&a, &delete)] {
+        assert_eq!(srv.one(cred, edit["changeId"].as_str().unwrap(), edit.clone()).await["error"]["code"], "unknown_book");
+    }
+    srv.register(&a, b"late", None, "pdf").await;
+    assert_eq!(srv.one(&b, "foreign_retry", foreign.clone()).await["error"]["code"], "not_owner");
+    assert_eq!(srv.one(&a, "owner_retry", foreign).await["error"]["code"], "not_owner");
+    assert_eq!(srv.one(&a, "delete_retry", delete).await["error"]["code"], "bad_request");
+    assert_eq!(srv.one(&a, "retry", first).await["status"], "applied");
+    assert_eq!(srv.one(&a, "fresh", position("fresh", "a", 10)).await["version"], 2);
+    assert_eq!(srv.one(&a, "retry_old", old).await["error"]["code"], "bad_base");
+    assert_eq!(srv.one(&b, "retry_other", other).await["error"]["code"], "bad_base");
+    assert_eq!(srv.seq().await, 3);
+    assert_eq!(srv.feed(&a, 0).await.last().unwrap()["payload"]["locator"]["page"], 10);
+    srv.stop().await;
+}
+
+#[tokio::test]
 async fn feed_pages_each_record_once_at_its_latest_state() {
     let srv = fresh().await;
     let a = srv.pair("dev_a", "macos").await;
