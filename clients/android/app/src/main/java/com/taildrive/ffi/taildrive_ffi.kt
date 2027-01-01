@@ -1028,7 +1028,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_taildrive_ffi_checksum_method_taildrivefficlient_upload_file() and 0xFFFF) != 21335) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_taildrive_ffi_checksum_method_taildrivefficlient_upload_with_progress() and 0xFFFF) != 8442) {
+    if ((lib.uniffi_taildrive_ffi_checksum_method_taildrivefficlient_upload_with_progress() and 0xFFFF) != 51159) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_taildrive_ffi_checksum_constructor_taildrivefficlient_new() and 0xFFFF) != 42139) {
@@ -1536,7 +1536,10 @@ public interface TailDriveFfiClientInterface {
     /**
      * `if_match` is the ETag of the version to replace. `None` creates the file. When another
      * device changed or created the path first, the server keeps its version and this fails with
-     * `409 ERR_CONFLICT`. There is no unconditional overwrite.
+     * `409 ERR_CONFLICT`, or `404 ERR_NOT_FOUND` if another upload to the path ended the session
+     * of a large file. There is no unconditional overwrite. If the server's version has the
+     * content being uploaded, as after an earlier attempt whose reply was lost, this succeeds
+     * and returns that version.
      */
     fun `uploadWithProgress`(`remotePath`: kotlin.String, `localFilePath`: kotlin.String, `ifMatch`: kotlin.String?, `observer`: TransferObserver?): UploadResult
 
@@ -1901,7 +1904,10 @@ open class TailDriveFfiClient: Disposable, AutoCloseable, TailDriveFfiClientInte
     /**
      * `if_match` is the ETag of the version to replace. `None` creates the file. When another
      * device changed or created the path first, the server keeps its version and this fails with
-     * `409 ERR_CONFLICT`. There is no unconditional overwrite.
+     * `409 ERR_CONFLICT`, or `404 ERR_NOT_FOUND` if another upload to the path ended the session
+     * of a large file. There is no unconditional overwrite. If the server's version has the
+     * content being uploaded, as after an earlier attempt whose reply was lost, this succeeds
+     * and returns that version.
      */
     @Throws(FfiException::class)override fun `uploadWithProgress`(`remotePath`: kotlin.String, `localFilePath`: kotlin.String, `ifMatch`: kotlin.String?, `observer`: TransferObserver?): UploadResult {
             return FfiConverterTypeUploadResult.lift(
@@ -3270,8 +3276,17 @@ public object FfiConverterTypeUpdateCheck : FfiConverterRustBuffer<UpdateCheck>{
 
 
 /**
- * Return false to cancel. During upload, bytes represent body data sent;
+ * Return false to cancel. Also called with unchanged values while no bytes move, so that a
+ * stalled transfer can be cancelled. During upload, bytes represent body data sent;
  * completion still depends on the server verifying and committing the file.
+ *
+ * An upload that is cancelled when the server may already be saving the file takes up to a few
+ * seconds to find out. If the file was saved, the upload succeeds, and the result must be
+ * recorded like any other. `Cancelled` means that it was not saved, with one exception: the
+ * server could not be asked in that time. So after a cancelled upload, read the remote file
+ * again before the next sync decision. If its SHA-256 is that of the content being uploaded,
+ * this upload saved it, and it is not a change made elsewhere.
+ *
  * Dispatch UI updates to the platform's UI thread. Do not invoke blocking
  * TailDrive client operations from this callback.
  */
