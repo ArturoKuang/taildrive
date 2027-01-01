@@ -19,7 +19,7 @@ import androidx.compose.ui.unit.sp
 
 internal data class DriveColors(val online: Color, val warning: Color, val danger: Color)
 internal val LocalDriveColors = staticCompositionLocalOf {
-    DriveColors(Color(0xFF16A34A), Color(0xFFD97706), Color(0xFFDC2626))
+    DriveColors(Color(0xFF15803D), Color(0xFF92400E), Color(0xFFDC2626))
 }
 
 private val light = lightColorScheme(
@@ -87,7 +87,7 @@ private val type = Typography(
 internal fun TailDriveTheme(content: @Composable () -> Unit) {
     val darkMode = isSystemInDarkTheme()
     val status = if (darkMode) DriveColors(Color(0xFF22C55E), Color(0xFFF59E0B), Color(0xFFEF4444))
-    else DriveColors(Color(0xFF16A34A), Color(0xFFD97706), Color(0xFFDC2626))
+    else DriveColors(Color(0xFF15803D), Color(0xFF92400E), Color(0xFFDC2626))
     CompositionLocalProvider(LocalDriveColors provides status) {
         MaterialTheme(
             colorScheme = if (darkMode) dark else light,

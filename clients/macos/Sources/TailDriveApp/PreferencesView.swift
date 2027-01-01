@@ -54,142 +54,188 @@ struct PreferencesView: View {
 
     var body: some View {
         Form {
-            TextField("Server", text: $address, prompt: Text("https://host.tailnet.ts.net"))
-            SecureField("API token", text: $token, prompt: Text("Optional with Tailscale identity"))
-            LabeledContent("Sync folder") {
-                HStack {
-                    Text(folder.path(percentEncoded: false)).lineLimit(1).truncationMode(.head)
-                        .help(folder.path)
-                    Spacer()
-                    Button("Choose…", action: chooseFolder)
-                }
-            }
-            if let error {
-                Text(error).foregroundStyle(.red)
-            }
-            HStack {
-                Spacer()
-                if model.saving { ProgressView().controlSize(.small) }
-                Button("Save") {
-                    error = nil
-                    model.saveSettings(serverAddress: address, token: token, folder: folder) { message in
-                        if let message { error = message } else { onClose() }
-                    }
-                }
-                .keyboardShortcut(.defaultAction)
-                .disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.saving)
-            }
+            connectionFields
             Divider()
             if !model.folders.isEmpty {
-                Section {
-                    ForEach(model.folders) { folder in
-                        LabeledContent {
-                            Picker("", selection: Binding(
-                                get: { folder.syncMode },
-                                set: { next in
-                                    if next != folder.syncMode {
-                                        model.setFolderSyncMode(path: folder.path, mode: next)
-                                    }
-                                }
-                            )) {
-                                Text("Available offline").tag(SyncMode.offline)
-                                Text("Online-only").tag(SyncMode.onlineOnly)
-                            }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-                            .frame(width: 220)
-                            .disabled(model.connection != .online || model.busyFolderPath != nil)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(folder.name)
-                                Text(folder.syncMode == .onlineOnly
-                                     ? "\(ByteCountFormatter.string(fromByteCount: Int64(folder.remoteBytes), countStyle: .file)) cloud · \(ByteCountFormatter.string(fromByteCount: Int64(folder.localBytes), countStyle: .file)) local"
-                                     : "\(ByteCountFormatter.string(fromByteCount: Int64(folder.localBytes), countStyle: .file)) on this Mac")
-                                    .font(.caption)
-                                    .monospacedDigit()
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    Text("Online-only folders store 0 B placeholders in Finder. Press Spacebar for Quick Look previews or double-click to download and open in native macOS apps.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } header: {
+                HStack {
                     Text("Folder Sync Mode").font(.headline)
+                    Spacer()
+                    Text("\(model.folders.count) \(model.folders.count == 1 ? "folder" : "folders")")
+                        .font(.caption).monospacedDigit()
+                        .foregroundStyle(DriveTextStyle.metadata)
                 }
+                ViewThatFits(in: .vertical) {
+                    folderRows
+                    ScrollView {
+                        folderRows
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                    }
+                    .scrollIndicators(.visible)
+                    .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 6))
+                }
+                .frame(maxHeight: 232)
+                Text("Online-only folders store 0 B placeholders in Finder. Press Spacebar for Quick Look previews or double-click to download and open in native macOS apps.")
+                    .font(.caption)
+                    .foregroundStyle(DriveTextStyle.metadata)
+                    .fixedSize(horizontal: false, vertical: true)
                 Divider()
             }
-            Section {
-                Picker("Temporary local cache", selection: Binding(
-                    get: { model.onlineOnlyCacheLimit },
-                    set: { model.setOnlineOnlyCacheLimit($0) }
-                )) {
-                    ForEach(OnlineOnlyCacheLimit.allCases) { limit in
-                        Text(limit.label).tag(limit)
-                    }
-                }
-                LabeledContent("Space reclamation") {
-                    HStack(spacing: 8) {
-                        Spacer()
-                        Button("Free Up Temporary Copies") {
-                            model.freeAllTemporaryCopies()
-                        }
-                        .disabled(model.busyFolderPath != nil || model.connection != .online)
-                    }
-                }
-                LabeledContent("Finder badges & menu") {
-                    HStack(spacing: 8) {
-                        Spacer()
-                        Button("Open Extension Settings…") {
-                            if let url = URL(string: "x-apple.systempreferences:com.apple.ExtensionsPreferences") {
-                                NSWorkspace.shared.open(url)
-                            }
-                        }
-                    }
-                }
-                Text("Files opened from online-only folders automatically return to 0 B placeholders once idle and synced.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } header: {
-                Text("Online-Only Storage").font(.headline)
-            }
+            Text("Online-Only Storage").font(.headline)
+            storageFields
+            Text("Files opened from online-only folders automatically return to 0 B placeholders once idle and synced.")
+                .font(.caption)
+                .foregroundStyle(DriveTextStyle.metadata)
+                .fixedSize(horizontal: false, vertical: true)
             Divider()
-            Toggle("Automatically check for releases on main", isOn: $updater.autoCheckEnabled)
-            LabeledContent("Current version") {
-                HStack(spacing: 8) {
-                    Text(updater.currentBuild.version)
-                        .font(.system(.body, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    if let release = updater.state.availableRelease {
-                        Button("Update & Restart") {
-                            updater.installUpdate(
-                                release,
-                                beforeExit: { model.prepareForShutdown() },
-                                terminate: { NSApp.terminate(nil) }
-                            )
-                        }
-                        .disabled(updater.state.isBusy)
-                    } else {
-                        Button("Check for Updates") {
-                            updater.checkForUpdates(manual: true)
-                        }
-                        .disabled(updater.state.isBusy)
-                    }
-                }
-            }
-            if let summary = updateStatusSummary {
-                Text(summary)
-                    .font(.caption)
-                    .foregroundStyle(isUpdateError ? .red : .secondary)
-            }
+            updateFields
         }
         .padding(20)
-        .frame(width: 520)
+        .frame(width: 560)
         .onAppear {
             address = model.configuration?.server.absoluteString ?? ""
             folder = model.folder
             do { token = try model.token() } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    @ViewBuilder
+    private var connectionFields: some View {
+        TextField("Server", text: $address, prompt: Text("https://host.tailnet.ts.net"))
+        SecureField("API token", text: $token, prompt: Text("Optional with Tailscale identity"))
+        LabeledContent("Sync folder") {
+            HStack {
+                Text(folder.path(percentEncoded: false)).lineLimit(1).truncationMode(.head)
+                    .help(folder.path)
+                Spacer()
+                Button("Choose…", action: chooseFolder)
+            }
+        }
+        if let error {
+            Text(error).foregroundStyle(DriveTextStyle.failure)
+        }
+        HStack {
+            Spacer()
+            if model.saving { ProgressView().controlSize(.small) }
+            Button("Save") {
+                error = nil
+                model.saveSettings(serverAddress: address, token: token, folder: folder) { message in
+                    if let message { error = message } else { onClose() }
+                }
+            }
+            .keyboardShortcut(.defaultAction)
+            .disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.saving)
+        }
+    }
+
+    private var folderRows: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(model.folders) { folder in
+                let mode = Picker("Sync mode for \(folder.name)", selection: Binding(
+                    get: { folder.syncMode },
+                    set: { next in
+                        if next != folder.syncMode {
+                            model.setFolderSyncMode(path: folder.path, mode: next)
+                        }
+                    }
+                )) {
+                    Text("Available offline").tag(SyncMode.offline)
+                    Text("Online-only").tag(SyncMode.onlineOnly)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 220)
+                .disabled(model.connection != .online || model.busyFolderPath != nil)
+                let usage = Text(folder.syncMode == .onlineOnly
+                     ? "\(ByteCountFormatter.string(fromByteCount: Int64(folder.remoteBytes), countStyle: .file)) cloud · \(ByteCountFormatter.string(fromByteCount: Int64(folder.localBytes), countStyle: .file)) local"
+                     : "\(ByteCountFormatter.string(fromByteCount: Int64(folder.localBytes), countStyle: .file)) on this Mac")
+                    .font(.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(DriveTextStyle.metadata)
+
+                ViewThatFits(in: .horizontal) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(folder.name)
+                            usage
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        mode
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(folder.name).fixedSize(horizontal: false, vertical: true)
+                        HStack {
+                            usage
+                            Spacer(minLength: 8)
+                            mode
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var storageFields: some View {
+        Picker("Temporary local cache", selection: Binding(
+            get: { model.onlineOnlyCacheLimit },
+            set: { model.setOnlineOnlyCacheLimit($0) }
+        )) {
+            ForEach(OnlineOnlyCacheLimit.allCases) { limit in
+                Text(limit.label).tag(limit)
+            }
+        }
+        LabeledContent("Space reclamation") {
+            HStack(spacing: 8) {
+                Spacer()
+                Button("Free Up Temporary Copies") {
+                    model.freeAllTemporaryCopies()
+                }
+                .disabled(model.busyFolderPath != nil || model.connection != .online)
+            }
+        }
+        LabeledContent("Finder badges & menu") {
+            HStack(spacing: 8) {
+                Spacer()
+                Button("Open Extension Settings…") {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.ExtensionsPreferences") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var updateFields: some View {
+        Toggle("Automatically check for releases on main", isOn: $updater.autoCheckEnabled)
+        LabeledContent("Current version") {
+            HStack(spacing: 8) {
+                Text(updater.currentBuild.version)
+                    .font(.system(.body, design: .monospaced))
+                    .foregroundStyle(DriveTextStyle.metadata)
+                Spacer()
+                if let release = updater.state.availableRelease {
+                    Button("Update & Restart") {
+                        updater.installUpdate(
+                            release,
+                            beforeExit: { model.prepareForShutdown() },
+                            terminate: { NSApp.terminate(nil) }
+                        )
+                    }
+                    .disabled(updater.state.isBusy)
+                } else {
+                    Button("Check for Updates") {
+                        updater.checkForUpdates(manual: true)
+                    }
+                    .disabled(updater.state.isBusy)
+                }
+            }
+        }
+        if let summary = updateStatusSummary {
+            Text(summary)
+                .font(.caption)
+                .foregroundStyle(isUpdateError ? DriveTextStyle.failure : .metadata)
         }
     }
 

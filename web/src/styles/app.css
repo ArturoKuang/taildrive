@@ -418,15 +418,18 @@
 
 .search-clear {
   position: absolute;
-  right: 6px;
+  right: 0;
+  width: 32px;
+  height: 100%;
   border: none;
   background: transparent;
   color: var(--text-muted);
   cursor: pointer;
-  padding: 2px;
+  padding: 0;
   display: flex;
   align-items: center;
-  border-radius: 4px;
+  justify-content: center;
+  border-radius: var(--radius-control);
 }
 
 /* Buttons */
@@ -518,6 +521,38 @@
   flex-shrink: 0;
 }
 
+.folder-results {
+  display: contents;
+}
+
+.folder-results:has(> .refresh-error) {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  container-type: size;
+  overflow: auto;
+}
+
+.status-banner.refresh-error {
+  align-items: safe center;
+  max-height: 40%;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+/* Keep the warning and files in a single scroll area in short panes. */
+@container (max-height: 320px) {
+  .status-banner.refresh-error {
+    max-height: none;
+  }
+
+  .refresh-error + .table-scroll {
+    flex: none;
+    overflow: visible;
+  }
+}
+
+.status-banner.refresh-error,
 .status-banner.offline {
   background: var(--status-warn-bg);
   color: var(--status-warn);
@@ -615,8 +650,25 @@
   text-align: right;
 }
 
-.col-check-cell {
+.file-table thead th.col-check,
+.file-table tbody td.col-check-cell {
+  padding: 0;
+  text-align: center;
+}
+
+.file-check-target,
+.media-card-check {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.file-check-target {
+  display: inline-grid;
+  place-items: center;
+  width: 100%;
+  height: 32px;
   vertical-align: middle;
+  cursor: pointer;
 }
 
 .file-check {
@@ -726,17 +778,33 @@
 }
 
 .file-name-text {
+  display: flex;
+  min-width: 0;
   font-size: 13px;
   font-weight: 500;
   color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.file-name-text > span {
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .cell-meta {
   font-size: 12px;
   color: var(--text-secondary);
+}
+
+.file-table thead th.col-size,
+.file-row td.cell-meta.mono {
+  padding-inline: 8px;
+  text-align: end;
+}
+
+.col-size .sort-btn {
+  padding-inline: 0;
+  justify-content: flex-end;
 }
 
 .cell-sha {
@@ -815,6 +883,11 @@
   color: var(--text-primary);
 }
 
+.empty-state [role="alert"] {
+  max-width: min(360px, 100%);
+  overflow-wrap: anywhere;
+}
+
 .empty-state p {
   margin: 0;
   font-size: 12px;
@@ -861,6 +934,32 @@
   font-size: 11px;
   color: var(--text-secondary);
   flex-shrink: 0;
+}
+
+.table-footer > :last-child {
+  margin-inline-start: auto;
+}
+
+.table-footer :is(.touch-hint, .keyboard-hint) {
+  display: none;
+}
+
+@media (pointer: coarse) {
+  .table-footer .mouse-hint {
+    display: none;
+  }
+
+  .table-footer .touch-hint {
+    display: inline;
+  }
+}
+
+.content-pane:has([data-file-row]:focus-visible) .table-footer :is(.mouse-hint, .touch-hint) {
+  display: none;
+}
+
+.content-pane:has([data-file-row]:focus-visible) .table-footer .keyboard-hint {
+  display: inline;
 }
 
 /* Right Preview / Inspector Drawer (360px) */
@@ -1052,6 +1151,10 @@
   color: var(--text-primary);
   word-break: break-all;
   user-select: all;
+}
+
+.transfer-overlays {
+  display: contents;
 }
 
 /* Floating Upload Tray (340px bottom-right) */
@@ -1591,10 +1694,44 @@
 .toast-msg {
   flex: 1;
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 /* Responsive (<1024px inspector overlay, <768px rail drawer) */
 @media (max-width: 1024px) {
+  /* When there isn't room side by side, keep the notice above the tray. */
+  .transfer-overlays:has(.upload-tray) {
+    display: flex;
+    flex-direction: column-reverse;
+    gap: 8px;
+    position: fixed;
+    right: 16px;
+    bottom: 16px;
+    width: 340px;
+    z-index: 45;
+    pointer-events: none;
+  }
+
+  .transfer-overlays:has(.upload-tray) > .upload-tray {
+    position: static;
+    width: auto;
+    max-width: none;
+    pointer-events: auto;
+  }
+
+  .upload-tray ~ .toast-stack {
+    position: static;
+  }
+
+  .upload-tray ~ .toast-stack .toast-msg {
+    max-height: 20dvh;
+    overflow-y: auto;
+  }
+
+  .upload-tray:has(~ .toast-stack) .upload-tray-list {
+    max-height: min(290px, 50dvh);
+  }
+
   .workspace-body.inspector-open .content-pane {
     display: none;
   }
@@ -1903,6 +2040,14 @@
     height: 44px;
   }
 
+  .search-clear {
+    width: 44px;
+  }
+
+  .search-input:not(:placeholder-shown) {
+    padding-right: 44px;
+  }
+
   .btn,
   .sync-segment {
     min-height: 44px;
@@ -1969,7 +2114,7 @@
   }
 
   .search-input {
-    padding-right: 23px;
+    padding-right: 10px;
   }
 
   .file-table {
@@ -1988,9 +2133,8 @@
     width: 42px;
   }
 
-  .file-table .col-check-cell {
-    padding-left: 12px;
-    padding-right: 4px;
+  .file-check-target {
+    height: 44px;
   }
 
   .file-table .col-name {
@@ -1999,6 +2143,11 @@
 
   .file-table .col-size {
     width: 80px;
+  }
+
+  .file-table thead th.col-size,
+  .file-row td.cell-meta.mono {
+    padding-inline: 2px 4px;
   }
 
   .file-table .col-actions {
@@ -2020,11 +2169,10 @@
     flex-wrap: wrap;
   }
 
-  .upload-tray {
+  .transfer-overlays:has(.upload-tray) {
     left: 12px;
     right: 12px;
     width: auto;
-    max-width: none;
     bottom: calc(12px + env(safe-area-inset-bottom, 0px));
   }
 
@@ -2051,6 +2199,49 @@
 
   .page-scroll {
     padding: 16px;
+  }
+}
+
+/* Leave a file row visible beside recovery guidance in short phone windows. */
+@media (min-width: 480px) and (max-width: 640px) and (max-height: 520px) {
+  .topbar-left {
+    flex: 1 0 auto;
+    max-width: 100%;
+  }
+
+  .topbar-right {
+    flex: 1 0 356px;
+  }
+
+  .status-banner.refresh-error {
+    padding-block: 4px;
+    line-height: 16px;
+  }
+}
+
+@media (min-width: 480px) and (max-width: 527px) and (max-height: 520px) {
+  .topbar-right {
+    flex-basis: 300px;
+  }
+
+  .topbar-right .btn svg {
+    display: none;
+  }
+}
+
+@media (min-width: 641px) and (max-width: 767px) {
+  .search-wrap {
+    width: 160px;
+  }
+}
+
+@media (max-width: 379px) {
+  .topbar-right .btn {
+    padding-inline: 7px;
+  }
+
+  .topbar-right .btn svg {
+    display: none;
   }
 }
 
@@ -2190,9 +2381,14 @@
   min-width: 0;
 }
 
+.folder-toolbar-right {
+  flex-shrink: 0;
+}
+
 .folder-count {
   font-size: 12px;
   color: var(--text-secondary);
+  text-wrap: balance;
 }
 
 .folder-sync-chip {
@@ -2993,6 +3189,87 @@
 
   .folder-sync-chip {
     min-height: 44px;
+  }
+}
+
+@media (max-width: 390px) {
+  .folder-toolbar {
+    padding-inline: 10px;
+    gap: 6px;
+  }
+
+  .folder-toolbar-left {
+    gap: 6px;
+  }
+
+  .folder-count:not(:empty) {
+    min-width: 5em;
+  }
+
+  .sort-select {
+    padding-inline: 4px;
+  }
+}
+
+/* Reserve two row actions and both metadata columns in narrow file panes. */
+@media (min-width: 641px) {
+  .table-scroll {
+    container: files / inline-size;
+  }
+
+  @container files (width < 768px) {
+    .file-table {
+      min-width: 0;
+    }
+
+    .file-table .col-name {
+      width: auto;
+    }
+
+    .file-table .col-size {
+      width: 84px;
+    }
+
+    .file-table .col-modified {
+      width: 100px;
+    }
+
+    .file-table .col-actions {
+      width: 66px;
+    }
+
+    .file-table thead th.col-size,
+    .file-table .file-row td.cell-meta.mono,
+    .file-table :is(th, td):nth-child(n + 2) {
+      padding-inline: 4px;
+    }
+
+    .file-table tbody td:last-child {
+      padding-inline: 4px;
+    }
+
+    .file-name-cell {
+      gap: 5px;
+    }
+  }
+}
+
+@media (min-width: 641px) and (max-width: 767px) {
+  .file-table .col-actions {
+    width: 98px;
+  }
+}
+
+@media (min-width: 768px) and (max-width: 799px) {
+  .app-shell {
+    --rail-width: clamp(208px, 100vw - 560px, 240px);
+  }
+}
+
+@media (min-width: 1025px) and (max-width: 1139px) {
+  .app-shell:has(.inspector-open) {
+    --rail-width: clamp(196px, 100vw - 828px, 240px);
+    --inspector-width: clamp(288px, 100vw - 780px, 360px);
   }
 }
 

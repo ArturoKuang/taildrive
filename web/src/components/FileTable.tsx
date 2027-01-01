@@ -30,6 +30,7 @@ interface FileTableProps {
   items: FileItem[];
   selectedPath: string | null;
   checkedPaths: ReadonlySet<string>;
+  visibleCheckedCount: number;
   busySyncPath: string | null;
   sort: Sort;
   viewMode: ViewMode;
@@ -61,14 +62,14 @@ interface MenuAnchor {
 }
 
 export function FileTable({
-  items, selectedPath, checkedPaths, busySyncPath, sort, viewMode, loading, error, cached, filtering, writable, online,
+  items, selectedPath, checkedPaths, visibleCheckedCount, busySyncPath, sort, viewMode, loading, error, cached, filtering, writable, online,
   onSort, onSelect, onToggleCheck, onToggleCheckAll, onInspect, onOpen, onView, onShare, onToggleSyncMode, onDownload, onDelete, onUpload, onRefresh,
 }: FileTableProps) {
   const SortIcon = sort.direction === 'asc' ? ArrowUp : ArrowDown;
   const [menu, setMenu] = useState<MenuAnchor | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  const allItemsChecked = items.length > 0 && items.every((entry) => checkedPaths.has(entry.path));
-  const someItemsChecked = !allItemsChecked && items.some((entry) => checkedPaths.has(entry.path));
+  const allItemsChecked = items.length > 0 && visibleCheckedCount === items.length;
+  const someItemsChecked = !allItemsChecked && visibleCheckedCount > 0;
 
   useEffect(() => {
     if (!menu) return;
@@ -120,8 +121,17 @@ export function FileTable({
     else onView(item);
   }
 
-  return (
-    <>
+  const results = (
+    <div className="folder-results">
+      {error && cached && (
+        <div className="status-banner refresh-error">
+          <div role="alert">
+            <strong>Folder refresh failed.</strong> Files may be out of date. Try again shortly.
+            <div>{error}</div>
+          </div>
+          {online && <button className="btn btn-sm" onClick={onRefresh}>Retry</button>}
+        </div>
+      )}
       <div className="table-scroll" aria-busy={loading}>
         {viewMode === 'grid' ? (
           <div className="media-grid" role="list" aria-label="Files in this folder">
@@ -225,16 +235,19 @@ export function FileTable({
               <tr>
                 <th className="col-check" scope="col">
                   {items.length > 0 && (
-                    <input
-                      type="checkbox"
-                      className="file-check"
-                      checked={allItemsChecked}
-                      ref={(el) => {
-                        if (el) el.indeterminate = someItemsChecked;
-                      }}
-                      aria-label="Select all items in this folder"
-                      onChange={onToggleCheckAll}
-                    />
+                    <label className="file-check-target">
+                      <input
+                        type="checkbox"
+                        className="file-check"
+                        checked={allItemsChecked}
+                        ref={(el) => {
+                          if (el) el.indeterminate = someItemsChecked;
+                        }}
+                        aria-label={filtering ? 'Select all matching items' : 'Select all items in this folder'}
+                        title={filtering ? 'Select all matching items' : 'Select all items in this folder'}
+                        onChange={onToggleCheckAll}
+                      />
+                    </label>
                   )}
                 </th>
                 <th
@@ -280,6 +293,7 @@ export function FileTable({
                 const folder = item.type === 'folder';
                 const selected = item.path === selectedPath;
                 const checked = checkedPaths.has(item.path);
+                const suffix = folder ? undefined : item.name.match(/\.[a-z0-9]{1,8}$/i)?.[0];
                 const onlineOnly = (item.sync_mode ?? 'offline') === 'online_only';
                 return (
                   <tr
@@ -292,17 +306,19 @@ export function FileTable({
                     }}
                   >
                     <td className="col-check-cell" onClick={(event) => event.stopPropagation()}>
-                      <input
-                        type="checkbox"
-                        className="file-check"
-                        checked={checked}
-                        aria-label={`Select ${item.name}`}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          onToggleCheck(item, event.shiftKey);
-                        }}
-                        onChange={() => {}}
-                      />
+                      <label className="file-check-target">
+                        <input
+                          type="checkbox"
+                          className="file-check"
+                          checked={checked}
+                          aria-label={`Select ${item.name}`}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            onToggleCheck(item, event.shiftKey);
+                          }}
+                          onChange={() => {}}
+                        />
+                      </label>
                     </td>
                     <td>
                       <button
@@ -324,7 +340,10 @@ export function FileTable({
                         }}
                       >
                         <MediaThumb item={item} size="sm" online={online} />
-                        <span className="file-name-text" title={item.name}>{item.name}</span>
+                        <span className="file-name-text" title={item.name}>
+                          <span>{suffix ? item.name.slice(0, -suffix.length) : item.name}</span>
+                          {suffix}
+                        </span>
                         {onlineOnly && (
                           <span className="sync-subtle-icon" title="Online-only on Macs" aria-label="Online-only on Macs">
                             <Cloud size={13} aria-hidden="true" />
@@ -379,14 +398,19 @@ export function FileTable({
             </tbody>
           </table>
         )}
-        {error && (
+        {error && !cached && (
           <div className="empty-state">
             <h3>Unable to load this folder</h3>
             <p role="alert">{error}</p>
-            {online && <button className="btn" onClick={onRefresh}>Retry</button>}
+            {online && (
+              <>
+                <p>Wait a moment, then try again.</p>
+                <button className="btn btn-primary" onClick={onRefresh}>Retry</button>
+              </>
+            )}
           </div>
         )}
-        {!loading && !error && items.length === 0 && (
+        {!loading && (!error || cached) && items.length === 0 && (
           <div className="empty-state">
             <div className="empty-state-icon"><FolderClosed size={19} /></div>
             <h3>{filtering ? 'No matching files' : cached ? 'This folder is empty' : 'Folder unavailable offline'}</h3>
@@ -399,7 +423,12 @@ export function FileTable({
           </div>
         )}
       </div>
+    </div>
+  );
 
+  return (
+    <>
+      {results}
       {menu && (() => {
         const target = menu.item;
         const folder = target.type === 'folder';
@@ -495,14 +524,16 @@ export function FileTable({
         );
       })()}
 
-      <div className="table-footer tabular">
-        <span>
-          {loading && !cached
-            ? 'Loading folder…'
-            : `${items.length} ${items.length === 1 ? 'item' : 'items'}${!online ? ' (offline cache)' : ''}`}
-        </span>
-        <span>Click to open · ↑ ↓ Navigate</span>
-      </div>
+      {items.length > 0 && (
+        <div className="table-footer">
+          {!online && <span>Offline cache</span>}
+          <span>
+            <span className="mouse-hint">Click to open · ↑ ↓ Navigate</span>
+            <span className="touch-hint">Tap to open</span>
+            <span className="keyboard-hint">Enter to open · ↑ ↓ Navigate</span>
+          </span>
+        </div>
+      )}
     </>
   );
 }

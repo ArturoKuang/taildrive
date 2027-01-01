@@ -124,6 +124,7 @@ export function Sidebar({
           <button
             type="button"
             className={`nav-item${activeTab === 'drive' ? ' active' : ''}`}
+            aria-current={activeTab === 'drive' ? 'page' : undefined}
             onClick={() => handleNav('drive')}
           >
             <span className="nav-item-left">
@@ -135,6 +136,7 @@ export function Sidebar({
           <button
             type="button"
             className={`nav-item${activeTab === 'shares' ? ' active' : ''}`}
+            aria-current={activeTab === 'shares' ? 'page' : undefined}
             onClick={() => handleNav('shares')}
           >
             <span className="nav-item-left">
@@ -149,6 +151,7 @@ export function Sidebar({
           <button
             type="button"
             className={`nav-item${activeTab === 'status' ? ' active' : ''}`}
+            aria-current={activeTab === 'status' ? 'page' : undefined}
             onClick={() => handleNav('status')}
           >
             <span className="nav-item-left">
