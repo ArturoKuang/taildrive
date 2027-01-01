@@ -1,25 +1,28 @@
 use std::{
-    io::{self, Read},
+    io,
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
 };
 
 use bytes::Bytes;
-use futures_util::{
-    future::{Either, select},
-    stream,
-};
+use futures_util::stream;
 use taildrive_core::{
-    client::{ClientError, TailDriveClient, UploadBody, WriteCondition, retry},
+    client::{TailDriveClient, UploadBody, WriteCondition, retry},
     hash::{Sha256Hasher, sha256_hex},
     models::{InitUploadRequest, InitUploadResponse, UploadResponse},
 };
-use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
 
-use crate::{FfiError, UploadResult};
+use crate::{
+    FfiError, UploadResult,
+    commit::Uploaded,
+    control::StopSignal,
+    leftovers::Leftovers,
+    source::UploadSource,
+};
 
 /// Files at or below 4 MiB upload in a single `PUT /v1/files` (1 RTT, zero session overhead).
 const SINGLE_UPLOAD_LIMIT: u64 = 4 * 1024 * 1024;
@@ -30,8 +33,17 @@ const PROGRESS_CHUNK: usize = 256 * 1024;
 /// Concurrent TCP upload workers for multipart uploads (saturates Wi-Fi, Tailscale, LAN, and NVMe).
 const UPLOAD_CONCURRENCY: usize = 8;
 
-/// Return false to cancel. During upload, bytes represent body data sent;
+/// Return false to cancel. Also called with unchanged values while no bytes move, so that a
+/// stalled transfer can be cancelled. During upload, bytes represent body data sent;
 /// completion still depends on the server verifying and committing the file.
+///
+/// An upload that is cancelled when the server may already be saving the file takes up to a few
+/// seconds to find out. If the file was saved, the upload succeeds, and the result must be
+/// recorded like any other. `Cancelled` means that it was not saved, with one exception: the
+/// server could not be asked in that time. So after a cancelled upload, read the remote file
+/// again before the next sync decision. If its SHA-256 is that of the content being uploaded,
+/// this upload saved it, and it is not a change made elsewhere.
+///
 /// Dispatch UI updates to the platform's UI thread. Do not invoke blocking
 /// TailDrive client operations from this callback.
 #[uniffi::export(callback_interface)]
@@ -66,8 +78,7 @@ struct UploadTracker {
     observer: Option<Arc<dyn TransferObserver>>,
     total: u64,
     sent: Arc<AtomicU64>,
-    cancelled: Arc<AtomicBool>,
-    stop_notify: Arc<Notify>,
+    stop: Arc<StopSignal>,
 }
 
 impl UploadTracker {
@@ -76,59 +87,39 @@ impl UploadTracker {
             observer,
             total,
             sent: Arc::new(AtomicU64::new(0)),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            stop_notify: Arc::new(Notify::new()),
+            stop: Arc::new(StopSignal::default()),
         }
-    }
-
-    fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-        self.stop_notify.notify_waiters();
     }
 
     fn report_exact(&self, bytes: u64) -> Result<(), FfiError> {
-        if self.cancelled.load(Ordering::Relaxed) {
+        if self.stop.is_cancelled() {
             return Err(FfiError::Cancelled);
         }
         if let Err(err) = report(self.observer.as_deref(), bytes.min(self.total), self.total) {
-            self.cancel();
+            self.stop.cancel();
             return Err(err);
         }
         Ok(())
     }
 
-    fn build_body(&self, bytes: Bytes, digest: String) -> (UploadBody, Arc<AtomicU64>) {
+    /// `commits` tells that the server saves the file once it has this body.
+    fn build_body(
+        &self,
+        bytes: Bytes,
+        digest: String,
+        commits: bool,
+    ) -> (UploadBody, Arc<AtomicU64>) {
         let attempt_sent = Arc::new(AtomicU64::new(0));
-        let Some(observer) = self.observer.clone() else {
-            return (
-                UploadBody {
-                    content_length: bytes.len() as u64,
-                    sha256: digest,
-                    body: bytes.into(),
-                },
-                attempt_sent,
-            );
-        };
-        if bytes.is_empty() {
-            return (
-                UploadBody {
-                    content_length: 0,
-                    sha256: digest,
-                    body: Bytes::new().into(),
-                },
-                attempt_sent,
-            );
-        }
+        let observer = self.observer.clone();
         let size = bytes.len() as u64;
         let sent_global = self.sent.clone();
         let attempt_counter = attempt_sent.clone();
-        let cancelled = self.cancelled.clone();
-        let stop_notify = self.stop_notify.clone();
+        let stop = self.stop.clone();
         let total = self.total;
         let chunks = stream::unfold(bytes, move |mut remaining| {
             let next = if remaining.is_empty() {
                 None
-            } else if cancelled.load(Ordering::Relaxed) {
+            } else if stop.is_cancelled() {
                 Some((
                     Err(io::Error::from(io::ErrorKind::Interrupted)),
                     Bytes::new(),
@@ -138,11 +129,16 @@ impl UploadTracker {
                 let len = chunk.len() as u64;
                 attempt_counter.fetch_add(len, Ordering::Relaxed);
                 let done = sent_global.fetch_add(len, Ordering::Relaxed) + len;
-                if observer.progress(done.min(total), total) {
+                let mut go_on = report(observer.as_deref(), done.min(total), total)
+                    .inspect_err(|_| stop.cancel());
+                // Not once the socket has taken the chunk: that is known only afterwards, and by
+                // then the server may have saved the file.
+                if commits && remaining.is_empty() {
+                    go_on = go_on.and_then(|()| stop.begin_commit());
+                }
+                if go_on.is_ok() {
                     Some((Ok(chunk), remaining))
                 } else {
-                    cancelled.store(true, Ordering::Release);
-                    stop_notify.notify_waiters();
                     Some((
                         Err(io::Error::from(io::ErrorKind::Interrupted)),
                         Bytes::new(),
@@ -164,53 +160,6 @@ impl UploadTracker {
                 });
         }
     }
-
-    fn map_result<T>(&self, response: Result<T, ClientError>) -> Result<T, FfiError> {
-        if self.cancelled.load(Ordering::Relaxed) {
-            return Err(FfiError::Cancelled);
-        }
-        Ok(response?)
-    }
-}
-
-pub(crate) async fn acquire_transfer_permit(
-    permits: &Arc<Semaphore>,
-    cancelled: &AtomicBool,
-    aborted: Option<&AtomicBool>,
-    notify: &Notify,
-) -> Result<Option<OwnedSemaphorePermit>, FfiError> {
-    loop {
-        if cancelled.load(Ordering::Acquire) {
-            return Err(FfiError::Cancelled);
-        }
-        if aborted.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            return Ok(None);
-        }
-        let mut notified = std::pin::pin!(notify.notified());
-        notified.as_mut().enable();
-        if cancelled.load(Ordering::Acquire) {
-            return Err(FfiError::Cancelled);
-        }
-        if aborted.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            return Ok(None);
-        }
-        let acquire = std::pin::pin!(permits.clone().acquire_owned());
-        match select(notified, acquire).await {
-            Either::Left(((), _)) => {}
-            Either::Right((acquired, _)) => {
-                let permit = acquired.map_err(|_| FfiError::Cancelled)?;
-                if cancelled.load(Ordering::Acquire) {
-                    drop(permit);
-                    return Err(FfiError::Cancelled);
-                }
-                if aborted.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                    drop(permit);
-                    return Ok(None);
-                }
-                return Ok(Some(permit));
-            }
-        }
-    }
 }
 
 pub(crate) async fn upload(
@@ -220,67 +169,124 @@ pub(crate) async fn upload(
     condition: WriteCondition<'_>,
     observer: Option<Arc<dyn TransferObserver>>,
     permits: &Arc<Semaphore>,
+    leftovers: &Arc<Leftovers>,
 ) -> Result<UploadResult, FfiError> {
     let path_buf = local.to_path_buf();
-    let (std_file, size) = tokio::task::spawn_blocking(move || -> Result<(std::fs::File, u64), FfiError> {
-        let file = std::fs::File::open(&path_buf)?;
-        let meta = file.metadata()?;
-        if !meta.is_file() {
-            return Err(FfiError::Io {
-                message: "upload source must be a regular file".into(),
-            });
-        }
-        Ok((file, meta.len()))
-    })
-    .await
-    .map_err(|e| FfiError::Io {
-        message: e.to_string(),
-    })??;
+    let source = tokio::task::spawn_blocking(move || UploadSource::open(&path_buf))
+        .await
+        .map_err(|e| FfiError::Io {
+            message: e.to_string(),
+        })??;
+    let size = source.len();
 
     let tracker = Arc::new(UploadTracker::new(observer, size));
     let mime = mime_guess::from_path(remote).first_raw();
     tracker.report_exact(0)?;
 
-    let response = if size <= SINGLE_UPLOAD_LIMIT {
-        let _permit =
-            acquire_transfer_permit(permits, &tracker.cancelled, None, &tracker.stop_notify)
-                .await?;
-        let (bytes, digest) =
-            tokio::task::spawn_blocking(move || -> io::Result<(Bytes, String)> {
-                let mut file = std_file;
-                let mut buf = vec![0_u8; size as usize];
-                file.read_exact(&mut buf)?;
-                let digest = sha256_hex(&buf);
-                Ok((Bytes::from(buf), digest))
-            })
-            .await
-            .map_err(|e| FfiError::Io {
-                message: e.to_string(),
-            })??;
-        tracker.report_exact(0)?;
-        let (body, _) = tracker.build_body(bytes, digest);
-        tracker.map_result(client.put_file(remote, body, mime, condition).await)?
-    } else {
-        let session = client
-            .init_upload(&InitUploadRequest {
+    let sent = || (tracker.sent.load(Ordering::Relaxed).min(size), size);
+    let sending = async {
+        let clearing = async {
+            leftovers.clear(client, remote).await;
+            Ok(())
+        };
+        tracker.stop.guard(clearing).await?;
+        if size <= SINGLE_UPLOAD_LIMIT {
+            send_whole(client, remote, source, condition, mime, &tracker, permits).await
+        } else {
+            let session = InitUploadRequest {
                 path: remote.to_owned(),
                 size_bytes: size,
                 mime: mime.map(str::to_owned),
                 part_size: Some(preferred_part_size(size)),
-            })
-            .await?;
-        let result =
-            upload_parts_parallel(client, &session, std_file, condition, &tracker, permits).await;
-        if result.is_err() {
-            let _ = client.abort_upload(&session.upload_id).await;
+            };
+            send_parts(client, &session, source, condition, &tracker, permits, leftovers).await
         }
-        result?
     };
+    let response = tracker
+        .stop
+        .watch(tracker.observer.as_deref(), sent, sending)
+        .await?;
     let _ = tracker.report_exact(size);
     Ok(UploadResult {
         item: response.item,
         quota: response.quota,
     })
+}
+
+/// Uploads a small file in one request.
+async fn send_whole(
+    client: &TailDriveClient,
+    remote: &str,
+    mut source: UploadSource,
+    condition: WriteCondition<'_>,
+    mime: Option<&str>,
+    tracker: &UploadTracker,
+    permits: &Arc<Semaphore>,
+) -> Result<UploadResponse, FfiError> {
+    let _permit = tracker.stop.acquire(permits).await?;
+    let size = tracker.total;
+    let stop = tracker.stop.clone();
+    let (bytes, digest) = tokio::task::spawn_blocking(move || -> Result<(Bytes, String), FfiError> {
+        let bytes = source.read(size as usize)?;
+        let digest = sha256_hex(&bytes);
+        source.confirm(&digest, &stop)?;
+        Ok((bytes, digest))
+    })
+    .await
+    .map_err(|e| FfiError::Io {
+        message: e.to_string(),
+    })??;
+    tracker.report_exact(0)?;
+    if bytes.is_empty() {
+        tracker.stop.begin_commit()?;
+    }
+    let (body, _) = tracker.build_body(bytes, digest.clone(), true);
+    let put = client.put_file(remote, body, mime, condition);
+    let uploaded = Uploaded {
+        client,
+        remote,
+        sha256: &digest,
+        condition,
+    };
+    uploaded.settle(&tracker.stop, put).await
+}
+
+/// Uploads a file in parts and then has the server save it.
+async fn send_parts(
+    client: &TailDriveClient,
+    request: &InitUploadRequest,
+    source: UploadSource,
+    condition: WriteCondition<'_>,
+    tracker: &Arc<UploadTracker>,
+    permits: &Arc<Semaphore>,
+    leftovers: &Arc<Leftovers>,
+) -> Result<UploadResponse, FfiError> {
+    let session = client.init_upload(request).await?;
+    let remote = request.path.as_str();
+    let discard = leftovers.discard(client, remote, &session.upload_id);
+    let sending = async {
+        let sha256 = upload_parts_parallel(client, &session, source, tracker, permits).await?;
+        tracker.report_exact(tracker.total)?;
+        tracker.stop.begin_commit()?;
+        Ok(sha256)
+    };
+    let sha256 = match sending.await {
+        Ok(sha256) => sha256,
+        Err(error) => {
+            discard.await;
+            return Err(error);
+        }
+    };
+    let complete = client.complete_upload(&session.upload_id, &sha256, condition);
+    let uploaded = Uploaded {
+        client,
+        remote,
+        sha256: &sha256,
+        condition,
+    };
+    uploaded
+        .settle_session(&tracker.stop, complete, discard)
+        .await
 }
 
 /// Pipelined parallel multipart uploader:
@@ -289,14 +295,15 @@ pub(crate) async fn upload(
 ///   SHA-256 hasher.
 /// - Up to `UPLOAD_CONCURRENCY` (8) concurrent workers compute per-part SHA-256 in parallel and
 ///   upload parts over independent HTTP/1.1 TCP connections with automatic per-part retry.
+///
+/// Returns the SHA-256 of the whole file.
 async fn upload_parts_parallel(
     client: &TailDriveClient,
     session: &InitUploadResponse,
-    std_file: std::fs::File,
-    condition: WriteCondition<'_>,
+    mut source: UploadSource,
     tracker: &Arc<UploadTracker>,
     permits: &Arc<Semaphore>,
-) -> Result<UploadResponse, FfiError> {
+) -> Result<String, FfiError> {
     if !(1..=MAX_ACCEPTED_PART_SIZE).contains(&session.part_size) {
         return Err(FfiError::Integrity {
             message: "server returned an unsupported upload part size".into(),
@@ -312,7 +319,6 @@ async fn upload_parts_parallel(
     let (tx, rx) = mpsc::channel::<(u64, Bytes, OwnedSemaphorePermit)>(2);
     let (permit_tx, mut permit_rx) = mpsc::channel::<(u64, OwnedSemaphorePermit)>(1);
     let shared_rx = Arc::new(Mutex::new(rx));
-    let aborted = Arc::new(AtomicBool::new(false));
 
     // Decouple sequential disk reading from full-file SHA-256 hashing so all upload workers
     // receive parts at NVMe speed (~5 GB/s) while the full-file hash overlaps on its own thread.
@@ -328,19 +334,10 @@ async fn upload_parts_parallel(
     // Async permit feeder acquires one global upload permit per part before the reader allocates
     // its buffer, capping memory across simultaneous multi-file uploads without starving any file.
     let feeder_permits = permits.clone();
-    let feeder_cancelled = tracker.cancelled.clone();
-    let feeder_aborted = aborted.clone();
-    let feeder_notify = tracker.stop_notify.clone();
+    let feeder_stop = tracker.stop.clone();
     let feeder_handle = tokio::spawn(async move {
         for part_num in 1..=part_count {
-            let Some(permit) = acquire_transfer_permit(
-                &feeder_permits,
-                &feeder_cancelled,
-                Some(&feeder_aborted),
-                &feeder_notify,
-            )
-            .await?
-            else {
+            let Some(permit) = feeder_stop.acquire(&feeder_permits).await? else {
                 return Ok(());
             };
             if permit_tx.send((part_num, permit)).await.is_err() {
@@ -351,31 +348,24 @@ async fn upload_parts_parallel(
     });
 
     // Sequential disk reader producer (single sequential SSD pass).
-    let reader_cancelled = tracker.cancelled.clone();
-    let reader_aborted = aborted.clone();
-    let reader_handle = tokio::task::spawn_blocking(move || -> Result<(), FfiError> {
-        let mut file = std_file;
+    let reader_stop = tracker.stop.clone();
+    let reader_handle = tokio::task::spawn_blocking(move || -> Result<UploadSource, FfiError> {
         let mut offset = 0_u64;
         while let Some((part_num, permit)) = permit_rx.blocking_recv() {
-            if reader_cancelled.load(Ordering::Acquire) {
-                return Err(FfiError::Cancelled);
-            }
-            if reader_aborted.load(Ordering::Acquire) {
-                return Ok(());
+            if reader_stop.should_stop()? {
+                return Ok(source);
             }
             let len = (total - offset).min(part_size) as usize;
-            let mut buf = vec![0_u8; len];
-            file.read_exact(&mut buf)?;
+            let bytes = source.read(len).inspect_err(|_| reader_stop.abort())?;
             offset += len as u64;
-            let bytes = Bytes::from(buf);
             if tx.blocking_send((part_num, bytes.clone(), permit)).is_err() {
-                return Ok(());
+                return Ok(source);
             }
             if hash_tx.send(bytes).is_err() {
-                return Ok(());
+                return Ok(source);
             }
         }
-        Ok(())
+        Ok(source)
     });
 
     let mut worker_handles = Vec::with_capacity(worker_count);
@@ -384,14 +374,10 @@ async fn upload_parts_parallel(
         let upload_id = session.upload_id.clone();
         let rx = shared_rx.clone();
         let tracker = tracker.clone();
-        let aborted = aborted.clone();
 
         worker_handles.push(tokio::spawn(async move {
             loop {
-                if tracker.cancelled.load(Ordering::Acquire) {
-                    return Err(FfiError::Cancelled);
-                }
-                if aborted.load(Ordering::Acquire) {
+                if tracker.stop.should_stop()? {
                     return Ok(());
                 }
                 let next_part = {
@@ -410,31 +396,23 @@ async fn upload_parts_parallel(
                             message: e.to_string(),
                         })?;
 
-                let upload_res = retry(|| {
+                let sending = retry(|| {
                     let client = client.clone();
                     let upload_id = upload_id.clone();
                     let bytes = bytes.clone();
                     let digest = part_digest.clone();
                     let tracker = tracker.clone();
                     async move {
-                        if tracker.cancelled.load(Ordering::Acquire) {
-                            return Err(ClientError::InvalidBaseUrl);
-                        }
-                        let (body, attempt_sent) = tracker.build_body(bytes, digest);
+                        let (body, attempt_sent) = tracker.build_body(bytes, digest, false);
                         let res = client.put_part(&upload_id, part_num, body).await;
                         if res.is_err() {
                             tracker.rollback_attempt(&attempt_sent);
                         }
                         res
                     }
-                })
-                .await;
-
-                if let Err(err) = tracker.map_result(upload_res) {
-                    aborted.store(true, Ordering::Release);
-                    tracker.stop_notify.notify_waiters();
-                    return Err(err);
-                }
+                });
+                let upload_res = tracker.stop.guard(async { Ok(sending.await?) }).await;
+                upload_res.inspect_err(|_| tracker.stop.abort())?;
             }
         }));
     }
@@ -444,15 +422,13 @@ async fn upload_parts_parallel(
         match handle.await {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
-                aborted.store(true, Ordering::Release);
-                tracker.stop_notify.notify_waiters();
+                tracker.stop.abort();
                 if first_err.is_none() {
                     first_err = Some(err);
                 }
             }
             Err(join_err) => {
-                aborted.store(true, Ordering::Release);
-                tracker.stop_notify.notify_waiters();
+                tracker.stop.abort();
                 if first_err.is_none() {
                     first_err = Some(FfiError::Io {
                         message: join_err.to_string(),
@@ -479,15 +455,15 @@ async fn upload_parts_parallel(
             }
         }
     }
-    match reader_handle.await {
-        Ok(Ok(())) => {}
+    let mut source = match reader_handle.await {
+        Ok(Ok(source)) => source,
         Ok(Err(err)) => return Err(first_err.unwrap_or(err)),
         Err(join_err) => {
             return Err(first_err.unwrap_or(FfiError::Io {
                 message: join_err.to_string(),
             }));
         }
-    }
+    };
     let full_sha256 = match full_hash_handle.await {
         Ok(hash) => hash,
         Err(join_err) => {
@@ -499,9 +475,13 @@ async fn upload_parts_parallel(
     if let Some(err) = first_err {
         return Err(err);
     }
-
-    tracker.report_exact(total)?;
-    Ok(client
-        .complete_upload(&session.upload_id, &full_sha256, condition)
-        .await?)
+    let stop = tracker.stop.clone();
+    tokio::task::spawn_blocking(move || {
+        source.confirm(&full_sha256, &stop)?;
+        Ok(full_sha256)
+    })
+    .await
+    .map_err(|e| FfiError::Io {
+        message: e.to_string(),
+    })?
 }

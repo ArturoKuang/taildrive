@@ -108,6 +108,8 @@ final class TailDriveSyncKitTests: XCTestCase {
                 XCTAssertEqual(result.quota.usedBytes, total)
                 try client.downloadFile(remotePath: remote, destLocalPath: download.path)
                 XCTAssertEqual(try Data(contentsOf: download), data)
+                // Other content, because the version already stored may be uploaded again.
+                try (data + Data("!".utf8)).write(to: upload)
                 XCTAssertThrowsError(try client.uploadFile(
                     remotePath: remote, localFilePath: upload.path, ifMatch: "\"stale\""
                 )) { error in

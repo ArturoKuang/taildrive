@@ -575,8 +575,13 @@ async fn end_to_end_parallel_upload_and_download_all_sizes_and_cancellation() {
                 assert_eq!(std::fs::read(&dst).expect("read dst"), payload);
             }
 
-            // If-Match mismatch on multipart upload cleanly aborts & returns 409 conflict.
+            // If-Match mismatch on multipart upload of other content cleanly aborts & returns
+            // 409 conflict. The stored version stays.
             let conflict_src = work_path.join("src_multi.bin");
+            let mut other = std::fs::read(&conflict_src).expect("read src");
+            let stored_sha = sha256_hex(&other);
+            other[0] ^= 1;
+            std::fs::write(&conflict_src, &other).expect("write other content");
             let err = ffi
                 .upload_file(
                     "e2e/multi.bin".into(),
@@ -589,6 +594,10 @@ async fn end_to_end_parallel_upload_and_download_all_sizes_and_cancellation() {
                 err,
                 taildrive_ffi::FfiError::Http { status: 409, .. }
             ));
+            let listing = ffi.list_files("e2e".into(), None, None).expect("list");
+            let stored = listing.items.iter().find(|i| i.path == "e2e/multi.bin");
+            let stored = stored.expect("stored file");
+            assert_eq!(stored.sha256.as_deref(), Some(stored_sha.as_str()));
 
             // Mid-upload cancellation aborts the multipart session cleanly.
             let cancel_obs = Box::new(TestObserver {

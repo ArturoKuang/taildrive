@@ -1,5 +1,11 @@
+mod commit;
+mod control;
 mod download;
+mod leftovers;
 mod models;
+mod source;
+#[cfg(unix)]
+mod stripes;
 mod sync;
 mod transfer;
 mod update;
@@ -19,6 +25,8 @@ use tokio::{
     runtime::{Builder, Runtime},
     sync::Semaphore,
 };
+
+use leftovers::Leftovers;
 
 #[cfg(target_os = "android")]
 const GLOBAL_UPLOAD_PERMITS: usize = 8;
@@ -96,6 +104,10 @@ impl From<ClientError> for FfiError {
                 message: error.without_url().to_string(),
                 retryable,
             },
+            ClientError::UploadStalled(_) => Self::Transport {
+                message: error.to_string(),
+                retryable,
+            },
             ClientError::InvalidBaseUrl => Self::Configuration {
                 message: error.to_string(),
             },
@@ -109,6 +121,7 @@ pub struct TailDriveFfiClient {
     runtime: Runtime,
     upload_slots: Arc<Semaphore>,
     download_slots: Arc<Semaphore>,
+    leftovers: Arc<Leftovers>,
 }
 
 #[uniffi::export]
@@ -129,6 +142,7 @@ impl TailDriveFfiClient {
             runtime,
             upload_slots: Arc::new(Semaphore::new(GLOBAL_UPLOAD_PERMITS)),
             download_slots: Arc::new(Semaphore::new(GLOBAL_DOWNLOAD_PERMITS)),
+            leftovers: Arc::default(),
         }))
     }
 
@@ -190,7 +204,10 @@ impl TailDriveFfiClient {
 
     /// `if_match` is the ETag of the version to replace. `None` creates the file. When another
     /// device changed or created the path first, the server keeps its version and this fails with
-    /// `409 ERR_CONFLICT`. There is no unconditional overwrite.
+    /// `409 ERR_CONFLICT`, or `404 ERR_NOT_FOUND` if another upload to the path ended the session
+    /// of a large file. There is no unconditional overwrite. If the server's version has the
+    /// content being uploaded, as after an earlier attempt whose reply was lost, this succeeds
+    /// and returns that version.
     pub fn upload_with_progress(
         &self,
         remote_path: String,
@@ -208,6 +225,7 @@ impl TailDriveFfiClient {
                 .map_or(WriteCondition::CreateOnly, WriteCondition::IfMatch),
             observer.map(Arc::from),
             &self.upload_slots,
+            &self.leftovers,
         ))
     }
 

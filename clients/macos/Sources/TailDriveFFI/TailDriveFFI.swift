@@ -650,7 +650,10 @@ public protocol TailDriveFfiClientProtocol: AnyObject, Sendable {
     /**
      * `if_match` is the ETag of the version to replace. `None` creates the file. When another
      * device changed or created the path first, the server keeps its version and this fails with
-     * `409 ERR_CONFLICT`. There is no unconditional overwrite.
+     * `409 ERR_CONFLICT`, or `404 ERR_NOT_FOUND` if another upload to the path ended the session
+     * of a large file. There is no unconditional overwrite. If the server's version has the
+     * content being uploaded, as after an earlier attempt whose reply was lost, this succeeds
+     * and returns that version.
      */
     func uploadWithProgress(remotePath: String, localFilePath: String, ifMatch: String?, observer: TransferObserver?) throws  -> UploadResult
 
@@ -889,7 +892,10 @@ open func uploadFile(remotePath: String, localFilePath: String, ifMatch: String?
     /**
      * `if_match` is the ETag of the version to replace. `None` creates the file. When another
      * device changed or created the path first, the server keeps its version and this fails with
-     * `409 ERR_CONFLICT`. There is no unconditional overwrite.
+     * `409 ERR_CONFLICT`, or `404 ERR_NOT_FOUND` if another upload to the path ended the session
+     * of a large file. There is no unconditional overwrite. If the server's version has the
+     * content being uploaded, as after an earlier attempt whose reply was lost, this succeeds
+     * and returns that version.
      */
 open func uploadWithProgress(remotePath: String, localFilePath: String, ifMatch: String?, observer: TransferObserver?)throws  -> UploadResult  {
     return try  FfiConverterTypeUploadResult_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
@@ -2380,8 +2386,17 @@ public func FfiConverterTypeUpdateCheck_lower(_ value: UpdateCheck) -> RustBuffe
 
 
 /**
- * Return false to cancel. During upload, bytes represent body data sent;
+ * Return false to cancel. Also called with unchanged values while no bytes move, so that a
+ * stalled transfer can be cancelled. During upload, bytes represent body data sent;
  * completion still depends on the server verifying and committing the file.
+ *
+ * An upload that is cancelled when the server may already be saving the file takes up to a few
+ * seconds to find out. If the file was saved, the upload succeeds, and the result must be
+ * recorded like any other. `Cancelled` means that it was not saved, with one exception: the
+ * server could not be asked in that time. So after a cancelled upload, read the remote file
+ * again before the next sync decision. If its SHA-256 is that of the content being uploaded,
+ * this upload saved it, and it is not a change made elsewhere.
+ *
  * Dispatch UI updates to the platform's UI thread. Do not invoke blocking
  * TailDrive client operations from this callback.
  */
@@ -2902,7 +2917,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_taildrive_ffi_checksum_method_taildrivefficlient_upload_file() != 21335) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_taildrive_ffi_checksum_method_taildrivefficlient_upload_with_progress() != 8442) {
+    if (uniffi_taildrive_ffi_checksum_method_taildrivefficlient_upload_with_progress() != 51159) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_taildrive_ffi_checksum_constructor_taildrivefficlient_new() != 42139) {
