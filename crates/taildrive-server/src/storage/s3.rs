@@ -1,3 +1,5 @@
+mod recovery;
+
 use std::{ops::Range, path::Path, time::Duration};
 
 use async_trait::async_trait;
@@ -26,6 +28,7 @@ pub struct S3Config {
 
 pub struct S3Storage {
     operator: Operator,
+    recovery: Option<recovery::Recovery>,
 }
 
 impl S3Storage {
@@ -57,7 +60,15 @@ impl S3Storage {
     }
 
     pub fn from_operator(operator: Operator) -> Self {
-        Self { operator }
+        Self {
+            operator,
+            recovery: None,
+        }
+    }
+
+    pub(crate) fn with_recovery(mut self, config: &S3Config, data: &Path) -> Self {
+        self.recovery = Some(recovery::Recovery::new(config, data));
+        self
     }
 }
 
@@ -102,8 +113,11 @@ impl StorageBackend for S3Storage {
     async fn publish(&self, key: &str, staged: &Path) -> Result<(), StorageError> {
         let file = fs::File::open(staged).await?;
         let mut chunks = ReaderStream::with_capacity(file, S3_PUBLISH_READ_BUF);
-        let mut writer = self
-            .operator
+        let (operator, record) = match &self.recovery {
+            Some(recovery) => recovery.track(&self.operator, key),
+            None => (self.operator.clone(), recovery::Record::default()),
+        };
+        let mut writer = operator
             .writer_with(key)
             .chunk(S3_PUBLISH_PART_BYTES)
             .concurrent(S3_PARALLEL_CONCURRENCY)
@@ -120,8 +134,21 @@ impl StorageBackend for S3Storage {
             && let Err(error) = writer.abort().await
         {
             tracing::warn!(%error, "could not abort S3 multipart write");
+        } else {
+            record.forget().await;
         }
         result
+    }
+
+    async fn recover_uploads(&self) {
+        if let Some(recovery) = &self.recovery {
+            loop {
+                if recovery.sweep(&self.operator).await.is_err() {
+                    tracing::warn!("could not check for interrupted multipart uploads");
+                }
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            }
+        }
     }
 
     async fn open(&self, key: &str, range: Range<u64>) -> Result<ByteStream, StorageError> {

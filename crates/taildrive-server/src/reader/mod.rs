@@ -32,13 +32,15 @@ use serde::Deserialize;
 use crate::{App, auth, config::Config, db::StartupResult, storage::StorageBackend, upload_body::UploadBody};
 use blobs::Blobs;
 use error::{SyncError, SyncResult};
-use store::{Device, Store};
+use store::{Admin, Device, Store};
 
 pub(crate) struct Reader {
     store: Store,
     blobs: Blobs,
     pair_url: String,
     redeem_failures: Mutex<HashMap<String, Vec<Instant>>>,
+    #[cfg(test)]
+    admin_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     crash_after_commit: bool,
 }
 
@@ -67,6 +69,8 @@ impl Reader {
             blobs,
             pair_url: format!("{}/v1/reader", config.reader_public_url.trim_end_matches('/')),
             redeem_failures: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            admin_barrier: Mutex::new(None),
             crash_after_commit: hook.as_deref() == Some("push_after_commit"),
         }))
     }
@@ -125,16 +129,26 @@ async fn device(reader: &Reader, headers: &HeaderMap) -> SyncResult<Device> {
 
 /// Pairing and revocation accept a `mac` device credential, or TailDrive's own auth
 /// (loopback with a Tailscale identity via `tailscale serve`, or a TailDrive API token).
-async fn admin(app: &App, reader: &Reader, peer: Peer, headers: &HeaderMap) -> SyncResult<String> {
+async fn admin(app: &App, reader: &Reader, peer: Peer, headers: &HeaderMap) -> SyncResult<Admin> {
     if bearer(headers).is_some() {
         match device(reader, headers).await {
-            Ok(device) if device.kind == "mac" => return Ok(device.id),
+            Ok(device) if device.kind == "mac" => {
+                #[cfg(test)]
+                {
+                    let barrier = reader.admin_barrier.lock().expect("test barrier").clone();
+                    if let Some(barrier) = barrier {
+                        barrier.wait().await;
+                        barrier.wait().await;
+                    }
+                }
+                return Ok(Admin::Device(device));
+            }
             Ok(_) => return Err(SyncError::forbidden("only mac devices can do this")),
             Err(_) => {}
         }
     }
     match auth::authenticate(peer.0, headers, &app.state.token_hashes) {
-        Ok(principal) => Ok(format!("taildrive:{}", principal.tailnet_user.unwrap_or_else(|| "api-token".to_owned()))),
+        Ok(principal) => Ok(Admin::TailDrive(store::taildrive_issuer(principal.tailnet_user.as_deref().unwrap_or("api-token")))),
         Err(_) => Err(SyncError::unauthorized("a mac device credential or TailDrive authentication is required")),
     }
 }
@@ -219,8 +233,8 @@ async fn revoke(
     Path(device_id): Path<String>,
 ) -> SyncResult<StatusCode> {
     let reader = reader(&app);
-    admin(&app, &reader, peer, &headers).await?;
-    reader.store.run(move |conn, store| store::revoke(conn, &device_id, store.clock.now())).await?;
+    let actor = admin(&app, &reader, peer, &headers).await?;
+    reader.store.run(move |conn, store| store::revoke(conn, &actor, &device_id, store.clock.now())).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -335,7 +349,7 @@ async fn get_blob(State(app): State<App>, headers: HeaderMap, Path(sha): Path<St
 async fn put_blob(State(app): State<App>, headers: HeaderMap, Path(sha): Path<String>, body: Body) -> SyncResult<Response> {
     let reader = reader(&app);
     device(&reader, &headers).await?;
-    let body = Body::from_stream(UploadBody::new(body));
+    let body = Body::from_stream(UploadBody::new(body, &app.state.discards));
     let sha = blob_sha(sha)?;
     to_the_end(async move { reader.blobs.put(&reader.store, sha, &headers, body).await }).await
 }

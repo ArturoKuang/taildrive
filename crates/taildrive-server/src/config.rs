@@ -115,7 +115,9 @@ impl Config {
                     .await
                     .map_err(StorageError::from)?,
             )),
-            StorageConfig::S3(config) => Ok(Arc::new(S3Storage::new(config)?)),
+            StorageConfig::S3(config) => Ok(Arc::new(
+                S3Storage::new(config)?.with_recovery(config, &self.data_dir),
+            )),
         }
     }
 }

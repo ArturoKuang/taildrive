@@ -93,6 +93,12 @@ impl Srv {
         response.json().await.unwrap()
     }
 
+    async fn issue_phone(&self, cred: &str) -> String {
+        let (status, body) = self.send(reqwest::Method::POST, cred, "/v1/pairing/tokens", Some(&json!({"kind": "phone"}))).await;
+        assert_eq!(status, StatusCode::OK);
+        body["token"].as_str().unwrap().to_owned()
+    }
+
     async fn redeem(&self, token: &str, device: &str, platform: &str) -> (StatusCode, Value) {
         let response = self
             .http
@@ -296,6 +302,87 @@ async fn pairing_again_replaces_the_earlier_token() {
 }
 
 #[tokio::test]
+async fn pairing_again_scopes_tokens_to_the_issuer() {
+    let srv = fresh().await;
+    let a = srv.pair("a", "macos").await;
+    let b = srv.pair("b", "macos").await;
+    let from_a = srv.issue_phone(&a).await;
+    let used = srv.issue_phone(&a).await;
+    assert_eq!(srv.redeem(&used, "d", "android").await.0, StatusCode::OK);
+    let from_b = srv.issue_phone(&b).await;
+    srv.pair("a", "android").await;
+    assert_eq!(srv.redeem(&from_a, "c", "android").await.0, StatusCode::FORBIDDEN);
+    assert_eq!(srv.redeem(&used, "d", "android").await.0, StatusCode::FORBIDDEN);
+    assert_eq!(srv.redeem(&from_b, "c", "android").await.0, StatusCode::OK);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn device_operations_follow_the_current_pairing() {
+    let srv = fresh().await;
+    let b = srv.pair("b", "android").await;
+    let request = json!({"kind": "phone"});
+    for platform in ["android", "macos"] {
+        let a = srv.pair("a", "macos").await;
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(3));
+        *srv.app.state.reader.admin_barrier.lock().unwrap() = Some(barrier.clone());
+        let ((issued, _), (removed, _), ()) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(
+                srv.send(reqwest::Method::POST, &a, "/v1/pairing/tokens", Some(&request)),
+                srv.send(reqwest::Method::DELETE, &a, "/v1/devices/b", None),
+                async {
+                    barrier.wait().await;
+                    srv.pair("a", platform).await;
+                    barrier.wait().await;
+                }
+            )
+        }).await.unwrap();
+        assert_eq!((issued, removed), (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED));
+        assert_eq!(srv.get(&b, "/v1/devices").await.0, StatusCode::OK);
+    }
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn pairing_preserves_independent_invitations() {
+    let srv = start(tempfile::tempdir().unwrap(), |c| c.api_tokens = vec!["td-token".to_owned()]).await;
+    let id = format!("taildrive:{}", ADMIN.1);
+    let first = srv.issue("phone").await;
+    let a = srv.pair(&id, "macos").await;
+    let from_a = srv.issue_phone(&a).await;
+    let second = srv.issue("phone").await;
+    srv.pair(&id, "android").await;
+    assert_eq!(srv.redeem(&from_a, "unused", "android").await.0, StatusCode::FORBIDDEN);
+    assert_eq!(srv.redeem(first["token"].as_str().unwrap(), "first", "android").await.0, StatusCode::OK);
+    assert_eq!(srv.redeem(second["token"].as_str().unwrap(), "second", "android").await.0, StatusCode::OK);
+
+    srv.pair("taildrive:api-token", "macos").await;
+    let third = srv.issue_phone("td-token").await;
+    assert_eq!(srv.send(reqwest::Method::DELETE, "td-token", "/v1/devices/taildrive:api-token", None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(srv.redeem(&third, "third", "android").await.0, StatusCode::OK);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn pairing_reads_earlier_invitation_rows() {
+    let srv = fresh().await;
+    let id = format!("taildrive:{}", ADMIN.1);
+    let first = srv.issue("phone").await;
+    let token = first["token"].as_str().unwrap();
+    let hash = sha(token.as_bytes());
+    let issuer = id.clone();
+    srv.app.state.reader.store.run(move |conn, _| {
+        assert_eq!(conn.execute("UPDATE pairing_tokens SET issued_by = ?1 WHERE token_hash = ?2", [issuer, hash])?, 1);
+        Ok(())
+    }).await.unwrap();
+    let srv = start(srv.stop().await, |_| {}).await;
+    srv.pair(&id, "macos").await;
+    srv.pair(&id, "android").await;
+    assert_eq!(srv.redeem(token, "first", "android").await.0, StatusCode::OK);
+    srv.stop().await;
+}
+
+#[tokio::test]
 async fn ended_tokens_stay_ended_when_the_clock_steps_back() {
     let srv = fresh().await;
     let mac = srv.pair("dev_mac", "macos").await;
@@ -483,6 +570,100 @@ async fn batch_rules_idempotency_and_exact_payload_bytes() {
     assert_eq!(srv.push(&a, "t", batch).await.1, body, "retry after success replays");
     let feed = srv.feed(&a, 0).await;
     assert_eq!(feed.iter().filter(|e| e["id"].as_str().is_some_and(|id| id.starts_with("n_t"))).count(), 20, "no duplicates");
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn unknown_book_retries_only_the_original_change_in_a_new_batch() {
+    let srv = fresh().await;
+    let a = srv.pair("a", "macos").await;
+    let book = fp(b"late");
+    let edit = change("edit", &book, "note", "n", 0, note("first"));
+    let batch = json!({"batchId":"old", "changes":[edit]}).to_string();
+    let original = srv.push_raw(&a, batch.clone()).await;
+    assert_eq!(original.0, StatusCode::OK);
+    let rejected: Value = serde_json::from_str(&original.1).unwrap();
+    assert_eq!(rejected["results"][0]["error"]["code"], "unknown_book");
+    assert_eq!(srv.one(&a, "early", edit.clone()).await, rejected["results"][0]);
+
+    let srv = start(srv.stop().await, |_| {}).await;
+    srv.register(&a, b"late", None, "pdf").await;
+    let changed = change("edit", &book, "note", "n", 0, note("different"));
+    assert_eq!(srv.one(&a, "reuse", changed).await["error"]["code"], "change_id_reused");
+    srv.app.state.reader.store.fail_next_push.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(srv.push(&a, "retry", vec![edit.clone()]).await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(srv.seq().await, 1);
+    let applied = srv.one(&a, "retry", edit.clone()).await;
+    assert_eq!(applied["status"], "applied");
+    assert_eq!(applied["version"], 1);
+    let next = change("next", &book, "note", "n", 1, note("later"));
+    assert_eq!(srv.one(&a, "next", next).await["version"], 2);
+    assert_eq!(srv.one(&a, "again", edit).await, applied);
+    assert_eq!(srv.push_raw(&a, batch).await, original);
+    assert_eq!(srv.record(&a, "note", "n").await["payload"], note("later"));
+    assert_eq!(srv.seq().await, 3);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn unknown_book_retry_preserves_intervening_edits_and_final_rejections() {
+    let srv = fresh().await;
+    let a = srv.pair("a", "macos").await;
+    let book = fp(b"late");
+    let edits = vec![
+        change("stale", &book, "note", "n", 0, note("old")),
+        tombstone("future", &book, "note", "m", 1),
+    ];
+    let (_, first) = srv.push(&a, "early", edits.clone()).await;
+    assert_eq!(first["results"][0]["error"]["code"], "unknown_book");
+    assert_eq!(first["results"][1]["error"]["code"], "unknown_book");
+    srv.register(&a, b"late", None, "pdf").await;
+    let bad = change("bad", &book, "note", "n", 1, note("invalid"));
+    assert_eq!(srv.one(&a, "bad", bad.clone()).await["error"]["code"], "bad_base");
+    for id in ["n", "m"] {
+        assert_eq!(srv.one(&a, id, change(id, &book, "note", id, 0, note("new"))).await["version"], 1);
+    }
+    assert_eq!(srv.one(&a, "still_bad", bad).await["error"]["code"], "bad_base");
+    let (_, retry) = srv.push(&a, "retry", edits.clone()).await;
+    assert_eq!(retry["results"][0]["status"], "conflict");
+    assert_eq!(retry["results"][1]["error"]["code"], "bad_base");
+    assert_eq!(srv.push(&a, "again", edits).await.1["results"], retry["results"]);
+    let head = srv.record(&a, "note", "n").await;
+    assert_eq!(head["payload"], note("new"));
+    assert_eq!(head["conflict"]["sides"][1]["payload"], note("old"));
+    assert_eq!(srv.record(&a, "note", "m").await["deleted"], false);
+    assert_eq!(srv.seq().await, 4);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn unknown_book_position_retry_cannot_overtake_a_later_page() {
+    let srv = fresh().await;
+    let a = srv.pair("a", "macos").await;
+    let b = srv.pair("b", "android").await;
+    let book = fp(b"late");
+    let position = |cid: &str, owner: &str, page: i64| {
+        let payload = json!({"bookId": book, "deviceId": owner, "locator": {"format": "pdf", "page": page}, "extras": {}});
+        change(cid, &book, "position", &format!("p_{book}_{owner}"), 0, payload)
+    };
+    let first = position("first", "a", 3);
+    let old = position("old", "a", 1);
+    let other = position("other", "b", 2);
+    let foreign = position("foreign", "a", 20);
+    let delete = tombstone("delete", &book, "position", &format!("p_{book}_a"), 0);
+    for (cred, edit) in [(&a, &old), (&b, &other), (&a, &first), (&b, &foreign), (&a, &delete)] {
+        assert_eq!(srv.one(cred, edit["changeId"].as_str().unwrap(), edit.clone()).await["error"]["code"], "unknown_book");
+    }
+    srv.register(&a, b"late", None, "pdf").await;
+    assert_eq!(srv.one(&b, "foreign_retry", foreign.clone()).await["error"]["code"], "not_owner");
+    assert_eq!(srv.one(&a, "owner_retry", foreign).await["error"]["code"], "not_owner");
+    assert_eq!(srv.one(&a, "delete_retry", delete).await["error"]["code"], "bad_request");
+    assert_eq!(srv.one(&a, "retry", first).await["status"], "applied");
+    assert_eq!(srv.one(&a, "fresh", position("fresh", "a", 10)).await["version"], 2);
+    assert_eq!(srv.one(&a, "retry_old", old).await["error"]["code"], "bad_base");
+    assert_eq!(srv.one(&b, "retry_other", other).await["error"]["code"], "bad_base");
+    assert_eq!(srv.seq().await, 3);
+    assert_eq!(srv.feed(&a, 0).await.last().unwrap()["payload"]["locator"]["page"], 10);
     srv.stop().await;
 }
 

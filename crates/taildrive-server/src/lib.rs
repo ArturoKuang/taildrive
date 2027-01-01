@@ -55,6 +55,7 @@ struct AppState {
     stream_signer: auth::StreamSigner,
     body_idle_timeout: Duration,
     shutdown_grace: Duration,
+    discards: upload_body::Discards,
 }
 
 impl App {
@@ -88,6 +89,7 @@ impl App {
                 stream_signer: auth::StreamSigner::new_ephemeral(),
                 body_idle_timeout: config.body_idle_timeout,
                 shutdown_grace: config.shutdown_grace,
+                discards: upload_body::Discards::new(),
             }),
         })
     }
@@ -117,20 +119,25 @@ impl App {
             let _ = tcp.set_nodelay(true);
         });
         let (stopping, stopped) = oneshot::channel();
+        let discards = self.state.discards.clone();
         let server = axum::serve(
             listener,
             self.router()
                 .into_make_service_with_connect_info::<SocketAddr>(),
         )
-        .with_graceful_shutdown(async {
+        .with_graceful_shutdown(async move {
             shutdown.await;
             let _ = stopping.send(());
+            discards.stop();
         })
         .into_future();
         let grace = self.state.shutdown_grace;
         // A client that stopped reading would otherwise keep the server from ever exiting.
         let deadline = async {
-            let _ = stopped.await;
+            tokio::select! {
+                _ = stopped => {}
+                () = self.state.drive.maintain() => {}
+            }
             sleep(grace).await;
         };
         let result = tokio::select! {

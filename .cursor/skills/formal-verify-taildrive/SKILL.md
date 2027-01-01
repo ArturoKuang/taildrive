@@ -5,12 +5,12 @@ description: Run and maintain TailDrive's formal verification suite — TLA+/TLC
 
 # Formal Verification Skill: `taildrive`
 
-Synchronized to commit **`8505599`** (`8505599ae19f9955e51d632468f679bf45035ee3`).
+Synchronized to commit **`dcefbad`** (`dcefbad4791fedfd8f08e83e1dc7b615df6d3107`).
 Manifest source of truth: `formal/manifest.json` (pinned `tla2tools.jar` SHA-256 `18e0d9caa517a6553ef50c7105191b1bfcfe5cc630bdbceefc087093e0520ce3`).
 
 ---
 
-## 1. Coverage Map (`sync_commit: 8505599`)
+## 1. Coverage Map (`sync_commit: dcefbad`)
 
 ### TLA+ Protocol & Concurrency Models (Gate G1)
 
@@ -27,8 +27,8 @@ Manifest source of truth: `formal/manifest.json` (pinned `tla2tools.jar` SHA-256
 - The sync model lets another client edit, create, delete or replace a path between the snapshot and the conditional upload or delete. An upload can also be refused because another one to the same path is in progress. The client can stop during a sync, including between the two steps of a conflict move. Each of these uses one of the `MaxEdits`. Keep `MaxEdits = 2`: with 3, `NoSilentEditLoss` also reports a user who deletes the folder that holds a conflict copy, because the ghost set does not track deliberate deletes of copies.
 - `StartSync` may forget baseline entries and postpone every `DeleteRemote` until a second pass agrees. Only Android postpones deletes, so both are optional steps. Forgetting uses one of the `MaxEdits`, except when the sync folder is empty, where both apps always forget everything. `RemoteDeleteEvidenceTest.kt` covers when Android forgets.
 - Once per behavior, a sync may end during an upload without learning whether the server saved the file, after a cancel or a crash. Both apps remember what they sent (`UnconfirmedUploads.kt`, `Checkpoint.sentUploads`), and `StartSync` takes exactly that content on the server for its own upload. They forget it after 15 minutes, so remembering is optional too.
-- The quota model serializes metadata and reservation mutations. The implementation uses the write side of an RwLock for mutations and permits concurrent read-side opens. Part assembly debits the same disk reservation as streaming writes. A completion conflict releases the quota claim and retains the verified parts. Every later attempt reserves its growth again. A selected response pins an immutable object until close or cancellation. Recovery drops staging files and moves outstanding publication intents into garbage. The model abstracts away buffers, stream caches and the order of independent garbage deletions.
-- Every `init_upload` opens its own session, because nothing tells two devices apart. Sessions of one path share one quota claim, and the first to complete ends the others, so an older client without `If-Match` cannot silently replace a file it never saw. `init_upload` may also end an idle session at the same path, and `expire_idle` ends sessions after a day. `abort` ends a session at any time, even while a part or completion is running, and that request rolls back when it commits. The quota model omits both time limits and treats all three as the same step, without the lock that the idle checks also need. A write that finds the disk too full ends expired sessions, collects their garbage and tries once more, which is a sequence of steps the model already allows.
+- The quota model serializes metadata and reservation mutations. The implementation uses the write side of an RwLock for mutations and permits concurrent read-side opens. Part assembly debits the same disk reservation as streaming writes. A completion conflict releases the quota claim and retains the verified parts. Every later attempt reserves its growth again. A selected response pins an immutable object until close or cancellation. Recovery drops staging files and moves outstanding publication intents into garbage. The model abstracts away buffers, stream caches and the order of independent garbage deletions. Local publication syncs the file and directory entries before metadata commit. Interrupted S3 multipart writes are outside the model. The server records their exact upload IDs before sending parts and skips locked records during recovery. See `tests/s3_restart.rs`.
+- Every `init_upload` opens its own session, because nothing tells two devices apart. Sessions of one path share one quota claim, and the first to complete ends the others, so an older client without `If-Match` cannot silently replace a file it never saw. `init_upload` may also end an idle session at the same path, and `expire_idle` ends sessions after a day. The hourly timer uses this same check under the reservation lock and skips sessions in use. `abort` ends a session at any time, even while a part or completion is running, and that request rolls back when it commits. The quota model omits both time limits and treats all three as the same step, without the lock that the idle checks also need. A write that finds the disk too full ends expired sessions, collects their garbage and tries once more, which is a sequence of steps the model already allows.
 - Reader live-payload validation precedes the SQLite transaction. Resolution identity includes the conflict ID. The replay and conflict harness tests cover these wire details. The model treats the request as one abstract identity. The core streaming hash now uses ring, with digest equivalence checked in the property harness.
 
 ### Rust Code-Level Formal Harnesses (Gate G2)
@@ -98,8 +98,8 @@ rm -rf "$META"
 
 ### `ReaderSyncProtocol`
 - **`SeqStrictlyMonotonic` & `SeqNeverDecreases`**: Global `meta.seq` never regresses, `record_versions` seqs strictly increase with version, and every live record holds a unique `seq`. *Prevents:* offline devices skipping edits or looping pull feeds forever.
-- **`IdempotentReplaySound`**: Replaying a committed `batchId`/`changeId` with an identical body returns the stored result without advancing `seq`; reusing an ID with a different body rejects `change_id_reused`; crash-before-commit rolls back atomically so retries apply cleanly once. *Prevents:* duplicate highlights/notes or phantom conflicts under mobile network retries.
-- **`PositionNeverConflicts`**: `kind: position` enforces owner-only writes, rejects deletes (`bad_request`), ignores `baseVersion`, fast-forwards on new payloads, and never opens a conflict. *Prevents:* spurious conflict badges on reading progress or cross-device position overwrites.
+- **`IdempotentReplaySound`** checks that identical batches and final results replay without advancing `seq`. Only `unknown_book` permits rechecking the same change in a new batch. `RetryTrace` adds one pre-registration change and up to three intervening writes. A retry cannot overwrite a later edit or use an unseen version to open or join a conflict. Changing the body gives `change_id_reused`. A crash before commit rolls back atomically.
+- **`PositionNeverConflicts`** covers owner-only writes, rejected deletes (`bad_request`) and updates independent of `baseVersion`. Fresh positions advance on differing content. An `unknown_book` retry cannot displace a later position on any device.
 - **`IdenticalContentNeverConflicts`**: Pushing content canonically equal to head or an open side is always a `noop`; every open conflict retains at least two canonically distinct sides. *Prevents:* redundant "2 versions" conflicts when two devices make identical edits or deletes.
 - **`NoSilentOverwrite`**: Every concurrent divergent edit (`baseVersion < head.version`) stays visible as either `head` or a side in `conflict_sides` until explicitly fast-forwarded or resolved. *Prevents:* silent loss of offline annotations.
 - **`BookRegisterDeterministic`**: `register_book` Rules 1 (`existing`), 2 (`attached` on matching `(format, docId)`), and 3 (`created`) execute atomically and never merge distinct formats. *Prevents:* split highlight histories after re-saving a PDF or cross-format corruption.
@@ -143,9 +143,9 @@ When TLC or a Rust formal harness fails:
 3. **Classify the root cause**:
    - **Real product bug**: the counterexample trace is reproducible in the actual Rust/Swift code (for example, an unguarded TOCTOU window, a missing commit-time re-check, or an unconditional `DELETE` racing with a concurrent edit). Fix the product code and add a regression test in the matching G2 harness.
    - **Spec drift**: the product code intentionally changed its contract or atomic boundary since `sync_commit` (check `./scripts/check-formal-drift.sh`), so the TLA+ model no longer matches the real implementation.
-4. **Known real-code edge cases audited at `8505599`** (do not mask these in models):
+4. **Known real-code edge cases audited at `dcefbad`** (do not mask these in models):
    - Requests without a precondition still overwrite or delete whatever is at the path: older app versions, and deletes a user confirms in an app. Sync writes are conditional, and the `unconditional_delete_race` and `unconditional_create_race` canaries show what happens without that.
-   - `reader/store.rs:673-677`: Fast-forwarding `head` while a conflict is open leaves `conflict_sides` unchanged, so the new `head` is absent from `conflict.sides` while the superseded head remains in side 0 (clients resolving conflicts must inspect `envelope.payload` alongside `conflict.sides`).
+   - In `reader/store.rs`, `apply_record` leaves `conflict_sides` unchanged when it fast-forwards an open conflict. The superseded head remains in side 0. Clients resolving conflicts must inspect `envelope.payload` alongside `conflict.sides`.
 
 ---
 

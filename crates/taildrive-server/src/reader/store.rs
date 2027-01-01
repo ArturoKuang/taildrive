@@ -128,10 +128,38 @@ pub(crate) struct Store {
     crash_before_commit: bool,
 }
 
-#[derive(Clone, Debug)]
 pub(crate) struct Device {
     pub id: String,
     pub kind: String,
+    credential_hash: String,
+}
+
+pub(crate) enum Admin {
+    Device(Device),
+    TailDrive(String),
+}
+
+pub(crate) fn taildrive_issuer(principal: &str) -> String {
+    format!("taildrive\x1f{principal}")
+}
+
+impl Admin {
+    fn verify(&self, tx: &Transaction<'_>) -> SyncResult<&str> {
+        let device = match self {
+            Self::TailDrive(issuer) => return Ok(issuer),
+            Self::Device(device) => device,
+        };
+        let current: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM devices WHERE id = ?1 AND credential_hash = ?2
+                            AND kind = 'mac' AND revoked_at IS NULL)",
+            params![device.id, device.credential_hash],
+            |row| row.get(0),
+        )?;
+        if !current {
+            return Err(SyncError::unauthorized("device session is no longer current"));
+        }
+        Ok(&device.id)
+    }
 }
 
 impl Store {
@@ -276,7 +304,7 @@ pub(crate) fn authenticate(conn: &Connection, credential: &str, now: OffsetDateT
         return Err(SyncError::unauthorized("device revoked"));
     }
     conn.execute("UPDATE devices SET last_seen_at = ?1 WHERE id = ?2", params![stamp(now), id])?;
-    Ok(Device { id, kind })
+    Ok(Device { id, kind, credential_hash: hash })
 }
 
 #[derive(Deserialize)]
@@ -286,28 +314,31 @@ pub(crate) struct TokenRequest {
 }
 
 pub(crate) fn issue_token(
-    conn: &Connection,
+    conn: &mut Connection,
     kind: &str,
-    issued_by: &str,
+    issuer: &Admin,
     pair_url: &str,
     now: OffsetDateTime,
 ) -> SyncResult<Vec<u8>> {
     if kind != "mac" && kind != "phone" {
         return Err(SyncError::bad("kind must be mac or phone"));
     }
+    let tx = conn.transaction()?;
+    let issued_by = issuer.verify(&tx)?;
     let mut secret = [0_u8; 24];
     rand::fill(&mut secret);
     let token = base32(&secret);
     let expires = now + time::Duration::seconds(PAIRING_TTL_SECONDS);
-    conn.execute(
+    tx.execute(
         "INSERT INTO pairing_tokens (token_hash, kind, issued_by, expires_at) VALUES (?1, ?2, ?3, ?4)",
         params![sha256_hex(&token), kind, issued_by, expires.unix_timestamp()],
     )?;
     let qr = format!(
         "readersync://pair?v=2&url={}&token={token}&server={}",
         query_escape(pair_url),
-        server_id(conn)?
+        server_id(&tx)?
     );
+    tx.commit()?;
     Ok(wire::canonical_bytes(&json!({ "expiresAt": stamp(expires), "qr": qr, "token": token })))
 }
 
@@ -366,6 +397,14 @@ pub(crate) fn redeem(conn: &mut Connection, body: &[u8], now: OffsetDateTime) ->
     rand::fill(&mut secret);
     let credential = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, secret);
     let created = stamp(now);
+    if let Some(principal) = request.device_id.strip_prefix("taildrive:") {
+        // Normalize earlier rows only when their origin is unambiguous.
+        tx.execute(
+            "UPDATE pairing_tokens SET issued_by = ?2
+             WHERE issued_by = ?1 AND NOT EXISTS (SELECT 1 FROM devices WHERE id = ?1)",
+            params![request.device_id, taildrive_issuer(principal)],
+        )?;
+    }
     // Re-redeeming rotates the credential, so the earlier one stops working (401).
     tx.execute(
         "INSERT INTO devices (id, name, platform, kind, app_version, credential_hash, created_at)
@@ -380,7 +419,7 @@ pub(crate) fn redeem(conn: &mut Connection, body: &[u8], now: OffsetDateTime) ->
     )?;
     // Only the token a device used last may answer it again.
     tx.execute(
-        "UPDATE pairing_tokens SET expires_at = 0 WHERE redeemed_device_id = ?1 AND token_hash <> ?2",
+        "UPDATE pairing_tokens SET expires_at = 0 WHERE (redeemed_device_id = ?1 OR issued_by = ?1) AND token_hash <> ?2",
         params![request.device_id, token_hash],
     )?;
     let response = wire::canonical_bytes(&json!({
@@ -410,8 +449,9 @@ pub(crate) fn list_devices(conn: &Connection) -> SyncResult<Vec<u8>> {
     Ok(wire::canonical_bytes(&json!({ "devices": devices })))
 }
 
-pub(crate) fn revoke(conn: &mut Connection, device_id: &str, now: OffsetDateTime) -> SyncResult<()> {
+pub(crate) fn revoke(conn: &mut Connection, actor: &Admin, device_id: &str, now: OffsetDateTime) -> SyncResult<()> {
     let tx = conn.transaction()?;
+    actor.verify(&tx)?;
     let found = tx.execute(
         "UPDATE devices SET revoked_at = COALESCE(revoked_at, ?1) WHERE id = ?2",
         params![stamp(now), device_id],
@@ -582,18 +622,23 @@ pub(crate) fn push(conn: &mut Connection, store: &Store, device_id: &str, body: 
 }
 
 fn apply(tx: &Transaction<'_>, device_id: &str, change: &Change) -> SyncResult<Value> {
-    if let Some((hash, result)) = tx
+    let prior = tx
         .query_row(
             "SELECT request_hash, result FROM applied_changes WHERE change_id = ?1",
             [&change.change_id],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )
-        .optional()?
-    {
-        if hash == change.hash {
-            return serde_json::from_str(&result).map_err(SyncError::internal);
+        .optional()?;
+    let retry_after_unknown_book = prior.is_some();
+    if let Some((hash, result)) = prior {
+        if hash != change.hash {
+            return Ok(rejection(&change.change_id, "change_id_reused", "changeId reused with a different body"));
         }
-        return Ok(rejection(&change.change_id, "change_id_reused", "changeId reused with a different body"));
+        let result: Value = serde_json::from_str(&result).map_err(SyncError::internal)?;
+        // §5.3: only this rejection is provisional. The original batch response stays immutable.
+        if result["status"] != "rejected" || result["error"]["code"] != "unknown_book" {
+            return Ok(result);
+        }
     }
     let book_live: bool = tx
         .query_row(
@@ -604,12 +649,13 @@ fn apply(tx: &Transaction<'_>, device_id: &str, change: &Change) -> SyncResult<V
     let result = if !book_live {
         rejection(&change.change_id, "unknown_book", "book is not registered")
     } else if change.kind == "position" {
-        apply_position(tx, device_id, change)?
+        apply_position(tx, device_id, change, retry_after_unknown_book)?
     } else {
-        apply_record(tx, device_id, change)?
+        apply_record(tx, device_id, change, retry_after_unknown_book)?
     };
     tx.execute(
-        "INSERT INTO applied_changes (change_id, device_id, request_hash, result) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO applied_changes (change_id, device_id, request_hash, result) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(change_id) DO UPDATE SET device_id = excluded.device_id, result = excluded.result",
         params![change.change_id, device_id, change.hash, String::from_utf8(wire::canonical_bytes(&result)).expect("utf8")],
     )?;
     Ok(result)
@@ -658,13 +704,25 @@ fn noop(change: &Change, version: i64, conflict_id: Option<&str>) -> Value {
     result
 }
 
-fn apply_position(tx: &Transaction<'_>, device_id: &str, change: &Change) -> SyncResult<Value> {
+fn apply_position(tx: &Transaction<'_>, device_id: &str, change: &Change, retry: bool) -> SyncResult<Value> {
     if let Some(code) = wire::position_rejection(&change.book_id, &change.id, change.payload.as_deref(), device_id, change.deleted) {
         let message = if code == "bad_request" { "positions are never deleted" } else { "position is owned by another device" };
         return Ok(rejection(&change.change_id, code, message));
     }
     let head = fetch(tx, &change.book_id, &change.kind, &change.id)?;
-    Ok(match wire::decide_position(head_of(&head), incoming(change)) {
+    let decision = wire::decide_position(head_of(&head), incoming(change));
+    // Even a different device's position would be displaced by a new highest seq (§3.4).
+    if retry && !matches!(decision, Decision::NoopHead(_)) {
+        let advanced: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM records WHERE book_id = ?1 AND kind = 'position')",
+            [&change.book_id],
+            |row| row.get(0),
+        )?;
+        if advanced {
+            return Ok(rejection(&change.change_id, "bad_base", "position advanced since the first push"));
+        }
+    }
+    Ok(match decision {
         Decision::Create => write_new(tx, device_id, change, 1, None, None)?,
         Decision::FastForward => {
             let head = head.expect("fast-forward has a head");
@@ -675,7 +733,7 @@ fn apply_position(tx: &Transaction<'_>, device_id: &str, change: &Change) -> Syn
     })
 }
 
-fn apply_record(tx: &Transaction<'_>, device_id: &str, change: &Change) -> SyncResult<Value> {
+fn apply_record(tx: &Transaction<'_>, device_id: &str, change: &Change, retry: bool) -> SyncResult<Value> {
     let head = fetch(tx, &change.book_id, &change.kind, &change.id)?;
     let conflict_id = head.as_ref().and_then(|h| h.conflict_id.clone());
     let sides = open_sides(tx, conflict_id.as_deref())?;
@@ -683,6 +741,10 @@ fn apply_record(tx: &Transaction<'_>, device_id: &str, change: &Change) -> SyncR
     let decision = wire::decide(head_of(&head), &side_views, incoming(change));
     Ok(match decision {
         Decision::Create => write_new(tx, device_id, change, 1, None, None)?,
+        // No version that appeared after registration was a valid base for the original edit.
+        Decision::FastForward | Decision::OpenConflict | Decision::AppendConflict if retry && change.base_version > 0 => {
+            rejection(&change.change_id, "bad_base", "record advanced since the first push")
+        }
         Decision::FastForward => {
             let head = head.expect("fast-forward has a head");
             // An open conflict stays open across a fast-forward of the head.

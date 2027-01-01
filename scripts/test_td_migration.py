@@ -51,7 +51,13 @@ if [ -n "$second" ]; then echo "$second" > "$STATE/dying"; else rm "$STATE/dying
 for file in "$STATE"/proc/*; do [ ! -f "$file" ] || echo "${file##*/} $(cat "$file")"; done""",
     # It always finds the process that asks. The exit status is 1 even then.
     "lsof": r"""fails lsof || echo "$PPID"; [ -z "$USERS" ] || echo "$USERS"; exit 1""",
-    "curl": r"""echo health >> "$STATE/calls"; ! fails health""",
+    "curl": r"""
+echo health >> "$STATE/calls"
+if fails "slow health"; then
+    if [ ! -f "$STATE/starting" ]; then touch "$STATE/starting"; exit 7; fi
+    if [ ! -f "$STATE/ready" ]; then touch "$STATE/ready"; exit 28; fi
+fi
+! fails health""",
     "rsync": r"""
 for path; do from=$to; to=$path; done
 echo "copy $(ls "$STATE/proc" | wc -l | tr -d ' ')" >> "$STATE/calls"
@@ -341,12 +347,22 @@ class StorageMigration(unittest.TestCase):
         self.load(GARAGE, SERVER)
         self.assertEqual(self.migrate().returncode, 0)
 
+    def test_waits_for_a_slow_server(self):
+        result = self.migrate(FAIL="slow health")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.calls[-3:], ["health"] * 3)
+        self.assertIn(f"{self.new}/garage/data", self.config.read_text())
+
     def test_does_not_go_back_once_garage_may_have_written(self):
         for fail in (f"late bootstrap {GARAGE}", f"bootstrap {GARAGE},unknown", f"bootstrap {SERVER}", "health"):
             with self.subTest(fail):
                 self.load(GARAGE, SERVER)
                 result = self.migrate(FAIL=fail)
                 self.assertNotEqual(result.returncode, 0)
+                if fail == "health":
+                    self.assertIn("/v1/health", result.stderr)
+                    self.assertGreater(result.calls.count("health"), 1)
+                    self.assertLessEqual(result.calls.count("health"), 60)
                 self.assertIn(f"{self.new}/garage/data", self.config.read_text())
                 backup, = self.home.glob(".taildrive/migration-backup.*")
                 self.assertIn(str(backup), result.stderr)

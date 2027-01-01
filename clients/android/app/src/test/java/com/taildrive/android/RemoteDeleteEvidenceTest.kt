@@ -444,13 +444,96 @@ class RemoteDeleteEvidenceTest : OfflineSyncTestCase() {
         assertEquals(listOf(".trashed-1767200000-old.md"), local("Notes").list()!!.toList())
     }
 
+    private fun heldDelete(path: String) = OfflineSyncSummary(
+        skippedErrors = 1,
+        pendingSaveNotices = listOf("$path: Delete held. Finish the pending save, then retry sync."),
+    )
+
+    @Test
+    fun aPendingSaveWithANewerServerCopyNeverSuggestsDeletion() = runBlocking {
+        seedNotes()
+        pin("Notes")
+        repo.putFile("Notes/top.md", "Changed elsewhere")
+        val pending = local("Notes/.pending-1-top.md")
+        pending.writeText("Still saving")
+        assertTrue(local("Notes/top.md").delete())
+
+        val summary = sync()
+        assertEquals(0, summary.totalChanges)
+        assertEquals("Changed elsewhere", repo.readText("Notes/top.md"))
+        assertEquals("Still saving", pending.readText())
+        assertFalse(local("Notes/top.md").exists())
+        assertEquals(
+            "1 item could not be synced. Notes/top.md: Server copy changed. Finish the pending save, then retry sync.",
+            summary.problemMessage(),
+        )
+    }
+
+    @Test
+    fun aTransferFailureTakesPriorityOverPendingSaves() = runBlocking {
+        seedNotes()
+        pin("Notes")
+        assertTrue(local("Notes/top.md").renameTo(local("Notes/.pending-1-top.md")))
+        local("Notes/new_big.md").writeText("Waiting to upload")
+        repo.onBeforeUpload = { throw DriveFailure("ERR_QUOTA_EXCEEDED", "Storage limit reached.", 507) }
+        val engine = OfflineSyncEngine(store, cacheDir)
+        val summary = engine.syncAccount("acct", repo)
+        assertEquals(0, summary.totalChanges)
+        assertServerIntact()
+        assertFalse(repo.exists("Notes/new_big.md"))
+        assertEquals(heldDelete("Notes/top.md").pendingSaveNotices, summary.pendingSaveNotices)
+        assertEquals(
+            "2 items could not be synced. Notes/new_big.md: Storage limit reached.",
+            engine.states.value["acct"]?.lastError,
+        )
+    }
+
+    @Test
+    fun aLaterFailureBeatsEvenAFullListOfPendingSaves() = runBlocking {
+        seedNotes()
+        pin("Notes")
+        for (name in listOf("2", "0", "1")) {
+            assertTrue(local("Notes/Daily/$name.md").renameTo(local("Notes/Daily/.pending-1-$name.md")))
+        }
+        val pending = sync()
+        assertEquals(3, pending.skippedErrors)
+        assertTrue(pending.problemMessage().orEmpty().contains("Notes/Daily/0.md"))
+        val error = OfflineSyncSummary(skippedErrors = 1, problems = listOf("Work/z.md: Storage limit reached."))
+        val expected = "4 items could not be synced. Work/z.md: Storage limit reached."
+        assertEquals(expected, (pending + error).problemMessage())
+        assertEquals(expected, (error + pending).problemMessage())
+    }
+
+    @Test
+    fun anAbandonedSaveExplainsTheHeldDeleteWithoutLosingEitherCopy() = runBlocking {
+        seedNotes()
+        pin("Notes")
+        val unfinished = local("Notes/.pending-1-top.md")
+        unfinished.writeText("Still saving")
+        assertEquals(OfflineSyncSummary(), sync())
+        assertTrue(local("Notes/top.md").delete())
+        val engine = OfflineSyncEngine(store, cacheDir)
+        repeat(3) {
+            val summary = engine.syncAccount("acct", repo)
+            assertServerIntact()
+            assertEquals("Still saving", unfinished.readText())
+            assertFalse(local("Notes/top.md").exists())
+            assertEquals(heldDelete("Notes/top.md"), summary)
+            assertEquals("1 item could not be synced. ${summary.pendingSaveNotices.single()}", engine.states.value["acct"]?.lastError)
+        }
+        assertTrue(unfinished.renameTo(local("Notes/top.md")))
+        assertEquals(OfflineSyncSummary(uploaded = 1), engine.syncAccount("acct", repo))
+        assertNull(engine.states.value["acct"]?.lastError)
+        assertEquals("Still saving", repo.readText("Notes/top.md"))
+    }
+
     @Test
     fun aFileAnAppIsStillWritingIsNeitherUploadedNorTakenForDeleted() = runBlocking {
         seedNotes()
         pin("Notes")
         // Android stores a file under this name until the app that writes it is done.
         assertTrue(local("Notes/top.md").renameTo(local("Notes/.pending-1767200000-top.md")))
-        repeat(2) { assertEquals(OfflineSyncSummary(), sync()) }
+        repeat(2) { assertEquals(heldDelete("Notes/top.md"), sync()) }
         assertServerIntact()
         local("Notes/.pending-1767200000-top.md").writeText("Top edited")
         assertTrue(local("Notes/.pending-1767200000-top.md").renameTo(local("Notes/top.md")))
@@ -471,7 +554,7 @@ class RemoteDeleteEvidenceTest : OfflineSyncTestCase() {
         }
         val pending = File(place.parentFile, "$hidden")
         assertTrue(place.renameTo(pending))
-        repeat(3) { assertEquals("$path as $name", OfflineSyncSummary(), sync()) }
+        repeat(3) { assertEquals("$path as $name", heldDelete(path), sync()) }
         assertEquals(text, repo.readText(path))
 
         pending.writeText("$text, edited")

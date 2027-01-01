@@ -120,6 +120,12 @@ export function Workspace({
   const refreshShares = () => setSharesRefresh((value) => value + 1);
 
   useEffect(() => {
+    // Search can hide an anchor. Unchecking or removing it ends the range.
+    const anchor = lastCheckedPath.current;
+    if (anchor && !checkedItems.some((item) => item.path === anchor)) lastCheckedPath.current = null;
+  }, [checkedItems]);
+
+  useEffect(() => {
     if (!fixture) return;
     setTab('drive');
     setPath('');

@@ -295,7 +295,7 @@ async fn put_file(
     headers: HeaderMap,
     body: Body,
 ) -> ApiResult<Response> {
-    let body = byte_stream(body);
+    let body = byte_stream(&app, body);
     let (path, _) = file_query(query)?;
     let size = content_length(&headers)?.ok_or_else(|| {
         ApiError::new(
@@ -397,7 +397,7 @@ async fn put_part(
     headers: HeaderMap,
     body: Body,
 ) -> ApiResult<StatusCode> {
-    let body = byte_stream(body);
+    let body = byte_stream(&app, body);
     let Path((id, part_num)) = path.map_err(|error| ApiError::bad(error.body_text()))?;
     let length = content_length(&headers)?;
     app.state
@@ -536,8 +536,8 @@ fn mime(path: &DrivePath, provided: Option<&str>) -> ApiResult<String> {
     }
 }
 
-fn byte_stream(body: Body) -> ByteStream {
-    Box::pin(UploadBody::new(body).map_err(|_| StorageError::BodyInterrupted))
+fn byte_stream(app: &App, body: Body) -> ByteStream {
+    Box::pin(UploadBody::new(body, &app.state.discards).map_err(|_| StorageError::BodyInterrupted))
 }
 
 fn write_status(created: bool) -> StatusCode {
