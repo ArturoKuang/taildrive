@@ -148,7 +148,7 @@ async fn admin(app: &App, reader: &Reader, peer: Peer, headers: &HeaderMap) -> S
         }
     }
     match auth::authenticate(peer.0, headers, &app.state.token_hashes) {
-        Ok(principal) => Ok(Admin::TailDrive(format!("taildrive:{}", principal.tailnet_user.unwrap_or_else(|| "api-token".to_owned())))),
+        Ok(principal) => Ok(Admin::TailDrive(store::taildrive_issuer(principal.tailnet_user.as_deref().unwrap_or("api-token")))),
         Err(_) => Err(SyncError::unauthorized("a mac device credential or TailDrive authentication is required")),
     }
 }

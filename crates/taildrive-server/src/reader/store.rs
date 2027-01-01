@@ -139,6 +139,10 @@ pub(crate) enum Admin {
     TailDrive(String),
 }
 
+pub(crate) fn taildrive_issuer(principal: &str) -> String {
+    format!("taildrive\x1f{principal}")
+}
+
 impl Admin {
     fn verify(&self, tx: &Transaction<'_>) -> SyncResult<&str> {
         let device = match self {
@@ -393,6 +397,14 @@ pub(crate) fn redeem(conn: &mut Connection, body: &[u8], now: OffsetDateTime) ->
     rand::fill(&mut secret);
     let credential = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, secret);
     let created = stamp(now);
+    if let Some(principal) = request.device_id.strip_prefix("taildrive:") {
+        // Normalize earlier rows only when their origin is unambiguous.
+        tx.execute(
+            "UPDATE pairing_tokens SET issued_by = ?2
+             WHERE issued_by = ?1 AND NOT EXISTS (SELECT 1 FROM devices WHERE id = ?1)",
+            params![request.device_id, taildrive_issuer(principal)],
+        )?;
+    }
     // Re-redeeming rotates the credential, so the earlier one stops working (401).
     tx.execute(
         "INSERT INTO devices (id, name, platform, kind, app_version, credential_hash, created_at)

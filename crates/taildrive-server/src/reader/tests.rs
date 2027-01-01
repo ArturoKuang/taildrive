@@ -93,6 +93,12 @@ impl Srv {
         response.json().await.unwrap()
     }
 
+    async fn issue_phone(&self, cred: &str) -> String {
+        let (status, body) = self.send(reqwest::Method::POST, cred, "/v1/pairing/tokens", Some(&json!({"kind": "phone"}))).await;
+        assert_eq!(status, StatusCode::OK);
+        body["token"].as_str().unwrap().to_owned()
+    }
+
     async fn redeem(&self, token: &str, device: &str, platform: &str) -> (StatusCode, Value) {
         let response = self
             .http
@@ -300,15 +306,10 @@ async fn pairing_again_scopes_tokens_to_the_issuer() {
     let srv = fresh().await;
     let a = srv.pair("a", "macos").await;
     let b = srv.pair("b", "macos").await;
-    let issue = async |cred: &str| {
-        let (status, body) = srv.send(reqwest::Method::POST, cred, "/v1/pairing/tokens", Some(&json!({"kind": "phone"}))).await;
-        assert_eq!(status, StatusCode::OK);
-        body["token"].as_str().unwrap().to_owned()
-    };
-    let from_a = issue(&a).await;
-    let used = issue(&a).await;
+    let from_a = srv.issue_phone(&a).await;
+    let used = srv.issue_phone(&a).await;
     assert_eq!(srv.redeem(&used, "d", "android").await.0, StatusCode::OK);
-    let from_b = issue(&b).await;
+    let from_b = srv.issue_phone(&b).await;
     srv.pair("a", "android").await;
     assert_eq!(srv.redeem(&from_a, "c", "android").await.0, StatusCode::FORBIDDEN);
     assert_eq!(srv.redeem(&used, "d", "android").await.0, StatusCode::FORBIDDEN);
@@ -339,6 +340,45 @@ async fn device_operations_follow_the_current_pairing() {
         assert_eq!((issued, removed), (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED));
         assert_eq!(srv.get(&b, "/v1/devices").await.0, StatusCode::OK);
     }
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn pairing_preserves_independent_invitations() {
+    let srv = start(tempfile::tempdir().unwrap(), |c| c.api_tokens = vec!["td-token".to_owned()]).await;
+    let id = format!("taildrive:{}", ADMIN.1);
+    let first = srv.issue("phone").await;
+    let a = srv.pair(&id, "macos").await;
+    let from_a = srv.issue_phone(&a).await;
+    let second = srv.issue("phone").await;
+    srv.pair(&id, "android").await;
+    assert_eq!(srv.redeem(&from_a, "unused", "android").await.0, StatusCode::FORBIDDEN);
+    assert_eq!(srv.redeem(first["token"].as_str().unwrap(), "first", "android").await.0, StatusCode::OK);
+    assert_eq!(srv.redeem(second["token"].as_str().unwrap(), "second", "android").await.0, StatusCode::OK);
+
+    srv.pair("taildrive:api-token", "macos").await;
+    let third = srv.issue_phone("td-token").await;
+    assert_eq!(srv.send(reqwest::Method::DELETE, "td-token", "/v1/devices/taildrive:api-token", None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(srv.redeem(&third, "third", "android").await.0, StatusCode::OK);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn pairing_reads_earlier_invitation_rows() {
+    let srv = fresh().await;
+    let id = format!("taildrive:{}", ADMIN.1);
+    let first = srv.issue("phone").await;
+    let token = first["token"].as_str().unwrap();
+    let hash = sha(token.as_bytes());
+    let issuer = id.clone();
+    srv.app.state.reader.store.run(move |conn, _| {
+        assert_eq!(conn.execute("UPDATE pairing_tokens SET issued_by = ?1 WHERE token_hash = ?2", [issuer, hash])?, 1);
+        Ok(())
+    }).await.unwrap();
+    let srv = start(srv.stop().await, |_| {}).await;
+    srv.pair(&id, "macos").await;
+    srv.pair(&id, "android").await;
+    assert_eq!(srv.redeem(token, "first", "android").await.0, StatusCode::OK);
     srv.stop().await;
 }
 
