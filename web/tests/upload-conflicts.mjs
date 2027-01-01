@@ -56,6 +56,12 @@ class Drive {
   /** Runs once, after a commit whose response is lost. */
   afterLoss = null;
   holdListing = null;
+  /** While set, requests need this Bearer token. */
+  token = null;
+  /** Requests to end a session that came without the token. */
+  refusedDiscards = 0;
+  /** While true, no request gets an answer. */
+  silent = false;
 
   put(path, bytes, type = 'file') {
     this.files.set(path, { type, sha256: type === 'file' ? sha(bytes) : null, size: bytes.length });
@@ -98,8 +104,14 @@ class Drive {
   async handle(req, res, url) {
     const { method } = req;
     const body = Buffer.concat(await req.toArray());
+    if (this.silent) return;
+    if (this.token && req.headers.authorization !== `Bearer ${this.token}`) {
+      if (method === 'DELETE') this.refusedDiscards++;
+      return fail(res, 401, 'ERR_UNAUTHORIZED', 'authentication required');
+    }
     if (url.pathname === '/v1/health') {
-      return send(res, 200, { status: 'ok', node: 'test', tailnet_user: 'tester', storage_driver: 'local-fs', quota });
+      const user = this.token ? null : 'tester';
+      return send(res, 200, { status: 'ok', node: 'test', tailnet_user: user, storage_driver: 'local-fs', quota });
     }
     if (url.pathname === '/v1/shares') return send(res, 200, { items: [] });
     if (url.pathname === '/v1/files' && method === 'GET') {
@@ -166,6 +178,23 @@ async function ended(drive) {
   for (let i = 0; drive.sessions.size && i < 100; i++) await new Promise((resolve) => { setTimeout(resolve, 50); });
   assert.equal(drive.sessions.size, 0, 'the server session is still open');
 }
+
+const tokenField = (page) => page.locator('input[type="password"]');
+
+/** Signs in with a token and leaves an upload waiting for Replace, with its session open. */
+async function conflictWithToken(page, drive) {
+  drive.token = 'secret';
+  await page.reload();
+  await tokenField(page).fill(drive.token);
+  await page.locator('button[type="submit"]').click();
+  await page.getByText('This folder is empty').waitFor();
+  drive.beforeCommit = () => drive.put(NAME, other);
+  await pick(page, mineLarge);
+  await refused(page, EXISTS);
+  assert.equal(drive.sessions.size, 1);
+}
+
+const signOut = (page) => page.getByRole('button', { name: 'Log out' }).click();
 
 /** [name, files on the drive when the page opens, steps] */
 const cases = [
@@ -327,6 +356,22 @@ const cases = [
     assert.equal(drive.sessions.size, 1);
     await page.goto('about:blank');
     await ended(drive);
+  }],
+  ['multipart: signing out after a conflict ends the session', {}, async (page, drive) => {
+    await conflictWithToken(page, drive);
+    await signOut(page);
+    await tokenField(page).waitFor();
+    await ended(drive);
+    assert.equal(drive.discarded, 1);
+    assert.equal(drive.refusedDiscards, 0);
+    holds(drive, other);
+  }],
+  ['multipart: signing out does not wait for a server that never answers', {}, async (page, drive) => {
+    await conflictWithToken(page, drive);
+    drive.silent = true;
+    await signOut(page);
+    await page.locator('.app-shell').waitFor({ state: 'detached', timeout: 1000 });
+    assert.equal(await page.evaluate(() => Object.values(localStorage).includes('secret')), false);
   }],
   ['multipart: leaving while the upload completes does not end it', {}, async (page, drive) => {
     let release;
