@@ -2070,6 +2070,75 @@ async fn a_session_left_by_a_closed_page_expires() {
 }
 
 #[tokio::test]
+async fn browser_policies_cover_the_router_and_allow_shared_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let web = tempfile::tempdir().unwrap();
+    std::fs::write(web.path().join("index.html"), "app").unwrap();
+    std::fs::create_dir_all(web.path().join("s/extra")).unwrap();
+    std::fs::write(web.path().join("s/extra/app.js"), "app").unwrap();
+    let mut cfg = config(&dir, 1000);
+    cfg.web_dir = Some(web.path().to_owned());
+    let server = Server::start(cfg, None).await;
+    let client = server.typed();
+    put(&client, "sample.txt", b"sample").await;
+    let share = client
+        .create_share(&CreateShareRequest {
+            path: "sample.txt".into(),
+            expires_in_seconds: 600,
+        })
+        .await
+        .unwrap();
+    let shared = server.url(&share.url);
+    let file = server.url("/v1/files/content?path=sample.txt&inline=1");
+    let http = &server.http;
+    let get = |path| http.get(server.url(path)).bearer_auth(TOKEN);
+    let content = || http.get(&file).bearer_auth(TOKEN);
+    for (request, status) in [
+        (http.get(server.url("/")), 200),
+        (http.get(server.url("/s/extra/app.js")), 200),
+        (get("/v1/health"), 200),
+        (get("/v1/reader/v1/health"), 200),
+        (get("/v1/shares"), 200),
+        (http.get(server.url("/v1/health")), 401),
+        (get("/v1/reader/v1/missing"), 404),
+        (get("/s/extra/path"), 404),
+        (http.get(&shared).header("range", "bytes=10-"), 416),
+        (http.post(&shared), 405),
+        (content(), 200),
+        (http.head(&file).bearer_auth(TOKEN), 200),
+        (content().header("range", "bytes=1-3"), 206),
+        (content().header("if-none-match", "*"), 304),
+        (content().header("range", "bytes=10-"), 416),
+    ] {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), status);
+        let headers = response.headers();
+        assert_eq!(headers["content-security-policy"], "frame-ancestors 'self'");
+        assert_eq!(headers["x-frame-options"], "SAMEORIGIN");
+        assert_eq!(headers["cross-origin-resource-policy"], "same-origin");
+        if status == 206 {
+            assert_eq!(headers["content-range"], "bytes 1-3/6");
+            assert_eq!(response.bytes().await.unwrap(), b"amp"[..]);
+        }
+    }
+    for (request, status) in [
+        (http.get(&shared), 200),
+        (http.head(&shared), 200),
+        (http.get(&shared).header("range", "bytes=1-3"), 206),
+        (http.get(&shared).header("if-none-match", "*"), 304),
+    ] {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), status);
+        let headers = response.headers();
+        assert_eq!(headers["cross-origin-resource-policy"], "cross-origin");
+        assert!(!headers.contains_key("content-security-policy"));
+        assert!(!headers.contains_key("x-frame-options"));
+        assert_eq!(headers["cache-control"], "private, no-store");
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn public_shares_are_read_only_expire_and_can_be_revoked() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(config(&dir, 200), None).await;

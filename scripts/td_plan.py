@@ -1,5 +1,6 @@
 """Pure change routing shared by previews, verification and the topic map."""
 import json
+import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,12 +42,14 @@ WEB_SETUP = Step("Web dependencies", ("./scripts/setup-web.sh",))
 WEB_BUILD = Step("Web build", ("npm", "run", "build"), "web")
 UI = [Step("Chromium", ("./node_modules/.bin/playwright", "install", "--only-shell", "chromium"), "web"),
       Step("Web fixtures", ("npm", "run", "test:ui"), "web", "web")]
+SERVER = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "debug/taildrive-server"
+WEB_SERVER = Step("Web app with server", ("node", "web/tests/embedding.mjs", str(SERVER)), counter="web")
 
 
 def client_checks():
     # Invoked after G0 typechecking and extension verification on the same checkout.
     return [*swift(), Step("Vite bundle", ("./node_modules/.bin/vite", "build"), "web"),
-            *UI, android()]
+            *UI, WEB_SERVER, android()]
 
 
 def formal_inputs(model):
@@ -92,6 +95,8 @@ def verification(files, *, all_checks=False, staged=False):
         steps.extend(swift())
     if web:
         steps.extend(UI)
+        if rust:  # Workspace tests build the debug server. Web-only checks stay standalone.
+            steps.append(WEB_SERVER)
     if mobile:
         steps.append(android())
         if native or touched("clients/android/scripts/"):

@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use axum::{
-    Json,
+    Extension, Json,
     body::Body,
     extract::{
         Path, Query, State,
@@ -379,24 +379,30 @@ pub(crate) async fn create_stream_ticket(
     ))
 }
 
+/// Marks only successful share responses, including ranges and revalidation.
+#[derive(Clone)]
+pub(crate) struct SharedFile;
+
 pub(crate) async fn get_share(
     State(app): State<App>,
     path: Result<Path<String>, PathRejection>,
     headers: HeaderMap,
-) -> ApiResult<Response> {
+) -> ApiResult<impl IntoResponse> {
     let Path(token) = path.map_err(|error| ApiError::bad(error.body_text()))?;
     let outcome = app.state.drive.open_share(token, &headers).await?;
-    serve_outcome(outcome, None, None, None, true)
+    let response = serve_outcome(outcome, None, None, None, true)?;
+    Ok((Extension(SharedFile), response))
 }
 
 pub(crate) async fn head_share(
     State(app): State<App>,
     path: Result<Path<String>, PathRejection>,
     headers: HeaderMap,
-) -> ApiResult<Response> {
+) -> ApiResult<impl IntoResponse> {
     let Path(token) = path.map_err(|error| ApiError::bad(error.body_text()))?;
     let entry = app.state.drive.head_share(token).await?;
-    serve_head(entry, &headers, None, None, None, true)
+    let response = serve_head(entry, &headers, None, None, None, true)?;
+    Ok((Extension(SharedFile), response))
 }
 
 #[cfg(test)]
