@@ -143,6 +143,28 @@ try {
     passed++;
   }
 
+  // Every way to end a selection must forget the previous Shift-click anchor.
+  for (const action of ['Clear', 'Download 1 selected', 'Uncheck', 'Uncheck all']) {
+    const { context, page, pageErrors } = await openFileList();
+    const first = page.getByRole('checkbox', { name: 'Select a.txt' });
+    await first.click();
+    if (action === 'Uncheck') {
+      await first.click();
+    } else if (action === 'Uncheck all') {
+      const header = page.getByRole('checkbox', { name: 'Select all items in this folder' });
+      await header.click();
+      await header.click();
+    } else {
+      await page.getByRole('button', { name: action, exact: true }).click();
+    }
+    assert.equal(await page.locator('.file-row input:checked').count(), 0);
+    await page.getByRole('checkbox', { name: 'Select d.txt' }).click({ modifiers: ['Shift'] });
+    assert.deepEqual(await page.locator('.file-row:has(input:checked) .file-name-text').allTextContents(), ['d.txt'], action);
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+    passed++;
+  }
+
   // Only matching rows participate in select-all. Download includes the hidden selection.
   {
     const { context, page, pageErrors } = await openFileList();

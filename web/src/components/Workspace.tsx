@@ -120,6 +120,11 @@ export function Workspace({
   const refreshShares = () => setSharesRefresh((value) => value + 1);
 
   useEffect(() => {
+    // Search can hide checked files without ending the selection.
+    if (!checkedItems.length) lastCheckedPath.current = null;
+  }, [checkedItems]);
+
+  useEffect(() => {
     if (!fixture) return;
     setTab('drive');
     setPath('');
