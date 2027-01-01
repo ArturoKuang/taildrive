@@ -766,9 +766,7 @@ async fn disk_floor_recheck_rolls_back_published_blob_after_disconnect() {
             .body("123")
     };
     let req = tokio::spawn(request("visible-error").send());
-    timeout(Duration::from_secs(5), storage.publish_entered.notified())
-        .await
-        .unwrap();
+    wait_for_publish(&storage).await;
     storage.measured_free.store(999, Ordering::SeqCst);
     storage.release_publish.notify_one();
     assert_error(
@@ -791,9 +789,7 @@ async fn disk_floor_recheck_rolls_back_published_blob_after_disconnect() {
         sha256_hex(b"123"),
     );
     socket.write_all(request.as_bytes()).await.unwrap();
-    timeout(Duration::from_secs(5), storage.publish_entered.notified())
-        .await
-        .unwrap();
+    wait_for_publish(&storage).await;
     socket.set_zero_linger().unwrap();
     drop(socket);
     storage.measured_free.store(999, Ordering::SeqCst);
@@ -3210,9 +3206,7 @@ async fn restart_reclaims_objects_published_before_metadata_commit() {
     let server = Server::start(config(&dir, 10000), Some(storage.clone())).await;
     let client = server.typed();
     let upload = tokio::spawn(async move { put(&client, "sample", b"xyz").await });
-    timeout(Duration::from_secs(5), storage.publish_entered.notified())
-        .await
-        .unwrap();
+    wait_for_publish(&storage).await;
 
     // Snapshot persistent state while publish is blocked. The restarted copy has
     // no in-memory rollback guard, as after abrupt process termination.
