@@ -87,6 +87,7 @@ struct PreferencesView: View {
                 .font(.caption)
                 .foregroundStyle(DriveTextStyle.metadata)
                 .fixedSize(horizontal: false, vertical: true)
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             Divider()
             updateFields
         }
