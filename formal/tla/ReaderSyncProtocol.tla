@@ -180,7 +180,7 @@ AppliedStatuses ==
 
 Init ==
     /\ retry = [kind |-> "none", base |-> 0, content |-> TombstoneContent,
-                status |-> "none", intervening |-> FALSE]
+                status |-> "none", before |-> 0]
     /\ seq = 0
     /\ bookFiles = [s \in Shas |-> "NONE"]
     /\ bookDocIds = [k \in Formats \X RealDocIds |-> "NONE"]
@@ -560,29 +560,33 @@ OrdinaryStep ==
     \/ ToggleDiskFull
 
 \* In addition to all ordinary schedules, follow one pre-registration
-\* submission through registration, an optional intervening write, and
+\* submission through registration, up to three intervening writes, and
 \* repeated retries. The first batch always contains unknown_book, even
 \* once the changeId has a final result. Hash equality abstracts the body.
 RetryResult(oldBatch, sameBody) ==
     IF oldBatch /\ sameBody THEN "unknown_book" ELSE Replay(retry.status, sameBody)
 
-Recheck ==
+RetryOutcome ==
     LET inc == retry.content
         position == retry.kind = "position"
         owner == CHOOSE d \in Devices : TRUE
         later == IF position THEN \E d \in Devices : posRec[d].present ELSE head.present
         dec == IF position THEN DecidePosition(posRec[owner], FALSE, inc.payload)
                ELSE Decide(head, conflict.sides, retry.base, inc)
-        result == CASE dec \in {"NoopHead", "NoopConflict"} -> "noop"
-                    [] dec \in {"OpenConflict", "AppendConflict"} -> "conflict"
-                    [] dec \in {"RejectBadBase", "FastForward"} -> "bad_base"
-                    [] position /\ later /\ dec = "Create" -> "bad_base"
-                    [] OTHER -> "applied"
+    IN CASE dec \in {"NoopHead", "NoopConflict"} -> "noop"
+         [] dec \in {"OpenConflict", "AppendConflict"} -> IF retry.base = 0 THEN "conflict" ELSE "bad_base"
+         [] dec \in {"RejectBadBase", "FastForward"} -> "bad_base"
+         [] position /\ later /\ dec = "Create" -> "bad_base"
+         [] OTHER -> "applied"
+
+Recheck ==
+    LET result == RetryOutcome
+        owner == CHOOSE d \in Devices : TRUE
     IN
-    /\ retry' = [retry EXCEPT !.status = result, !.intervening = later]
+    /\ retry' = [retry EXCEPT !.status = result, !.before = seq]
     /\ IF result \in {"noop", "bad_base"} THEN UNCHANGED vars
-       ELSE IF position THEN PushPosition(owner, owner, 0, FALSE, inc.payload)
-       ELSE PushFreshNote(retry.base, inc)
+       ELSE IF retry.kind = "position" THEN PushPosition(owner, owner, 0, FALSE, retry.content.payload)
+       ELSE PushFreshNote(retry.base, retry.content)
 
 RetryTrace ==
     IF retry.kind = "none" THEN
@@ -591,12 +595,12 @@ RetryTrace ==
         /\ \E k \in {"note", "position"}, b \in {0,1}, inc \in CanonContents :
             /\ k = "note" \/ (~inc.deleted /\ b = 0)
             /\ retry' = [kind |-> k, base |-> b, content |-> inc,
-                         status |-> "unknown_book", intervening |-> FALSE]
+                         status |-> "unknown_book", before |-> 0]
     ELSE
         \/ /\ ~PrimaryBookLive /\ RegisterBook(BookSpec(PrimarySha)) /\ UNCHANGED retry
-        \/ /\ PrimaryBookLive /\ seq = 1 /\ retry.status = "unknown_book"
+        \/ /\ PrimaryBookLive /\ seq <= MaxChanges /\ retry.status = "unknown_book"
            /\ UNCHANGED retry
-           /\ IF retry.kind = "note" THEN \E inc \in CanonContents : PushFreshNote(0, inc)
+           /\ IF retry.kind = "note" THEN \E b \in {0, head.version}, inc \in CanonContents : PushFreshNote(b, inc)
               ELSE \E d \in Devices, p \in Payloads : PushPosition(d, d, 0, FALSE, p)
         \/ \E oldBatch, sameBody \in BOOLEAN :
              IF PrimaryBookLive /\ RetryResult(oldBatch, sameBody) = "recheck"
@@ -663,10 +667,14 @@ IdempotentReplaySound ==
           /\ RetryResult(TRUE, TRUE) = "unknown_book"
           /\ RetryResult(FALSE, FALSE) = "change_id_reused"
           /\ RetryResult(FALSE, TRUE) = (IF retry.status = "unknown_book" THEN "recheck" ELSE retry.status)
-          /\ (retry.status /= "unknown_book" /\ ~retry.intervening /\ retry.base = 0 => retry.status = "applied")
-          /\ (retry.status = "conflict" => conflict.open /\ retry.content \in conflict.sides /\ seq = 3)
-          /\ (retry.status = "applied" => ~retry.intervening /\ seq = 2)
-          /\ (retry.status \in {"bad_base", "noop"} => seq = (IF retry.intervening THEN 2 ELSE 1)))
+          \* Check the decision even at the sequence bound, where TLC cannot take another write.
+          /\ (PrimaryBookLive /\ retry.status = "unknown_book" /\ retry.base > 0 =>
+                 RetryOutcome \in {"bad_base", "noop"})
+          /\ (retry.before = 1 /\ retry.base = 0 => retry.status = "applied")
+          /\ (retry.status = "conflict" => retry.base = 0 /\ conflict.open /\
+                 retry.content \in conflict.sides /\ seq = retry.before + 1)
+          /\ (retry.status = "applied" => retry.before = 1 /\ seq = 2)
+          /\ (retry.status \in {"bad_base", "noop"} => seq = retry.before))
     /\ \A i \in 1..MaxChanges :
            /\ (i >= nextCid => ~appliedChanges[i].present)
            /\ (i < nextCid =>

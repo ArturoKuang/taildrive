@@ -898,10 +898,32 @@ impl RefModel {
             return Ok(());
         }
 
-        // The first push could not have observed a version created after registration.
-        if base_version > head_snapshot.version
-            || (prior.is_some() && base_version == head_snapshot.version)
+        if base_version < head_snapshot.version
+            && let Some(ref cid) = head_snapshot.open_conflict_id
         {
+            let conflict = self.conflicts.get(cid).expect("open conflict exists");
+            if conflict
+                .sides
+                .iter()
+                .any(|s| same_state(s.deleted, s.payload.as_ref(), deleted, payload_opt.as_ref()))
+            {
+                let expected = json!({
+                    "changeId": change_id,
+                    "status": "noop",
+                    "version": head_snapshot.version,
+                    "conflictId": cid,
+                });
+                if !json_eq(actual, &expected) {
+                    return Err(format!("noop conflict expected {expected}, got {actual}"));
+                }
+                self.applied_changes
+                    .insert(change_id, (chg_hash, actual.clone()));
+                return Ok(());
+            }
+        }
+
+        // The first push could not have observed a version created after registration.
+        if base_version > head_snapshot.version || (prior.is_some() && base_version > 0) {
             if actual["status"].as_str() != Some("rejected")
                 || actual["error"]["code"].as_str() != Some("bad_base")
             {
@@ -950,28 +972,7 @@ impl RefModel {
             return Ok(());
         }
 
-        // base_version < head_snapshot.version -> check open conflict sides
         if let Some(ref cid) = head_snapshot.open_conflict_id {
-            let conflict = self.conflicts.get(cid).expect("open conflict exists");
-            if conflict
-                .sides
-                .iter()
-                .any(|s| same_state(s.deleted, s.payload.as_ref(), deleted, payload_opt.as_ref()))
-            {
-                let expected = json!({
-                    "changeId": change_id,
-                    "status": "noop",
-                    "version": head_snapshot.version,
-                    "conflictId": cid,
-                });
-                if !json_eq(actual, &expected) {
-                    return Err(format!("noop conflict expected {expected}, got {actual}"));
-                }
-                self.applied_changes
-                    .insert(change_id, (chg_hash, actual.clone()));
-                return Ok(());
-            }
-
             // Append new side to existing open conflict
             self.seq += 1;
             let seq = self.seq;
@@ -2675,6 +2676,77 @@ async fn run_seeded_trace(seed: u64, steps: usize, stats: &mut CoverageStats) {
             .unwrap_or_else(|err| panic!("INVARIANT VIOLATION at seed={seed} step={step}: {err}"));
     }
 
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn retry_cannot_claim_a_base_created_after_registration() {
+    let srv = TestServer::start().await;
+    let mut model = RefModel::default();
+    let a = srv.pair("a", "macos").await;
+    let b = srv.pair("b", "android").await;
+    let sha = sha256_hex(b"book");
+    let book = format!("sha256:{sha}");
+    let notes = |label: &str, base: i64| {
+        ["plain", "open"].map(|id| {
+            json!({
+                "changeId": format!("{id}-{label}"), "bookId": book, "kind": "note", "id": id,
+                "baseVersion": base, "deleted": false, "payload": {"body": label}
+            })
+        })
+    };
+    let push = async |model: &mut RefModel, device: &str, batch: &str, changes: Value| {
+        let body = json!({"batchId": batch, "changes": changes});
+        let cred = if device == "a" { &a } else { &b };
+        let (status, bytes, resp) = srv
+            .send_json(Method::POST, cred, "/v1/changes", Some(&body))
+            .await;
+        model
+            .apply_push_batch(device, &body, status, &bytes, &resp)
+            .unwrap_or_else(|e| panic!("{batch}: {e}, results={}", resp["results"]));
+        resp["results"].clone()
+    };
+    let early = json!(notes("early", 1));
+    push(&mut model, "a", "first", early.clone()).await;
+    let mut same = notes("same", 1);
+    same[0]["payload"]["body"] = json!("v2");
+    same[1]["payload"]["body"] = json!("other");
+    push(&mut model, "a", "same", json!(same)).await;
+    let req = json!({"sha256": sha, "size": 4, "format": "pdf", "title": "A", "filename": "a.pdf"});
+    let (status, _, resp) = srv
+        .send_json(Method::POST, &b, "/v1/books", Some(&req))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    model
+        .apply_register(
+            RegisterArgs {
+                device_id: "b",
+                sha: &sha,
+                size: 4,
+                format: "pdf",
+                doc_id: None,
+                title: "A",
+                filename: "a.pdf",
+            },
+            &resp,
+        )
+        .unwrap();
+    push(&mut model, "b", "create", json!(notes("v1", 0))).await;
+    push(&mut model, "b", "edit", json!(notes("v2", 1))).await;
+    push(&mut model, "a", "side", json!([notes("other", 0)[1]])).await;
+    let before = model.seq;
+    let results = push(&mut model, "a", "retry", early.clone()).await;
+    assert_eq!(results[0]["error"]["code"], "bad_base", "{results}");
+    assert_eq!(results[1]["error"]["code"], "bad_base", "{results}");
+    assert_eq!(push(&mut model, "a", "again", early).await, results);
+    let noops = push(&mut model, "a", "same_again", json!(same)).await;
+    assert_eq!(noops[0]["status"], "noop");
+    assert_eq!(noops[1]["status"], "noop");
+    assert_eq!(model.seq, before);
+    verify_invariants(&model, &capture_snapshot(&srv, &a, &model, 2).await).unwrap();
+    let valid = push(&mut model, "a", "fresh", json!(notes("fresh", 1))).await;
+    assert_eq!(valid[0]["status"], "conflict");
+    assert_eq!(valid[1]["status"], "conflict");
     srv.stop().await;
 }
 

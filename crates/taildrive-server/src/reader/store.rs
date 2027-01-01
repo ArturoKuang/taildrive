@@ -702,7 +702,9 @@ fn apply_record(tx: &Transaction<'_>, device_id: &str, change: &Change, retry: b
     Ok(match decision {
         Decision::Create => write_new(tx, device_id, change, 1, None, None)?,
         // No version that appeared after registration was a valid base for the original edit.
-        Decision::FastForward if retry => rejection(&change.change_id, "bad_base", "record advanced since the first push"),
+        Decision::FastForward | Decision::OpenConflict | Decision::AppendConflict if retry && change.base_version > 0 => {
+            rejection(&change.change_id, "bad_base", "record advanced since the first push")
+        }
         Decision::FastForward => {
             let head = head.expect("fast-forward has a head");
             // An open conflict stays open across a fast-forward of the head.
