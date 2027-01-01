@@ -128,10 +128,34 @@ pub(crate) struct Store {
     crash_before_commit: bool,
 }
 
-#[derive(Clone, Debug)]
 pub(crate) struct Device {
     pub id: String,
     pub kind: String,
+    credential_hash: String,
+}
+
+pub(crate) enum Admin {
+    Device(Device),
+    TailDrive(String),
+}
+
+impl Admin {
+    fn verify(&self, tx: &Transaction<'_>) -> SyncResult<&str> {
+        let device = match self {
+            Self::TailDrive(issuer) => return Ok(issuer),
+            Self::Device(device) => device,
+        };
+        let current: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM devices WHERE id = ?1 AND credential_hash = ?2
+                            AND kind = 'mac' AND revoked_at IS NULL)",
+            params![device.id, device.credential_hash],
+            |row| row.get(0),
+        )?;
+        if !current {
+            return Err(SyncError::unauthorized("device session is no longer current"));
+        }
+        Ok(&device.id)
+    }
 }
 
 impl Store {
@@ -276,7 +300,7 @@ pub(crate) fn authenticate(conn: &Connection, credential: &str, now: OffsetDateT
         return Err(SyncError::unauthorized("device revoked"));
     }
     conn.execute("UPDATE devices SET last_seen_at = ?1 WHERE id = ?2", params![stamp(now), id])?;
-    Ok(Device { id, kind })
+    Ok(Device { id, kind, credential_hash: hash })
 }
 
 #[derive(Deserialize)]
@@ -286,28 +310,31 @@ pub(crate) struct TokenRequest {
 }
 
 pub(crate) fn issue_token(
-    conn: &Connection,
+    conn: &mut Connection,
     kind: &str,
-    issued_by: &str,
+    issuer: &Admin,
     pair_url: &str,
     now: OffsetDateTime,
 ) -> SyncResult<Vec<u8>> {
     if kind != "mac" && kind != "phone" {
         return Err(SyncError::bad("kind must be mac or phone"));
     }
+    let tx = conn.transaction()?;
+    let issued_by = issuer.verify(&tx)?;
     let mut secret = [0_u8; 24];
     rand::fill(&mut secret);
     let token = base32(&secret);
     let expires = now + time::Duration::seconds(PAIRING_TTL_SECONDS);
-    conn.execute(
+    tx.execute(
         "INSERT INTO pairing_tokens (token_hash, kind, issued_by, expires_at) VALUES (?1, ?2, ?3, ?4)",
         params![sha256_hex(&token), kind, issued_by, expires.unix_timestamp()],
     )?;
     let qr = format!(
         "readersync://pair?v=2&url={}&token={token}&server={}",
         query_escape(pair_url),
-        server_id(conn)?
+        server_id(&tx)?
     );
+    tx.commit()?;
     Ok(wire::canonical_bytes(&json!({ "expiresAt": stamp(expires), "qr": qr, "token": token })))
 }
 
@@ -410,8 +437,9 @@ pub(crate) fn list_devices(conn: &Connection) -> SyncResult<Vec<u8>> {
     Ok(wire::canonical_bytes(&json!({ "devices": devices })))
 }
 
-pub(crate) fn revoke(conn: &mut Connection, device_id: &str, now: OffsetDateTime) -> SyncResult<()> {
+pub(crate) fn revoke(conn: &mut Connection, actor: &Admin, device_id: &str, now: OffsetDateTime) -> SyncResult<()> {
     let tx = conn.transaction()?;
+    actor.verify(&tx)?;
     let found = tx.execute(
         "UPDATE devices SET revoked_at = COALESCE(revoked_at, ?1) WHERE id = ?2",
         params![stamp(now), device_id],

@@ -317,6 +317,32 @@ async fn pairing_again_scopes_tokens_to_the_issuer() {
 }
 
 #[tokio::test]
+async fn device_operations_follow_the_current_pairing() {
+    let srv = fresh().await;
+    let b = srv.pair("b", "android").await;
+    let request = json!({"kind": "phone"});
+    for platform in ["android", "macos"] {
+        let a = srv.pair("a", "macos").await;
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(3));
+        *srv.app.state.reader.admin_barrier.lock().unwrap() = Some(barrier.clone());
+        let ((issued, _), (removed, _), ()) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(
+                srv.send(reqwest::Method::POST, &a, "/v1/pairing/tokens", Some(&request)),
+                srv.send(reqwest::Method::DELETE, &a, "/v1/devices/b", None),
+                async {
+                    barrier.wait().await;
+                    srv.pair("a", platform).await;
+                    barrier.wait().await;
+                }
+            )
+        }).await.unwrap();
+        assert_eq!((issued, removed), (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED));
+        assert_eq!(srv.get(&b, "/v1/devices").await.0, StatusCode::OK);
+    }
+    srv.stop().await;
+}
+
+#[tokio::test]
 async fn ended_tokens_stay_ended_when_the_clock_steps_back() {
     let srv = fresh().await;
     let mac = srv.pair("dev_mac", "macos").await;
