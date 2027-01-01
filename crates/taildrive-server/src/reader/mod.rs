@@ -335,7 +335,7 @@ async fn get_blob(State(app): State<App>, headers: HeaderMap, Path(sha): Path<St
 async fn put_blob(State(app): State<App>, headers: HeaderMap, Path(sha): Path<String>, body: Body) -> SyncResult<Response> {
     let reader = reader(&app);
     device(&reader, &headers).await?;
-    let body = Body::from_stream(UploadBody::new(body));
+    let body = Body::from_stream(UploadBody::new(body, &app.state.discards));
     let sha = blob_sha(sha)?;
     to_the_end(async move { reader.blobs.put(&reader.store, sha, &headers, body).await }).await
 }

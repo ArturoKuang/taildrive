@@ -1045,6 +1045,64 @@ async fn rejected_upload_reports_its_error_instead_of_a_connection_reset() {
     server.stop().await;
 }
 
+/// Sends the head of an upload and the first half of its body.
+async fn half_upload(server: &Server, path: &str, body: &[u8]) -> TcpStream {
+    let mut socket = TcpStream::connect(server.addr).await.unwrap();
+    let head = format!(
+        "PUT /v1/files?path={path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: {}\r\nX-Content-SHA256: {}\r\n\r\n",
+        server.addr,
+        body.len(),
+        sha256_hex(body),
+    );
+    socket.write_all(head.as_bytes()).await.unwrap();
+    socket.write_all(&body[..body.len() / 2]).await.unwrap();
+    socket
+}
+
+async fn status_line(socket: &mut TcpStream) -> String {
+    let mut status = [0; 12];
+    socket.read_exact(&mut status).await.unwrap();
+    String::from_utf8(status.to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn shutdown_does_not_wait_for_the_rest_of_a_rejected_upload() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(config(&dir, 1000), None).await;
+    let mut silent = half_upload(&server, "big.bin", &[b'x'; 200_000]).await;
+    assert_eq!(status_line(&mut silent).await, "HTTP/1.1 507");
+    // `stop` fails when the server needs more than five seconds.
+    server.stop().await;
+    drop(silent);
+}
+
+#[tokio::test]
+async fn uploads_that_still_arrive_during_shutdown_get_their_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(config(&dir, 300_000), None).await;
+    let (good, big) = (vec![b'g'; 200_000], vec![b'b'; 400_000]);
+    let mut accepted = half_upload(&server, "good.bin", &good).await;
+    let mut rejected = half_upload(&server, "big.bin", &big).await;
+    let _silent = half_upload(&server, "silent.bin", &big).await;
+    sleep(Duration::from_millis(200)).await;
+
+    let Server { shutdown, task, .. } = server;
+    shutdown.send(()).unwrap();
+    // In total longer than the server waits for a silent client, but never that long without a byte.
+    for part in big[big.len() / 2..].chunks(20_000) {
+        sleep(Duration::from_millis(250)).await;
+        rejected.write_all(part).await.unwrap();
+    }
+    assert_eq!(status_line(&mut rejected).await, "HTTP/1.1 507");
+    accepted.write_all(&good[good.len() / 2..]).await.unwrap();
+    assert_eq!(status_line(&mut accepted).await, "HTTP/1.1 201");
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 #[tokio::test]
 async fn shutdown_does_not_wait_for_a_client_that_stopped_reading() {
     let dir = tempfile::tempdir().unwrap();
