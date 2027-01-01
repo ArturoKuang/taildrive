@@ -179,6 +179,268 @@ final class TailDriveSyncKitTests: XCTestCase {
         }
     }
 
+    /// Completes another device's change from inside a sync callback.
+    private func race(_ change: @escaping () throws -> Void) {
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            defer { done.signal() }
+            do { try change() } catch { XCTFail("Competing change failed: \(error)") }
+        }
+        XCTAssertEqual(done.wait(timeout: .now() + 10), .success)
+    }
+
+    private func makeWorker(_ server: URL, folder: URL, root: URL) throws -> SyncWorker {
+        let worker = try SyncWorker(
+            configuration: DriveConfiguration(server: server, folder: folder), client: makeClient(server),
+            stateDirectory: root.appendingPathComponent("state")
+        )
+        worker.control.setRunning(true)
+        return worker
+    }
+
+    func testRemoteDeleteKeepsAVersionUploadedDuringTheSync() throws {
+        try withTestServer { server, root in
+            let other = try makeClient(server)
+            let folder = root.appendingPathComponent("mirror")
+            let worker = try makeWorker(server, folder: folder, root: root)
+            let notes = folder.appendingPathComponent("Notes")
+            try FileManager.default.createDirectory(at: notes, withIntermediateDirectories: true)
+            let file = notes.appendingPathComponent("report.txt")
+            try Data("baseline".utf8).write(to: file)
+            try worker.sync { _ in }
+
+            try FileManager.default.removeItem(at: notes)
+            let edit = root.appendingPathComponent("edit.txt")
+            try Data("edited on another device".utf8).write(to: edit)
+            let baseline = try other.listFiles(path: "Notes", cursor: nil, limit: nil).items.first?.etag
+            var raced = false
+            var rescan = false
+            try worker.sync { update in
+                if case .rescan = update { rescan = true }
+                // Folder summaries arrive after planning and before the delete wave.
+                guard case .folders = update, !raced else { return }
+                raced = true
+                self.race {
+                    _ = try other.uploadFile(
+                        remotePath: "Notes/report.txt", localFilePath: edit.path, ifMatch: baseline
+                    )
+                }
+            }
+            XCTAssertTrue(raced)
+            XCTAssertEqual(
+                try other.listFiles(path: "Notes", cursor: nil, limit: nil).items.map(\.sha256),
+                [try hashFileSha256(localPath: edit.path)]
+            )
+            XCTAssertTrue(rescan)
+
+            try worker.sync { _ in }
+            XCTAssertEqual(try Data(contentsOf: file), try Data(contentsOf: edit))
+        }
+    }
+
+    func testRemoteFolderDeleteKeepsAFileThatReplacedTheFolder() throws {
+        try withTestServer { server, root in
+            let other = try makeClient(server)
+            let folder = root.appendingPathComponent("mirror")
+            let worker = try makeWorker(server, folder: folder, root: root)
+            let notes = folder.appendingPathComponent("Notes")
+            try FileManager.default.createDirectory(at: notes, withIntermediateDirectories: true)
+            try worker.sync { _ in }
+
+            try FileManager.default.removeItem(at: notes)
+            let replacement = root.appendingPathComponent("replacement.txt")
+            try Data("now a file".utf8).write(to: replacement)
+            var raced = false
+            try worker.sync { update in
+                guard case .folders = update, !raced else { return }
+                raced = true
+                self.race {
+                    _ = try other.deletePath(path: "Notes", recursive: true)
+                    _ = try other.uploadFile(remotePath: "Notes", localFilePath: replacement.path, ifMatch: nil)
+                }
+            }
+            XCTAssertTrue(raced)
+            XCTAssertEqual(try other.listFiles(path: "", cursor: nil, limit: nil).items.map(\.kind), [.file])
+
+            try worker.sync { _ in }
+            XCTAssertEqual(try Data(contentsOf: notes), Data("now a file".utf8))
+        }
+    }
+
+    func testNewFileUploadNeverOverwritesAFileCreatedDuringTheSync() throws {
+        // One request, then a multipart upload that only learns of the race on completion.
+        for size in [16, 5 * 1024 * 1024] {
+            try withTestServer { server, root in
+                let other = try makeClient(server)
+                let folder = root.appendingPathComponent("mirror")
+                let worker = try makeWorker(server, folder: folder, root: root)
+                let file = folder.appendingPathComponent("new.txt")
+                let mine = Data(repeating: 1, count: size)
+                let theirs = Data("created on another device".utf8)
+                try mine.write(to: file)
+                let competing = root.appendingPathComponent("competing.txt")
+                try theirs.write(to: competing)
+                let raceLock = NSLock()
+                var raced = false
+                try worker.sync { update in
+                    guard case .transfer(let transfer) = update, transfer.path == "new.txt",
+                          raceLock.withLock({ defer { raced = true }; return !raced }) else { return }
+                    self.race {
+                        _ = try other.uploadFile(remotePath: "new.txt", localFilePath: competing.path, ifMatch: nil)
+                    }
+                }
+                XCTAssertTrue(raced)
+                XCTAssertEqual(
+                    try other.listFiles(path: "", cursor: nil, limit: nil).items.first { $0.path == "new.txt" }?.sha256,
+                    try hashFileSha256(localPath: competing.path)
+                )
+
+                try worker.sync { _ in }
+                XCTAssertEqual(try Data(contentsOf: file), theirs)
+                let copies = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+                    .filter { $0.hasPrefix("new (conflict ") }
+                XCTAssertEqual(copies.count, 1)
+                let copy = try XCTUnwrap(copies.first)
+                XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent(copy)), mine)
+                XCTAssertEqual(
+                    Set(try other.listFiles(path: "", cursor: nil, limit: nil).items.map(\.path)), ["new.txt", copy]
+                )
+            }
+        }
+    }
+
+    func testTwoDevicesCreatingTheSameContentMakeNoConflictCopy() throws {
+        try withTestServer { server, root in
+            let other = try makeClient(server)
+            let folder = root.appendingPathComponent("mirror")
+            let worker = try makeWorker(server, folder: folder, root: root)
+            let file = folder.appendingPathComponent("same.txt")
+            try Data("same bytes".utf8).write(to: file)
+            let competing = root.appendingPathComponent("competing.txt")
+            try Data("same bytes".utf8).write(to: competing)
+            var raced = false
+            try worker.sync { update in
+                guard case .transfer(let transfer) = update, transfer.path == "same.txt", !raced else { return }
+                raced = true
+                self.race {
+                    _ = try other.uploadFile(remotePath: "same.txt", localFilePath: competing.path, ifMatch: nil)
+                }
+            }
+            XCTAssertTrue(raced)
+            try worker.sync { _ in }
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["same.txt"])
+            XCTAssertEqual(try other.listFiles(path: "", cursor: nil, limit: nil).items.map(\.version), [1])
+        }
+    }
+
+    /// The server refuses the upload of an edited file, but there are no two versions to keep.
+    private func checkRefusedEdit(
+        _ edit: Data, race: @escaping (TailDriveFfiClient, URL, FileItem, URL) throws -> Void,
+        settle: @escaping () throws -> Void = {}, line: UInt = #line
+    ) throws {
+        try withTestServer { server, root in
+            let other = try makeClient(server)
+            let folder = root.appendingPathComponent("mirror")
+            let worker = try makeWorker(server, folder: folder, root: root)
+            let file = folder.appendingPathComponent("report.txt")
+            try Data("baseline".utf8).write(to: file)
+            try worker.sync { _ in }
+            let baseline = try XCTUnwrap(other.listFiles(path: "", cursor: nil, limit: nil).items.first)
+
+            try edit.write(to: file)
+            let raceLock = NSLock()
+            var raced = false
+            try worker.sync { update in
+                guard case .folders = update, raceLock.withLock({ defer { raced = true }; return !raced }) else { return }
+                self.race { try race(other, server, baseline, root) }
+            }
+            XCTAssertTrue(raced, line: line)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["report.txt"], line: line)
+            XCTAssertEqual(try Data(contentsOf: file), edit, line: line)
+
+            try settle()
+            try worker.sync { _ in }
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["report.txt"], line: line)
+            XCTAssertEqual(
+                try other.listFiles(path: "", cursor: nil, limit: nil).items.map(\.sha256),
+                [try hashFileSha256(localPath: file.path)], line: line
+            )
+        }
+    }
+
+    func testRefusedEditRecreatesAFileDeletedDuringTheSync() throws {
+        try checkRefusedEdit(Data("my edit".utf8), race: { other, _, _, _ in
+            _ = try other.deletePath(path: "report.txt", recursive: false)
+        })
+    }
+
+    func testRefusedEditMatchingTheOtherDevicesEditMakesNoConflictCopy() throws {
+        try checkRefusedEdit(Data("the same edit".utf8), race: { other, _, baseline, root in
+            let same = root.appendingPathComponent("same.txt")
+            try Data("the same edit".utf8).write(to: same)
+            _ = try other.uploadFile(remotePath: "report.txt", localFilePath: same.path, ifMatch: baseline.etag)
+        })
+    }
+
+    func testRefusedEditWaitsWhileAnotherUploadIsInProgress() throws {
+        var request: URLRequest?
+        func send(_ request: URLRequest) throws -> Data {
+            let done = DispatchSemaphore(value: 0)
+            var result: Result<Data, Error> = .success(Data())
+            URLSession.shared.dataTask(with: request) { data, _, error in
+                result = error.map { .failure($0) } ?? .success(data ?? Data())
+                done.signal()
+            }.resume()
+            done.wait()
+            return try result.get()
+        }
+        try checkRefusedEdit(Data(repeating: 7, count: 9 * 1024 * 1024), race: { _, server, _, _ in
+            var start = URLRequest(url: server.appendingPathComponent("v1/uploads"))
+            start.httpMethod = "POST"
+            start.setValue("Bearer phase4a-test-token", forHTTPHeaderField: "Authorization")
+            start.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            start.httpBody = Data(#"{"path":"report.txt","size_bytes":10,"mime":null}"#.utf8)
+            let session = try XCTUnwrap(JSONSerialization.jsonObject(with: send(start)) as? [String: Any])
+            let id = try XCTUnwrap(session["upload_id"] as? String)
+            start.url = server.appendingPathComponent("v1/uploads/\(id)")
+            start.httpMethod = "DELETE"
+            start.httpBody = nil
+            request = start
+        }, settle: { _ = try send(XCTUnwrap(request)) })
+    }
+
+    func testSyncStoppedDuringAConflictMoveNeverDeletesTheServerVersion() throws {
+        try withTestServer { server, root in
+            let other = try makeClient(server)
+            let folder = root.appendingPathComponent("mirror")
+            let item = folder.appendingPathComponent("item")
+            let worker = try makeWorker(server, folder: folder, root: root)
+            try Data("on the server".utf8).write(to: item)
+            try worker.sync { _ in }
+            let stored = try other.listFiles(path: "", cursor: nil, limit: nil).items.first?.sha256
+
+            // The user puts a folder where the file was. The app stops before it can save its checkpoint again.
+            try FileManager.default.removeItem(at: item)
+            try FileManager.default.createDirectory(at: item, withIntermediateDirectories: false)
+            try Data("inside".utf8).write(to: item.appendingPathComponent("child.txt"))
+            let state = root.appendingPathComponent("state").path
+            try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: state)
+            try? worker.sync { _ in }
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: state)
+
+            let restarted = try makeWorker(server, folder: folder, root: root)
+            try restarted.sync { _ in }
+            try restarted.sync { _ in }
+            let items = try other.listFiles(path: "", cursor: nil, limit: nil).items
+            XCTAssertEqual(items.first { $0.path == "item" }?.sha256, stored)
+            XCTAssertEqual(try? Data(contentsOf: item), Data("on the server".utf8))
+            let copy = try XCTUnwrap(items.first { $0.path.hasPrefix("item (conflict ") })
+            XCTAssertEqual(
+                try other.listFiles(path: copy.path, cursor: nil, limit: nil).items.map(\.name), ["child.txt"]
+            )
+        }
+    }
+
     func testCancellingMultipartUploadReleasesTheSession() throws {
         try withTestServer { server, root in
             let client = try makeClient(server)
