@@ -1082,25 +1082,41 @@ async fn uploads_that_still_arrive_during_shutdown_get_their_answers() {
     let server = Server::start(config(&dir, 300_000), None).await;
     let (good, big) = (vec![b'g'; 200_000], vec![b'b'; 400_000]);
     let mut accepted = half_upload(&server, "good.bin", &good).await;
+    // Only this request can have staged bytes. Leave it paused throughout the slow send.
+    until(|| {
+        files(&dir.path().join("tmp")).iter().any(|path| {
+            path.metadata()
+                .is_ok_and(|entry| entry.len() == (good.len() / 2) as u64)
+        })
+    })
+    .await;
     let mut rejected = half_upload(&server, "big.bin", &big).await;
-    let _silent = half_upload(&server, "silent.bin", &big).await;
-    sleep(Duration::from_millis(200)).await;
+    let mut silent = half_upload(&server, "silent.bin", &big).await;
+    timeout(Duration::from_secs(10), async {
+        assert_eq!(status_line(&mut silent).await, "HTTP/1.1 507");
+        // Wait for the other rejection too, but read its answer after sending the body.
+        assert_eq!(rejected.peek(&mut [0; 1]).await.unwrap(), 1);
+    })
+    .await
+    .expect("rejected requests never reached the server");
 
     let Server { shutdown, task, .. } = server;
-    shutdown.send(()).unwrap();
-    // In total longer than the server waits for a silent client, but never that long without a byte.
-    for part in big[big.len() / 2..].chunks(20_000) {
-        sleep(Duration::from_millis(250)).await;
-        rejected.write_all(part).await.unwrap();
-    }
-    assert_eq!(status_line(&mut rejected).await, "HTTP/1.1 507");
-    accepted.write_all(&good[good.len() / 2..]).await.unwrap();
-    assert_eq!(status_line(&mut accepted).await, "HTTP/1.1 201");
-    timeout(Duration::from_secs(5), task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    // Include the send in the deadline so the ten-second shutdown grace cannot pass the test.
+    timeout(Duration::from_secs(5), async {
+        shutdown.send(()).unwrap();
+        // 25 pieces over 1.625 s. Only the silent connection should time out after a second.
+        for part in big[big.len() / 2..].chunks(8_000) {
+            sleep(Duration::from_millis(65)).await;
+            rejected.write_all(part).await.unwrap();
+        }
+        assert_eq!(status_line(&mut rejected).await, "HTTP/1.1 507");
+        accepted.write_all(&good[good.len() / 2..]).await.unwrap();
+        assert_eq!(status_line(&mut accepted).await, "HTTP/1.1 201");
+        task.await.unwrap().unwrap();
+    })
+    .await
+    .expect("shutdown exceeded five seconds");
+    drop(silent);
 }
 
 #[tokio::test]
