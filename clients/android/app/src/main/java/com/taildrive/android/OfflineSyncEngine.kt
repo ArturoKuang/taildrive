@@ -129,6 +129,9 @@ internal class OfflineSyncEngine(
         /** Paths that exist on the phone in an unknown state, so nothing may be concluded from them. */
         val uncertain: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
+        /** Missing paths that might still be saved under an Android .pending name. */
+        val pendingSaves = mutableSetOf<String>()
+
         /** Why an item cannot be synced, by path. */
         val problems = ConcurrentHashMap<String, String>()
 
@@ -315,6 +318,12 @@ internal class OfflineSyncEngine(
             return@withContext FolderPass(OfflineSyncSummary(skippedErrors = 1, problems = listOf(problem)), false)
         }
         val localItems = ConcurrentHashMap(scan.entries.filterKeys { !scan.isUncertain(it) })
+        for (path in scan.pendingSaves) {
+            // Even an expired name cannot prove a delete. Report it while both copies are expected.
+            if (path in known.syncedFiles && remoteItems[path]?.isFolder == false) {
+                scan.problems.putIfAbsent(path, "Delete held. Unfinished save. Retry or delete in TailDrive.")
+            }
+        }
         remoteItems.keys.removeAll(scan::isUncertain)
         val index = known.withArrivedUploads(remoteItems, lookedAt)
 
@@ -1333,7 +1342,9 @@ internal class OfflineSyncEngine(
             for (child in children) {
                 if (isIgnoredMirrorName(child.name)) {
                     if (isAbandonedMirrorTemp(child)) child.delete()
-                    scan.uncertain += paths.awaiting(parentPath, child.name)
+                    val pending = paths.awaiting(parentPath, child.name)
+                    scan.uncertain += pending
+                    scan.pendingSaves += pending
                     continue
                 }
                 if (Files.isSymbolicLink(child.toPath())) continue

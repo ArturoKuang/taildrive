@@ -444,13 +444,41 @@ class RemoteDeleteEvidenceTest : OfflineSyncTestCase() {
         assertEquals(listOf(".trashed-1767200000-old.md"), local("Notes").list()!!.toList())
     }
 
+    private fun heldDelete(path: String) = OfflineSyncSummary(
+        skippedErrors = 1,
+        problems = listOf("$path: Delete held. Unfinished save. Retry or delete in TailDrive."),
+    )
+
+    @Test
+    fun anAbandonedSaveExplainsTheHeldDeleteWithoutLosingEitherCopy() = runBlocking {
+        seedNotes()
+        pin("Notes")
+        val unfinished = local("Notes/.pending-1-top.md")
+        unfinished.writeText("Still saving")
+        assertEquals(OfflineSyncSummary(), sync())
+        assertTrue(local("Notes/top.md").delete())
+        val engine = OfflineSyncEngine(store, cacheDir)
+        repeat(3) {
+            val summary = engine.syncAccount("acct", repo)
+            assertServerIntact()
+            assertEquals("Still saving", unfinished.readText())
+            assertFalse(local("Notes/top.md").exists())
+            assertEquals(heldDelete("Notes/top.md"), summary)
+            assertEquals("1 item could not be synced. ${summary.problems.single()}", engine.states.value["acct"]?.lastError)
+        }
+        assertTrue(unfinished.renameTo(local("Notes/top.md")))
+        assertEquals(OfflineSyncSummary(uploaded = 1), engine.syncAccount("acct", repo))
+        assertNull(engine.states.value["acct"]?.lastError)
+        assertEquals("Still saving", repo.readText("Notes/top.md"))
+    }
+
     @Test
     fun aFileAnAppIsStillWritingIsNeitherUploadedNorTakenForDeleted() = runBlocking {
         seedNotes()
         pin("Notes")
         // Android stores a file under this name until the app that writes it is done.
         assertTrue(local("Notes/top.md").renameTo(local("Notes/.pending-1767200000-top.md")))
-        repeat(2) { assertEquals(OfflineSyncSummary(), sync()) }
+        repeat(2) { assertEquals(heldDelete("Notes/top.md"), sync()) }
         assertServerIntact()
         local("Notes/.pending-1767200000-top.md").writeText("Top edited")
         assertTrue(local("Notes/.pending-1767200000-top.md").renameTo(local("Notes/top.md")))
@@ -471,7 +499,7 @@ class RemoteDeleteEvidenceTest : OfflineSyncTestCase() {
         }
         val pending = File(place.parentFile, "$hidden")
         assertTrue(place.renameTo(pending))
-        repeat(3) { assertEquals("$path as $name", OfflineSyncSummary(), sync()) }
+        repeat(3) { assertEquals("$path as $name", heldDelete(path), sync()) }
         assertEquals(text, repo.readText(path))
 
         pending.writeText("$text, edited")
