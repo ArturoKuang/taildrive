@@ -28,7 +28,7 @@ use taildrive_server::{
 };
 use tempfile::TempDir;
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::{Barrier, Notify, mpsc, oneshot},
     task::JoinHandle,
@@ -985,6 +985,34 @@ async fn silent_client_does_not_block_its_upload_from_completing() {
     assert_eq!(done.item.size_bytes, body.len() as u64);
     until(|| files(&dir.path().join("tmp")).is_empty()).await;
     drop(lost);
+    server.stop().await;
+}
+
+/// A laptop that sleeps during an upload finds this answer when it wakes up.
+#[tokio::test]
+async fn upload_cut_off_after_a_pause_can_be_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = config(&dir, 1 << 20);
+    settings.body_idle_timeout = Duration::from_millis(300);
+    let server = Server::start(settings, None).await;
+    let client = server.typed();
+    let body = vec![b'x'; 200_000];
+    let upload = client
+        .init_upload(&upload_of("parts.bin", body.len() as u64))
+        .await
+        .unwrap();
+    let part = format!("/v1/uploads/{}/parts/1", upload.upload_id);
+    for target in ["/v1/files?path=whole.bin", &part] {
+        let mut paused = stalled_put(&server, target, &body, 1000).await;
+        let mut answer = Vec::new();
+        timeout(Duration::from_secs(5), paused.read_to_end(&mut answer))
+            .await
+            .expect("no answer")
+            .unwrap();
+        let answer = String::from_utf8(answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 408 "), "{target}: {answer}");
+        assert!(answer.contains(r#""retryable":true"#), "{target}: {answer}");
+    }
     server.stop().await;
 }
 

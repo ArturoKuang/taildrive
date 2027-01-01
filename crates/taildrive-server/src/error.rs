@@ -93,7 +93,10 @@ impl IntoResponse for ApiError {
             error: ErrorBody {
                 code: self.code.to_owned(),
                 message: self.message,
-                retryable: self.status == StatusCode::INTERNAL_SERVER_ERROR,
+                retryable: matches!(
+                    self.status,
+                    StatusCode::INTERNAL_SERVER_ERROR | StatusCode::REQUEST_TIMEOUT
+                ),
                 details: self.details.map_or_else(|| json!({}), |details| *details),
             },
         };
@@ -122,7 +125,13 @@ impl From<crate::storage::StorageError> for ApiError {
         use crate::storage::StorageError;
         match error {
             StorageError::NotFound => Self::not_found("file content is unavailable"),
-            StorageError::BodyInterrupted => Self::bad("upload body interrupted"),
+            // For example because the device slept. Nothing is wrong with the file, so the apps
+            // may send it again by themselves.
+            StorageError::BodyInterrupted => Self::new(
+                StatusCode::REQUEST_TIMEOUT,
+                "ERR_REQUEST_TIMEOUT",
+                "upload body interrupted",
+            ),
             StorageError::Mismatch {
                 expected_size,
                 actual_size,
