@@ -84,6 +84,8 @@ pub trait StorageBackend: Send + Sync + 'static {
     async fn open(&self, key: &str, range: Range<u64>) -> Result<ByteStream, StorageError>;
     /// Idempotently remove a blob.
     async fn delete(&self, key: &str) -> Result<(), StorageError>;
+    /// Best-effort recovery of interrupted writes, independent of object GC.
+    async fn recover_uploads(&self) {}
     /// Bytes available to this process, if reported by the backing store.
     async fn disk_free_bytes(&self) -> Result<Option<u64>, StorageError>;
     /// Direct local filesystem path for an immutable blob, if backed by local disk.

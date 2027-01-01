@@ -132,7 +132,7 @@ impl App {
         let deadline = async {
             tokio::select! {
                 _ = stopped => {}
-                () = self.state.drive.expire_periodically() => {}
+                () = self.state.drive.maintain() => {}
             }
             sleep(grace).await;
         };

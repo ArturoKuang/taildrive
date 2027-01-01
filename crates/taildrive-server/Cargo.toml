@@ -20,6 +20,10 @@ mime_guess = "2.0.5"
 nix.workspace = true
 opendal.workspace = true
 opendal-http-transport-reqwest = "0.59.5"
+# Reuse OpenDAL's XML decoder and SigV4 signer for AbortMultipartUpload after restart.
+quick-xml = { version = "0.42.0", features = ["serialize"] }
+reqsign-aws-v4 = { version = "3.4.0", default-features = false }
+reqsign-core = { version = "3.3.3", default-features = false }
 rand.workspace = true
 reqwest.workspace = true
 ring.workspace = true
