@@ -54,7 +54,7 @@
 ## Handoff to @coder
 
 ### Security & Invariants (Slice 1)
-- **Auth:** Accept `Tailscale-User-Login` **only** when request originates from loopback (`tailscale serve`), or `Authorization: Bearer <token>` (constant-time compare). Return `401 ERR_UNAUTHORIZED` otherwise.
+- **Auth:** Accept `Tailscale-User-Login` **only** when the request originates from loopback (`tailscale serve`), names a known host and comes from the same origin (see the addendum), or `Authorization: Bearer <token>` (constant-time compare). Return `401 ERR_UNAUTHORIZED` otherwise.
 - **Path Safety:** Normalize relative paths; reject empty, leading `/`, `..`, `\`, NUL bytes, or symlink escapes with `400 ERR_INVALID_PATH`.
 - **Quota & Floor:** Default `TAILDRIVE_QUOTA_BYTES=5368709120` (5 GB) and `TAILDRIVE_FREE_FLOOR_BYTES=5368709120` (5 GB min free on `macmini-ci`). Check before accepting stream AND atomically before commit; reject with `507 ERR_QUOTA_EXCEEDED` or `507 ERR_DISK_FLOOR`.
 - **Error Envelope (all 4xx/5xx):** `{ "error": { "code": "ERR_*", "message": "human-readable", "retryable": false, "details": {} } }`.
@@ -111,6 +111,7 @@ interface StorageAdapter {
 
 ## Contract Alignment Addendum (Rust Workspace + QA Slice 1 Sync)
 - **Auth:** `/v1/health` requires auth (unauthenticated probe returns `401`). Loopback verification MUST inspect true TCP socket peer (`ConnectInfo<SocketAddr>`), never `X-Forwarded-For`.
+- **Request host for Tailscale sign-in:** A login counts only if the request has exactly one `Host`, and it is an IP address, a name without dots (`localhost`, a short machine name), a `*.ts.net` name or the host in `TAILDRIVE_READER_PUBLIC_URL`. Port, letter case and one trailing dot do not matter. If the request has an `Origin`, its host and port must be the same as in `Host`. Otherwise the server ignores the login, logs the reason at most once a minute, and the request needs a Bearer token. Bearer tokens, tickets and share links work with any `Host`. Every login that passes has full access; to limit who can connect, use Tailscale access rules.
 - **Storage Trait:** Omit `stat()` and `usage()` from `StorageAdapter`; SQLite metadata tracks `used_bytes` (O(1) on S3/Garage), and storage exposes `disk_free_bytes()` (returning `None` on remote S3).
 - **Additional Error Codes:** `411 ERR_LENGTH_REQUIRED` (missing `Content-Length` on single-shot `PUT`), `409 ERR_NOT_EMPTY` (folder delete without `recursive=true`), `416 ERR_RANGE_NOT_SATISFIABLE` (invalid `Range` or 0-byte range).
 - **Phase 2 Extensions:**

@@ -13,6 +13,7 @@ pub mod storage;
 mod stream_cache;
 mod stream_engine;
 mod sync_mode;
+mod tailnet_login;
 mod thumbnails;
 mod tree;
 mod upload_body;
@@ -53,6 +54,7 @@ struct AppState {
     reader: Arc<reader::Reader>,
     thumbnails: Arc<thumbnails::ThumbnailService>,
     stream_signer: auth::StreamSigner,
+    login_policy: tailnet_login::LoginPolicy,
     body_idle_timeout: Duration,
     shutdown_grace: Duration,
     discards: upload_body::Discards,
@@ -72,6 +74,7 @@ impl App {
         let drive = Drive::new(&config, storage.clone()).await?;
         let reader = reader::Reader::open(&config, storage, drive.reservations.clone()).await?;
         let thumbnails = Arc::new(thumbnails::ThumbnailService::new(&config.data_dir));
+        let login_policy = tailnet_login::LoginPolicy::new(&config.reader_public_url);
         Ok(Self {
             state: Arc::new(AppState {
                 drive,
@@ -87,6 +90,7 @@ impl App {
                 reader,
                 thumbnails,
                 stream_signer: auth::StreamSigner::new_ephemeral(),
+                login_policy,
                 body_idle_timeout: config.body_idle_timeout,
                 shutdown_grace: config.shutdown_grace,
                 discards: upload_body::Discards::new(),
@@ -99,7 +103,7 @@ impl App {
         // without closing its connection must not keep them.
         let router = api::router(self.clone())
             .layer(RequestBodyTimeoutLayer::new(self.state.body_idle_timeout));
-        match &self.state.web_dir {
+        let router = match &self.state.web_dir {
             Some(dir) => {
                 let static_router = axum::Router::new()
                     .fallback_service(ServeDir::new(dir))
@@ -107,7 +111,12 @@ impl App {
                 router.fallback_service(static_router)
             }
             None => router,
-        }
+        };
+        // Outside everything else, so that no route can be added without it.
+        router.layer(middleware::from_fn_with_state(
+            self.clone(),
+            tailnet_login::screen,
+        ))
     }
 
     pub async fn serve(
