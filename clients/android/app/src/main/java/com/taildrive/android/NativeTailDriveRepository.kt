@@ -12,6 +12,7 @@ import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -21,7 +22,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 internal class Repositories(private val clients: FfiClientCache) {
     suspend fun open(connection: Connection): TailDriveRepository = withContext(Dispatchers.IO) {
         clients.ensureLoaded()
-        NativeTailDriveRepository(connection, clients)
+        NativeTailDriveRepository(connection, clients.sessions)
     }
 }
 
@@ -29,9 +30,9 @@ internal object NativeTls {
     @JvmStatic external fun initialize(context: Context)
 }
 
-private class NativeTailDriveRepository(
+internal class NativeTailDriveRepository(
     private val connection: Connection,
-    private val clients: FfiClientCache,
+    private val clients: ConnectionSessions<TailDriveFfiClient>,
 ) : TailDriveRepository {
     override suspend fun health(): Health = retryRead {
         call { health().let { Health(it.node, it.quota.model(), it.latestBuildNumber?.toLong()) } }
@@ -68,22 +69,10 @@ private class NativeTailDriveRepository(
         ifMatch: String?,
     ): UploadResult {
         val observer = observer(progress)
-        var replay = false
-        return retryTransfer(progress) {
-            if (replay) {
-                val stored = listAll(path.substringBeforeLast('/', "")).firstOrNull {
-                    it.path == path && it.sha256.equals(source.digest.hex, ignoreCase = true)
-                }
-                if (stored != null) return@retryTransfer UploadResult(stored, health().quota)
-            }
-            replay = true
-            call {
+        return uploadWithRetries(path, source, progress) {
+            callKeepingResult {
                 val result = uploadWithProgress(DrivePaths.normalize(path), source.file.absolutePath, ifMatch, observer)
-                val item = result.item.model()
-                if (!source.digest.hex.equals(item.sha256, ignoreCase = true)) {
-                    throw DriveFailure("ERR_INVALID_RESPONSE", "The server did not confirm the uploaded SHA-256.")
-                }
-                UploadResult(item, result.quota.model())
+                UploadResult(result.item.model(), result.quota.model())
             }
         }
     }
@@ -139,10 +128,27 @@ private class NativeTailDriveRepository(
         }
     }
 
+    /**
+     * Returns the result even if the caller was cancelled meanwhile, because the server may have saved
+     * the file. [withContext] drops the result of a cancelled caller, also on the way back from another
+     * dispatcher, so [NonCancellable] has to be around the whole [call]. This does not delay a cancel:
+     * nothing can interrupt a native call, and [observer] ends it early.
+     */
+    private suspend fun <T> callKeepingResult(action: TailDriveFfiClient.() -> T): T {
+        val caller = currentCoroutineContext()
+        caller.ensureActive()
+        return withContext(NonCancellable) {
+            call {
+                caller.ensureActive()
+                action()
+            }
+        }
+    }
+
     private suspend fun <T> call(action: TailDriveFfiClient.() -> T): T = withContext(Dispatchers.IO) {
         ensureActive()
         try {
-            clients.withClient(connection, action)
+            clients.withSession(connection, action)
         } catch (failure: FfiException) {
             ensureActive()
             throw when (failure) {

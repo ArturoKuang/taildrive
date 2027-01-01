@@ -63,7 +63,7 @@ internal class HttpTailDriveRepository(
         ifMatch: String?,
     ): UploadResult = withContext(kotlinx.coroutines.Dispatchers.IO) {
         val remote = DrivePaths.normalize(path)
-        val result = if (source.digest.bytes > MULTIPART_THRESHOLD) {
+        if (source.digest.bytes > MULTIPART_THRESHOLD) {
             uploadParts(remote, source, progress, ifMatch)
         } else {
             val builder = request("files", path = remote)
@@ -87,12 +87,8 @@ internal class HttpTailDriveRepository(
                         }
                     }
                 }).build()
-            commit(remote, source.digest, progress) { json(request) }
+            uploadWithRetries(remote, source, progress, pause) { json(request) }
         }
-        if (!source.digest.hex.equals(result.item.sha256, ignoreCase = true)) {
-            throw DriveFailure("ERR_INVALID_RESPONSE", "The server did not confirm the uploaded SHA-256.")
-        }
-        result
     }
 
     private fun Request.Builder.condition(ifMatch: String?) =
@@ -136,7 +132,7 @@ internal class HttpTailDriveRepository(
                 .header(CHECKSUM_HEADER, source.digest.hex)
             completeBuilder.condition(ifMatch)
             val complete = completeBuilder.post(ByteArray(0).toRequestBody()).build()
-            return commit(path, source.digest, progress) { json(complete) }
+            return uploadWithRetries(path, source, progress, pause) { json(complete) }
         } catch (failure: Exception) {
             // Retain the server session after a network failure so initialization can recover it.
             if (failure is DriveFailure && !failure.retryable) {
@@ -145,25 +141,6 @@ internal class HttpTailDriveRepository(
                 }
             }
             throw failure
-        }
-    }
-
-    private suspend fun commit(
-        path: String,
-        digest: Digest,
-        progress: (TransferProgress) -> Unit,
-        write: suspend () -> UploadResult,
-    ): UploadResult {
-        var replay = false
-        return retryTransfer(progress, pause) {
-            if (replay) {
-                val stored = listAll(path.substringBeforeLast('/', "")).firstOrNull {
-                    it.path == path && it.sha256.equals(digest.hex, ignoreCase = true)
-                }
-                if (stored != null) return@retryTransfer UploadResult(stored, health().quota)
-            }
-            replay = true
-            write()
         }
     }
 
