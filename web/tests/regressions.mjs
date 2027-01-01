@@ -165,6 +165,50 @@ try {
     passed++;
   }
 
+  // Row and tile menus share keyboard navigation and the same delete confirmation.
+  for (const view of ['list', 'grid']) {
+    const { context, page, pageErrors } = await openFileList();
+    const deletes = [];
+    page.on('request', (req) => { if (req.method() === 'DELETE') deletes.push(req.url()); });
+    if (view === 'grid') await page.getByRole('button', { name: 'Grid gallery view' }).click();
+    const trigger = page.getByRole('button', { name: 'More actions for b.pdf' });
+    const menu = page.getByRole('menu', { name: 'Actions for b.pdf' });
+    const focused = (locator) => locator.evaluate((el) => document.activeElement === el);
+    const item = (name) => menu.getByRole('menuitem', { name, exact: true });
+    await trigger.press('Enter');
+    await menu.waitFor();
+    assert.equal(await trigger.getAttribute('aria-expanded'), 'true');
+    assert.ok(await focused(item('Preview')), 'Enter moves focus into the menu');
+    await page.keyboard.press('ArrowDown');
+    assert.ok(await focused(item('Download')));
+    await page.keyboard.press('ArrowUp');
+    assert.ok(await focused(item('Preview')));
+    await page.keyboard.press('Escape');
+    await menu.waitFor({ state: 'hidden' });
+    assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
+    assert.ok(await focused(trigger));
+    await page.keyboard.press('Space');
+    await menu.waitFor();
+    // A workspace shortcut that moves focus must also release the menu's Tab handler.
+    await page.keyboard.press('Control+k');
+    assert.ok(await focused(page.getByRole('textbox', { name: 'Search current folder' })));
+    assert.equal(await menu.isVisible(), false);
+    await trigger.press('Enter');
+    await menu.waitFor();
+    await page.keyboard.press('ArrowUp');
+    assert.ok(await focused(item('Delete')));
+    await page.keyboard.press('Enter');
+    const dialog = page.getByRole('dialog', { name: 'Delete file?' });
+    await dialog.waitFor();
+    assert.match(await dialog.innerText(), /b\.pdf will be permanently deleted/);
+    await dialog.getByRole('button', { name: 'Cancel' }).press('Enter');
+    await dialog.waitFor({ state: 'hidden' });
+    assert.deepEqual(deletes, []);
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+    passed++;
+  }
+
   // Only matching rows participate in select-all. Download includes the hidden selection.
   {
     const { context, page, pageErrors } = await openFileList();
