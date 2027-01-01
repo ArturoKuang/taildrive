@@ -3,6 +3,42 @@ import TailDriveFFI
 @testable import TailDriveSyncKit
 import XCTest
 
+/// Runs `midway` during its next upload, which cannot finish before that.
+private final class RacedClient: TailDriveFfiClient, @unchecked Sendable {
+    var midway: (@Sendable () -> Void)?
+
+    override func uploadWithProgress(
+        remotePath: String, localFilePath: String, ifMatch: String?, observer: TransferObserver?
+    ) throws -> UploadResult {
+        defer { midway = nil }
+        return try super.uploadWithProgress(
+            remotePath: remotePath, localFilePath: localFilePath, ifMatch: ifMatch,
+            observer: midway.map(Midway.init) ?? observer
+        )
+    }
+}
+
+private final class Midway: TransferObserver, @unchecked Sendable {
+    private let lock = NSLock()
+    private var run: (@Sendable () -> Void)?
+
+    init(_ run: @escaping @Sendable () -> Void) { self.run = run }
+
+    func progress(bytes: UInt64, total: UInt64) -> Bool {
+        lock.withLock {
+            guard bytes > 0, let run else { return true }
+            self.run = nil
+            let done = DispatchSemaphore(value: 0)
+            Thread.detachNewThread {
+                run()
+                done.signal()
+            }
+            done.wait()
+            return true
+        }
+    }
+}
+
 /// Writes the server refuses, as the app handles them.
 extension TailDriveSyncKitTests {
     private func send(_ rig: Rig, _ method: String, _ path: String, _ body: String? = nil) throws -> Data {
@@ -19,6 +55,35 @@ extension TailDriveSyncKitTests {
         }.resume()
         done.wait()
         return try result.get()
+    }
+
+    /// Two devices upload a large file of the same size to one path. Nothing presses Retry here.
+    func testLargeUploadThatCameSecondKeepsBothVersions() throws {
+        for replacing in [false, true] {
+            try withRig { rig in
+                let client = try RacedClient(baseUrl: rig.server.absoluteString, bearerToken: "phase4a-test-token")
+                let own = Rig(client: client, server: rig.server, root: rig.root)
+                if replacing { try rig.seed("big.bin", "old") }
+                let worker = try own.worker()
+                try cycles(worker)
+                let known = replacing ? try rig.etag("big.bin") : nil
+                let (mine, theirs) = (String(repeating: "m", count: 9 << 20), String(repeating: "t", count: 9 << 20))
+                try Data(mine.utf8).write(to: rig.folder.appendingPathComponent("big.bin"))
+                try withModel(own, worker) { model, sync in
+                    client.midway = {
+                        do { try rig.put("big.bin", theirs, replacing: known) } catch { XCTFail("\(error)") }
+                    }
+                    for _ in 0..<4 { try sync() }
+                    MainActor.assumeIsolated {
+                        XCTAssertEqual(model.transfers.map { "\($0.path): \($0.state)" }, [], "replacing: \(replacing)")
+                    }
+                }
+                let texts = try rig.remoteTexts()
+                XCTAssertTrue(texts["big.bin"] == theirs, "replacing: \(replacing)")
+                XCTAssertEqual(texts.count, 2, "replacing: \(replacing), \(texts.keys)")
+                XCTAssertTrue(texts.values.contains(mine), "replacing: \(replacing)")
+            }
+        }
     }
 
     /// The model's own timer runs the sync cycles here. Nothing presses Retry or Sync Now.

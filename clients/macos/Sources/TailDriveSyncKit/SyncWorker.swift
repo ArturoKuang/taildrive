@@ -1919,7 +1919,7 @@ final class SyncWorker: @unchecked Sendable {
             // Replaces only the version from the snapshot, or creates the file if there was none.
             result = try upload(staged, sha256: hash, to: path, ifMatch: existing?.etag, deliver: deliver)
         } catch let error as FfiError {
-            guard case .Http(409, "ERR_CONFLICT", let message, _) = error else { throw error }
+            guard let message = Self.lostRace(error) else { throw error }
             guard try remoteItem(path)?.etag != existing?.etag else { throw retryLater(message) }
             // Another device wrote to the new path first. The next cycle moves the placeholder to a
             // conflict name, or adopts the file if it has the same content.
@@ -2157,7 +2157,7 @@ final class SyncWorker: @unchecked Sendable {
                 deliver(.finished(path))
                 deliver(.recent(recent))
             } catch let error as FfiError {
-                guard case .Http(409, "ERR_CONFLICT", let message, _) = error else { throw error }
+                guard let message = Self.lostRace(error) else { throw error }
                 let winner = try remoteItem(path)
                 if etag == nil ? winner == nil : winner?.etag == etag { throw retryLater(message) }
                 // An earlier upload from this Mac that seemed cancelled. The next cycle replaces it.
@@ -2463,6 +2463,16 @@ final class SyncWorker: @unchecked Sendable {
             throw SyncError.changed(item.path)
         }
         try mirror.install(staged, expected: expected, path: item.path)
+    }
+
+    /// Why the server refused an upload, if another one may have been first. A large upload gets a
+    /// 404 then, because the other one ended its session.
+    private static func lostRace(_ error: FfiError) -> String? {
+        switch error {
+        case .Http(409, "ERR_CONFLICT", let message, _), .Http(404, "ERR_NOT_FOUND", let message, _):
+            return message
+        default: return nil
+        }
     }
 
     /// The server refused a write although the version there is the one from the snapshot. Usually
