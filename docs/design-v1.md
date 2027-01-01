@@ -115,4 +115,5 @@ interface StorageAdapter {
 - **Additional Error Codes:** `411 ERR_LENGTH_REQUIRED` (missing `Content-Length` on single-shot `PUT`), `409 ERR_NOT_EMPTY` (folder delete without `recursive=true`), `416 ERR_RANGE_NOT_SATISFIABLE` (invalid `Range` or 0-byte range).
 - **Phase 2 Extensions:**
   - Resumable chunked uploads: `POST /v1/uploads` -> `{ upload_id, part_size }`, `PUT /v1/uploads/{id}/parts/{part_num}` (with `X-Content-SHA256`), `POST /v1/uploads/{id}/complete` (with final `X-Content-SHA256` + optional `If-Match` or `If-None-Match: *`), `DELETE /v1/uploads/{id}`.
+    A failed completion precondition returns `409 ERR_CONFLICT` and releases the session's quota claim. The verified parts remain available until completion or abort. A retry must reserve capacity again and can return `507`. Sync clients must resolve the conflicting version before retrying.
   - Expiring read-only share links: `POST /v1/shares` `{ path, expires_in_seconds }`, `GET /v1/shares`, `DELETE /v1/shares/{id}`, and public `GET /s/{token}` (stream download without auth, honoring expiry & revocation).

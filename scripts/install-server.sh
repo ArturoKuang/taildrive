@@ -51,6 +51,10 @@ chmod 755 "$tmp_dir/extracted/taildrive-server"
 "$tmp_dir/extracted/taildrive-server" --version
 
 mkdir -p "$bin_dir"
+if [ -f "$tmp_dir/extracted/taildrive-media-thumb" ]; then
+    install -m 755 "$tmp_dir/extracted/taildrive-media-thumb" "$bin_dir/.taildrive-media-thumb.new.$$"
+    mv "$bin_dir/.taildrive-media-thumb.new.$$" "$bin_dir/taildrive-media-thumb"
+fi
 install -m 755 "$tmp_dir/extracted/taildrive-server" "$bin_dir/.taildrive-server.new.$$"
 mv "$bin_dir/.taildrive-server.new.$$" "$bin_dir/taildrive-server"
 echo "Installed taildrive-server -> $bin_dir/taildrive-server"

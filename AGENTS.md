@@ -101,9 +101,9 @@ Whenever modifying any file in `formal/manifest.json` (`covered_files`), read `.
 
 | Model (`--model <Name>`) | Covered Files | Rust Formal Harness |
 | --- | --- | --- |
-| `TailDriveQuotaStorage` | `crates/taildrive-server/src/{drive.rs,db.rs,precondition.rs,storage/mod.rs}` | `formal_drive_quota` |
+| `TailDriveQuotaStorage` | `crates/taildrive-server/src/{drive.rs,drive/*.rs,capacity.rs,db.rs,db/upload_quota.rs,precondition.rs,storage/mod.rs}` | `formal_drive_quota` |
 | `TailDriveSync3Way` | `crates/taildrive-ffi/src/sync.rs`, Android `{ThreeWaySyncPlanner,OfflineSyncEngine}.kt`, `clients/macos/Sources/TailDriveSyncKit/{SyncWorker.swift,LocalMirror.swift}` | `formal_sync_3way` |
-| `ReaderSyncProtocol` | `docs/reader-sync/SYNC_SPEC.md`, `crates/taildrive-server/src/reader/{wire.rs,store.rs,blobs.rs}` | `formal_reader_sync` |
+| `ReaderSyncProtocol` | `docs/reader-sync/SYNC_SPEC.md`, `crates/taildrive-server/src/{capacity.rs,reader/{wire.rs,store.rs,blobs.rs}}` | `formal_reader_sync` |
 | Kani (`cargo kani -p taildrive-core`) | `crates/taildrive-core/src/{path.rs,update.rs}` | `formal_properties` |
 
 - **Anti-cheat (enforced by G3):** Never add `#[ignore]`, `unsafe`, `allow(clippy::all)`, `kani::assume(false)`, or weaken invariants/canaries.

@@ -1,5 +1,6 @@
 mod api;
 mod auth;
+mod capacity;
 pub mod config;
 mod content;
 mod db;
@@ -14,8 +15,14 @@ mod stream_engine;
 mod sync_mode;
 mod thumbnails;
 mod tree;
+mod upload_body;
 
-use std::{future::Future, net::SocketAddr, sync::Arc};
+use std::{
+    future::{Future, IntoFuture},
+    net::SocketAddr,
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     extract::Request,
@@ -29,8 +36,8 @@ use db::StartupResult;
 use drive::Drive;
 use storage::StorageBackend;
 use taildrive_core::hash::sha256_hex;
-use tokio::net::TcpListener;
-use tower_http::services::ServeDir;
+use tokio::{net::TcpListener, sync::oneshot, time::sleep};
+use tower_http::{services::ServeDir, timeout::RequestBodyTimeoutLayer};
 
 #[derive(Clone)]
 pub struct App {
@@ -46,6 +53,8 @@ struct AppState {
     reader: Arc<reader::Reader>,
     thumbnails: Arc<thumbnails::ThumbnailService>,
     stream_signer: auth::StreamSigner,
+    body_idle_timeout: Duration,
+    shutdown_grace: Duration,
 }
 
 impl App {
@@ -58,8 +67,9 @@ impl App {
         config: Config,
         storage: Arc<dyn StorageBackend>,
     ) -> StartupResult<Self> {
-        let reader = reader::Reader::open(&config, storage.clone()).await?;
-        let drive = Drive::new(&config, storage).await?;
+        // Acquire the data directory lock before either store performs recovery.
+        let drive = Drive::new(&config, storage.clone()).await?;
+        let reader = reader::Reader::open(&config, storage, drive.reservations.clone()).await?;
         let thumbnails = Arc::new(thumbnails::ThumbnailService::new(&config.data_dir));
         Ok(Self {
             state: Arc::new(AppState {
@@ -76,12 +86,17 @@ impl App {
                 reader,
                 thumbnails,
                 stream_signer: auth::StreamSigner::new_ephemeral(),
+                body_idle_timeout: config.body_idle_timeout,
+                shutdown_grace: config.shutdown_grace,
             }),
         })
     }
 
     pub fn router(&self) -> axum::Router {
-        let router = api::router(self.clone());
+        // An upload holds locks and reservations while its body arrives. A client that vanished
+        // without closing its connection must not keep them.
+        let router = api::router(self.clone())
+            .layer(RequestBodyTimeoutLayer::new(self.state.body_idle_timeout));
         match &self.state.web_dir {
             Some(dir) => {
                 let static_router = axum::Router::new()
@@ -101,13 +116,30 @@ impl App {
         let listener = listener.tap_io(|tcp| {
             let _ = tcp.set_nodelay(true);
         });
-        let result = axum::serve(
+        let (stopping, stopped) = oneshot::channel();
+        let server = axum::serve(
             listener,
             self.router()
                 .into_make_service_with_connect_info::<SocketAddr>(),
         )
-        .with_graceful_shutdown(shutdown)
-        .await;
+        .with_graceful_shutdown(async {
+            shutdown.await;
+            let _ = stopping.send(());
+        })
+        .into_future();
+        let grace = self.state.shutdown_grace;
+        // A client that stopped reading would otherwise keep the server from ever exiting.
+        let deadline = async {
+            let _ = stopped.await;
+            sleep(grace).await;
+        };
+        let result = tokio::select! {
+            result = server => result,
+            () = deadline => {
+                tracing::warn!(?grace, "closing connections that outlived the shutdown grace period");
+                Ok(())
+            }
+        };
         self.state.drive.drain().await;
         result
     }

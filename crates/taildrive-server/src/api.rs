@@ -32,6 +32,7 @@ use crate::{
     error::{ApiError, ApiResult},
     precondition::Precondition,
     storage::{ByteStream, StorageError},
+    upload_body::UploadBody,
 };
 
 pub(crate) fn router(app: App) -> Router {
@@ -294,6 +295,7 @@ async fn put_file(
     headers: HeaderMap,
     body: Body,
 ) -> ApiResult<Response> {
+    let body = byte_stream(body);
     let (path, _) = file_query(query)?;
     let size = content_length(&headers)?.ok_or_else(|| {
         ApiError::new(
@@ -316,7 +318,7 @@ async fn put_file(
                 mime,
                 condition,
             },
-            byte_stream(body),
+            body,
         )
         .await?;
     Ok((write_status(created), Json(upload)).into_response())
@@ -333,25 +335,7 @@ async fn delete_file(
         raw.split(',')
             .any(|cap| cap.trim().eq_ignore_ascii_case(SYNC_MODE_CAPABILITY))
     });
-    if !sync_mode_aware {
-        let check_path = path.clone();
-        let blocked = app
-            .state
-            .drive
-            .db
-            .run(move |conn| crate::sync_mode::touches_online_only(conn, &check_path, recursive))
-            .await?;
-        if blocked {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "ERR_CLIENT_OUTDATED",
-                "this file or folder is online-only; update TailDrive before deleting it",
-            ));
-        }
-    }
-    Ok(Json(
-        app.state.drive.delete(path, recursive, condition).await?,
-    ))
+    Ok(Json(app.state.drive.delete(path, recursive, sync_mode_aware, condition).await?))
 }
 
 #[derive(Deserialize)]
@@ -413,11 +397,12 @@ async fn put_part(
     headers: HeaderMap,
     body: Body,
 ) -> ApiResult<StatusCode> {
+    let body = byte_stream(body);
     let Path((id, part_num)) = path.map_err(|error| ApiError::bad(error.body_text()))?;
     let length = content_length(&headers)?;
     app.state
         .drive
-        .put_part(id, part_num, length, checksum(&headers)?, byte_stream(body))
+        .put_part(id, part_num, length, checksum(&headers)?, body)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -552,10 +537,7 @@ fn mime(path: &DrivePath, provided: Option<&str>) -> ApiResult<String> {
 }
 
 fn byte_stream(body: Body) -> ByteStream {
-    Box::pin(
-        body.into_data_stream()
-            .map_err(|_| StorageError::BodyInterrupted),
-    )
+    Box::pin(UploadBody::new(body).map_err(|_| StorageError::BodyInterrupted))
 }
 
 fn write_status(created: bool) -> StatusCode {

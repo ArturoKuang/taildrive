@@ -257,6 +257,63 @@ async fn pairing_qr_redeem_rotation_expiry_revoke_and_rate_limit() {
 }
 
 #[tokio::test]
+async fn pairing_tokens_follow_their_device() {
+    let srv = fresh().await;
+    let mac = srv.pair("dev_mac", "macos").await;
+    let used = srv.issue("phone").await["token"].as_str().unwrap().to_owned();
+    assert_eq!(srv.redeem(&used, "dev_phone", "android").await.0, StatusCode::OK);
+    assert_eq!(srv.send(reqwest::Method::DELETE, &mac, "/v1/devices/dev_phone", None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(srv.redeem(&used, "dev_phone", "android").await.0, StatusCode::FORBIDDEN);
+
+    let (_, issued) = srv.send(reqwest::Method::POST, &mac, "/v1/pairing/tokens", Some(&json!({"kind": "mac"}))).await;
+    let unused = issued["token"].as_str().unwrap();
+    let admin = srv.http.delete(srv.url("/v1/devices/dev_mac")).header(ADMIN.0, ADMIN.1).send().await.unwrap();
+    assert_eq!(admin.status(), StatusCode::NO_CONTENT);
+    assert_eq!(srv.redeem(unused, "dev_new", "macos").await.0, StatusCode::FORBIDDEN);
+    // Pairing again needs a fresh token, and that works.
+    let again = srv.issue("phone").await["token"].as_str().unwrap().to_owned();
+    assert_eq!(srv.redeem(&again, "dev_phone", "android").await.0, StatusCode::OK);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn pairing_again_replaces_the_earlier_token() {
+    let srv = fresh().await;
+    let first = srv.issue("mac").await["token"].as_str().unwrap().to_owned();
+    assert_eq!(srv.redeem(&first, "dev", "macos").await.0, StatusCode::OK);
+    let second = srv.issue("phone").await["token"].as_str().unwrap().to_owned();
+    assert_eq!(srv.redeem(&second, "dev", "android").await.0, StatusCode::OK);
+    // The answer was lost, so the device asks again with the token it has now.
+    let (status, paired) = srv.redeem(&second, "dev", "android").await;
+    assert_eq!(status, StatusCode::OK);
+    let credential = paired["credential"].as_str().unwrap();
+
+    assert_eq!(srv.redeem(&first, "dev", "macos").await.0, StatusCode::FORBIDDEN);
+    let (status, devices) = srv.get(credential, "/v1/devices").await;
+    assert_eq!(status, StatusCode::OK, "the current credential still works");
+    assert_eq!(devices["devices"][0]["kind"], "phone");
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn ended_tokens_stay_ended_when_the_clock_steps_back() {
+    let srv = fresh().await;
+    let mac = srv.pair("dev_mac", "macos").await;
+    let used = srv.issue("phone").await["token"].as_str().unwrap().to_owned();
+    assert_eq!(srv.redeem(&used, "dev_phone", "android").await.0, StatusCode::OK);
+    let (_, issued) = srv.send(reqwest::Method::POST, &mac, "/v1/pairing/tokens", Some(&json!({"kind": "mac"}))).await;
+    let unused = issued["token"].as_str().unwrap();
+    for device in ["dev_phone", "dev_mac"] {
+        let removed = srv.http.delete(srv.url(&format!("/v1/devices/{device}"))).header(ADMIN.0, ADMIN.1).send().await.unwrap();
+        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+    }
+    srv.app.state.reader.store.clock.advance(-300);
+    assert_eq!(srv.redeem(&used, "dev_phone", "android").await.0, StatusCode::FORBIDDEN);
+    assert_eq!(srv.redeem(unused, "dev_new", "macos").await.0, StatusCode::FORBIDDEN);
+    srv.stop().await;
+}
+
+#[tokio::test]
 async fn merge_matrix_conflicts_and_resolution_over_http() {
     let srv = fresh().await;
     let a = srv.pair("dev_a", "macos").await;
@@ -677,6 +734,96 @@ async fn startup_finishes_a_complete_part_and_drops_a_corrupt_one() {
     srv.stop().await;
 }
 
+/// Uploads are recovered in the order of their hashes, so the damaged ones come first.
+#[tokio::test]
+async fn damaged_uploads_do_not_stop_the_recovery_of_others() {
+    let srv = fresh().await;
+    let a = srv.pair("dev_a", "macos").await;
+    let book = b"renamed into place, then the server died".to_vec();
+    let (hex, old, unreadable) = (sha(&book), "0".repeat(64), "1".repeat(64));
+    let dir = srv.stop().await;
+    let uploads = dir.path().join("reader/uploads");
+    // One part that cannot be removed, and one whose published object cannot be moved back.
+    std::fs::create_dir_all(uploads.join(format!("{old}.part/in the way"))).unwrap();
+    std::os::unix::fs::symlink("loop", uploads.join(format!("{unreadable}.part"))).unwrap();
+    std::os::unix::fs::symlink(format!("{unreadable}.part"), uploads.join("loop")).unwrap();
+    let stored = dir.path().join("blobs/reader/sha256");
+    std::fs::create_dir_all(&stored).unwrap();
+    std::fs::write(stored.join(&hex), &book).unwrap();
+    let conn = rusqlite::Connection::open(dir.path().join("reader.db")).unwrap();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    for (sha, total, started) in [(&old, 4, 0), (&unreadable, 4, now), (&hex, book.len() as i64, now)] {
+        conn.execute("INSERT INTO uploads VALUES (?1, ?2, ?3)", rusqlite::params![sha, total, started]).unwrap();
+    }
+    drop(conn);
+    let srv = start(dir, |_| {}).await;
+    assert_eq!(head(&srv, &a, &hex).await.0, StatusCode::OK);
+    assert!(srv.dir.path().join(format!("reader/uploads/{old}.part/in the way")).exists(), "kept for the next start");
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn a_client_still_sending_a_book_can_read_the_507() {
+    use std::io::{Read, Write};
+    let srv = start(tempfile::tempdir().unwrap(), |c| c.reader_book_quota_bytes = Some(5)).await;
+    let a = srv.pair("dev_a", "macos").await;
+    let (addr, hex) = (srv.addr, sha(b"never hashed"));
+    let status = tokio::task::spawn_blocking(move || {
+        let mut socket = std::net::TcpStream::connect(addr)?;
+        write!(socket, "PUT /v1/reader/v1/blobs/{hex} HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer {a}\r\nContent-Length: {}\r\n\r\n", 16 << 20)?;
+        socket.write_all(&vec![b'x'; 16 << 20])?;
+        let mut status = [0; 12];
+        socket.read_exact(&mut status)?;
+        Ok::<_, std::io::Error>(status)
+    });
+    let status = status.await.unwrap().expect("connection reset before the 507 could be read");
+    assert_eq!(&status, b"HTTP/1.1 507");
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn a_body_longer_than_its_range_leaves_the_upload_resumable() {
+    let srv = fresh().await;
+    let a = srv.pair("dev_a", "macos").await;
+    let book = b"0123456789".to_vec();
+    let hex = sha(&book);
+    let first = put(&srv, &a, &hex, book[..4].to_vec(), Some("bytes 0-3/10".to_owned())).await;
+    assert_eq!(first.status(), StatusCode::ACCEPTED);
+    // Chunked framing has no Content-Length for the server to compare with the range.
+    let chunks = futures_util::stream::iter([Ok::<_, std::io::Error>(b"456789 and more".to_vec())]);
+    let long = srv
+        .http
+        .put(srv.url(&format!("/v1/blobs/{hex}")))
+        .bearer_auth(&a)
+        .header("content-range", "bytes 4-9/10")
+        .body(reqwest::Body::wrap_stream(chunks))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(long.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(head(&srv, &a, &hex).await.2, Some(4), "a rejected range must not move the offset");
+    let rest = put(&srv, &a, &hex, book[4..].to_vec(), Some("bytes 4-9/10".to_owned())).await;
+    assert_eq!(rest.status(), StatusCode::CREATED);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn a_fully_received_book_is_finished_by_the_next_head() {
+    let srv = fresh().await;
+    let a = srv.pair("dev_a", "macos").await;
+    let book = b"every byte arrived, then the client hung up during the hash".to_vec();
+    let hex = sha(&book);
+    // The state a dropped connection leaves behind: a complete part file that nobody published.
+    std::fs::write(srv.dir.path().join(format!("reader/uploads/{hex}.part")), &book).unwrap();
+    let conn = rusqlite::Connection::open(srv.dir.path().join("reader.db")).unwrap();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    conn.execute("INSERT INTO uploads VALUES (?1, ?2, ?3)", rusqlite::params![hex, book.len() as i64, now]).unwrap();
+    drop(conn);
+    let h = head(&srv, &a, &hex).await;
+    assert_eq!((h.0, h.1), (StatusCode::OK, Some(book.len() as u64)));
+    srv.stop().await;
+}
+
 #[tokio::test]
 async fn disk_floor_blocks_book_uploads_with_507_but_records_still_push() {
     let srv = start(tempfile::tempdir().unwrap(), |c| c.free_floor_bytes = u64::MAX / 4).await;
@@ -860,5 +1007,108 @@ async fn word_id_fixture_ids_push_over_http_including_internal_tab() {
         assert_eq!(body["error"]["message"], "invalid record id", "{body}");
         assert_eq!(srv.seq().await, seq, "rejected batch must not advance seq or apply the valid highlight");
     }
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn distinct_large_numbers_advance_reader_version() {
+    let srv = fresh().await;
+    let cred = srv.pair("reader", "macos").await;
+    let book = fp(b"sample");
+    srv.register(&cred, b"sample", None, "pdf").await;
+    let initial = json!({"extras": {"index": 9_007_199_254_740_993_u64}});
+    let updated = json!({"extras": {"index": 9_007_199_254_740_992.0}});
+    let first = srv.one(&cred, "batch1", change("c1", &book, "note", "n", 0, initial)).await;
+    assert_eq!(first["version"], 1);
+    let second = srv.one(&cred, "batch2", change("c2", &book, "note", "n", 1, updated)).await;
+    assert_eq!(second["status"], "applied");
+    assert_eq!(second["version"], 2);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn stale_range_from_zero_preserves_reader_progress() {
+    let srv = fresh().await;
+    let cred = srv.pair("reader", "macos").await;
+    let book = b"abcdef";
+    let hex = sha(book);
+    let first = put(&srv, &cred, &hex, book[..4].to_vec(), Some("bytes 0-3/6".into())).await;
+    assert_eq!(first.status(), StatusCode::ACCEPTED);
+    let stale = put(&srv, &cred, &hex, vec![b'a'], Some("bytes 0-0/6".into())).await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert_eq!(stale.headers()["upload-offset"], "4");
+    let done = put(&srv, &cred, &hex, book[4..].to_vec(), Some("bytes 4-5/6".into())).await;
+    assert_eq!(done.status(), StatusCode::CREATED);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn reader_recovery_retries_valid_bytes_after_publish_error() {
+    let srv = fresh().await;
+    let cred = srv.pair("reader", "macos").await;
+    let data = b"book";
+    let hex = sha(data);
+    let dest = srv.dir.path().join("blobs/reader/sha256").join(&hex);
+    // A directory occupying the destination simulates a backend failure.
+    std::fs::create_dir_all(&dest).unwrap();
+    assert_eq!(put(&srv, &cred, &hex, data.to_vec(), None).await.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let srv = start(srv.stop().await, |_| {}).await;
+    assert!(srv.app.state.reader.blobs.part_exists(&hex).await);
+    std::fs::remove_dir(&dest).unwrap();
+    let srv = start(srv.stop().await, |_| {}).await;
+    assert_eq!(head(&srv, &cred, &hex).await.0, StatusCode::OK);
+    assert_eq!(std::fs::read(dest).unwrap(), data);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn reader_recovers_local_publication_before_metadata_commit() {
+    let srv = fresh().await;
+    let cred = srv.pair("reader", "macos").await;
+    let data = b"book";
+    let hex = sha(data);
+    let conn = rusqlite::Connection::open(srv.dir.path().join("reader.db")).unwrap();
+    conn.execute_batch("CREATE TRIGGER fail BEFORE INSERT ON blobs BEGIN SELECT RAISE(ABORT,'injected'); END").unwrap();
+    assert_eq!(put(&srv, &cred, &hex, data.to_vec(), None).await.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!srv.app.state.reader.blobs.part_exists(&hex).await);
+    assert_eq!(std::fs::read(srv.dir.path().join("blobs/reader/sha256").join(&hex)).unwrap(), data);
+    conn.execute_batch("DROP TRIGGER fail").unwrap();
+    drop(conn);
+    let srv = start(srv.stop().await, |_| {}).await;
+    assert_eq!(head(&srv, &cred, &hex).await.0, StatusCode::OK);
+    let conn = rusqlite::Connection::open(srv.dir.path().join("reader.db")).unwrap();
+    assert_eq!(super::store::blob_bytes_total(&conn).unwrap(), 4);
+    assert!(super::store::uploads(&conn).unwrap().is_empty());
+    // A legacy commit could leave the upload row behind. Even an expired
+    // duplicate must never cause the already committed bytes to be removed.
+    super::store::start_upload(&conn, &hex, 4, time::OffsetDateTime::UNIX_EPOCH).unwrap();
+    drop(conn);
+    let srv = start(srv.stop().await, |_| {}).await;
+    assert_eq!(std::fs::read(srv.dir.path().join("blobs/reader/sha256").join(&hex)).unwrap(), data);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn concurrent_reader_books_reserve_capacity_until_commit() {
+    let srv = start(tempfile::tempdir().unwrap(), |c| c.reader_book_quota_bytes = Some(10)).await;
+    let cred = srv.pair("reader", "macos").await;
+    let first = sha(b"123456");
+    let mut stream = tokio::net::TcpStream::connect(srv.addr).await.unwrap();
+    let request = format!(
+        "PUT /v1/reader/v1/blobs/{first} HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer {cred}\r\nContent-Length: 6\r\n\r\n12345"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    wait_offset(&srv, &cred, &first, 5).await;
+    let second = put(&srv, &cred, &sha(b"abcdef"), b"abcdef".to_vec(), None).await;
+    assert_eq!(second.status(), StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(second.json::<Value>().await.unwrap()["error"]["code"], "quota_exceeded");
+    assert_eq!(srv.push(&cred, "still-syncing", vec![]).await.0, StatusCode::OK);
+    stream.write_all(b"6").await.unwrap();
+    use tokio::io::AsyncReadExt;
+    let mut status = [0; 12];
+    stream.read_exact(&mut status).await.unwrap();
+    assert_eq!(&status, b"HTTP/1.1 201");
+    drop(stream);
+    assert_eq!(put(&srv, &cred, &sha(b"abcd"), b"abcd".to_vec(), None).await.status(), StatusCode::CREATED);
     srv.stop().await;
 }
