@@ -38,6 +38,7 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 jsonschema = { version = "0.63", default-features = false }
 nix = { workspace = true, features = ["net"] }
 proptest.workspace = true

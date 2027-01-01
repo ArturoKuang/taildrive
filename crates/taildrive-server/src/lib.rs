@@ -130,7 +130,10 @@ impl App {
         let grace = self.state.shutdown_grace;
         // A client that stopped reading would otherwise keep the server from ever exiting.
         let deadline = async {
-            let _ = stopped.await;
+            tokio::select! {
+                _ = stopped => {}
+                () = self.state.drive.expire_periodically() => {}
+            }
             sleep(grace).await;
         };
         let result = tokio::select! {

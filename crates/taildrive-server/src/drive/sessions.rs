@@ -229,6 +229,31 @@ impl Drive {
         Ok(())
     }
 
+    /// Also run without incoming Drive writes. The server drops this future on shutdown.
+    pub(crate) async fn expire_periodically(self: &Arc<Self>) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60 * 60)).await;
+            if let Err(error) = self.reclaim_expired().await {
+                tracing::warn!(?error, "could not expire idle uploads");
+            }
+        }
+    }
+
+    async fn reclaim_expired(self: &Arc<Self>) -> ApiResult<()> {
+        let slots = self.reservations.clone().write_owned().await;
+        let drive = self.clone();
+        self.db
+            .run(move |conn| {
+                // Blocking SQLite work can outlive the timer. Hold the reservation lock
+                // through the transaction, then release it before deleting any parts.
+                let _slots = slots;
+                drive.expire_idle(conn)
+            })
+            .await?;
+        self.mark_and_collect_garbage().await;
+        Ok(())
+    }
+
     /// Frees the space of ended uploads if the disk was too full for a write, which should then be
     /// tried once more. Expiry only queues the parts, so they still count until they are deleted.
     pub(super) async fn made_room(self: &Arc<Self>, error: &ApiError) -> bool {
@@ -237,22 +262,7 @@ impl Drive {
         }
         let drive = self.clone();
         self.tasks
-            .spawn(async move {
-                {
-                    let _mutex = drive.reservations.write().await;
-                    let expiring = drive.clone();
-                    if drive
-                        .db
-                        .run(move |conn| expiring.expire_idle(conn))
-                        .await
-                        .is_err()
-                    {
-                        return false;
-                    }
-                }
-                drive.mark_and_collect_garbage().await;
-                true
-            })
+            .spawn(async move { drive.reclaim_expired().await.is_ok() })
             .await
             .unwrap_or(false)
     }

@@ -3561,3 +3561,46 @@ async fn a_directory_sync_failure_cannot_retire_the_previous_file() {
     assert_eq!(files(&bucket).len(), 1);
     restarted.stop().await;
 }
+
+#[tokio::test]
+async fn hourly_cleanup_reclaims_idle_parts_but_skips_a_running_write() {
+    let dir = TempDir::new().unwrap();
+    let storage = DelayedStorage::new(&dir, 100 * CLIP, false).await;
+    let server = Server::start(config(&dir, 3 * CLIP), Some(storage.clone())).await;
+    let client = server.typed();
+    let mut abandoned = clip();
+    abandoned.path = "abandoned.mov".into();
+    let expired = client.init_upload(&abandoned).await.unwrap().upload_id;
+    clip_part(&client, &expired, 1, b'a').await.unwrap();
+    let recent = client.init_upload(&clip()).await.unwrap().upload_id;
+    let active = client.init_upload(&clip()).await.unwrap().upload_id;
+    storage.block_publish.store(true, Ordering::SeqCst);
+    let part = tokio::spawn({
+        let (client, id) = (client.clone(), active.clone());
+        async move { clip_part(&client, &id, 1, b'b').await }
+    });
+    storage.publish_entered.notified().await;
+    let conn = rusqlite::Connection::open(dir.path().join("taildrive.db")).unwrap();
+    conn.execute(
+        "UPDATE uploads SET last_active = CASE WHEN id = ?1 THEN last_active - 120000 ELSE 1 END",
+        [&recent],
+    ).unwrap();
+    // No subsequent requests. Advance just the server timer. The DB clock is real.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(3601)).await;
+    tokio::time::resume();
+    until(|| storage.deleted.load(Ordering::SeqCst) == 1).await;
+    let exists = |id: &str| {
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM uploads WHERE id = ?1)", [id], |r| r.get::<_, bool>(0)).unwrap()
+    };
+    assert!(!exists(&expired));
+    assert!(exists(&recent));
+    assert!(exists(&active));
+    storage.block_publish.store(false, Ordering::SeqCst);
+    storage.release_publish.notify_one();
+    part.await.unwrap().unwrap();
+    clip_part(&client, &active, 2, b'b').await.unwrap();
+    client.complete_upload(&active, &sha256_hex(clip_of(b'b')), None).await.unwrap();
+    assert!(read(&client, "clip.mov").await == clip_of(b'b'));
+    server.stop().await;
+}
