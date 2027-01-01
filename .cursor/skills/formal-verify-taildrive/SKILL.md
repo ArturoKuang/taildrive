@@ -5,12 +5,12 @@ description: Run and maintain TailDrive's formal verification suite — TLA+/TLC
 
 # Formal Verification Skill: `taildrive`
 
-Synchronized to commit **`451e80d`** (`451e80de414c84e6f5e7a43cbf829bce9e505fc3`).
+Synchronized to commit **`c90ebed`** (`c90ebedbd6b2a5099aaf468f7811be274bddfd49`).
 Manifest source of truth: `formal/manifest.json` (pinned `tla2tools.jar` SHA-256 `18e0d9caa517a6553ef50c7105191b1bfcfe5cc630bdbceefc087093e0520ce3`).
 
 ---
 
-## 1. Coverage Map (`sync_commit: 451e80d`)
+## 1. Coverage Map (`sync_commit: c90ebed`)
 
 ### TLA+ Protocol & Concurrency Models (Gate G1)
 
@@ -98,8 +98,8 @@ rm -rf "$META"
 
 ### `ReaderSyncProtocol`
 - **`SeqStrictlyMonotonic` & `SeqNeverDecreases`**: Global `meta.seq` never regresses, `record_versions` seqs strictly increase with version, and every live record holds a unique `seq`. *Prevents:* offline devices skipping edits or looping pull feeds forever.
-- **`IdempotentReplaySound`**: Replaying a committed `batchId`/`changeId` with an identical body returns the stored result without advancing `seq`; reusing an ID with a different body rejects `change_id_reused`; crash-before-commit rolls back atomically so retries apply cleanly once. *Prevents:* duplicate highlights/notes or phantom conflicts under mobile network retries.
-- **`PositionNeverConflicts`**: `kind: position` enforces owner-only writes, rejects deletes (`bad_request`), ignores `baseVersion`, fast-forwards on new payloads, and never opens a conflict. *Prevents:* spurious conflict badges on reading progress or cross-device position overwrites.
+- **`IdempotentReplaySound`** checks that identical batches and final results replay without advancing `seq`. Only `unknown_book` permits rechecking the same change in a new batch. `RetryTrace` adds one pre-registration change and an optional intervening write to check that a retry cannot overwrite a later edit. Changing the body gives `change_id_reused`. A crash before commit rolls back atomically.
+- **`PositionNeverConflicts`** covers owner-only writes, rejected deletes (`bad_request`) and updates independent of `baseVersion`. Fresh positions advance on differing content. An `unknown_book` retry cannot displace a later position on any device.
 - **`IdenticalContentNeverConflicts`**: Pushing content canonically equal to head or an open side is always a `noop`; every open conflict retains at least two canonically distinct sides. *Prevents:* redundant "2 versions" conflicts when two devices make identical edits or deletes.
 - **`NoSilentOverwrite`**: Every concurrent divergent edit (`baseVersion < head.version`) stays visible as either `head` or a side in `conflict_sides` until explicitly fast-forwarded or resolved. *Prevents:* silent loss of offline annotations.
 - **`BookRegisterDeterministic`**: `register_book` Rules 1 (`existing`), 2 (`attached` on matching `(format, docId)`), and 3 (`created`) execute atomically and never merge distinct formats. *Prevents:* split highlight histories after re-saving a PDF or cross-format corruption.
@@ -143,9 +143,9 @@ When TLC or a Rust formal harness fails:
 3. **Classify the root cause**:
    - **Real product bug**: the counterexample trace is reproducible in the actual Rust/Swift code (for example, an unguarded TOCTOU window, a missing commit-time re-check, or an unconditional `DELETE` racing with a concurrent edit). Fix the product code and add a regression test in the matching G2 harness.
    - **Spec drift**: the product code intentionally changed its contract or atomic boundary since `sync_commit` (check `./scripts/check-formal-drift.sh`), so the TLA+ model no longer matches the real implementation.
-4. **Known real-code edge cases audited at `451e80d`** (do not mask these in models):
+4. **Known real-code edge cases audited at `c90ebed`** (do not mask these in models):
    - Requests without a precondition still overwrite or delete whatever is at the path: older app versions, and deletes a user confirms in an app. Sync writes are conditional, and the `unconditional_delete_race` and `unconditional_create_race` canaries show what happens without that.
-   - `reader/store.rs:673-677`: Fast-forwarding `head` while a conflict is open leaves `conflict_sides` unchanged, so the new `head` is absent from `conflict.sides` while the superseded head remains in side 0 (clients resolving conflicts must inspect `envelope.payload` alongside `conflict.sides`).
+   - In `reader/store.rs`, `apply_record` leaves `conflict_sides` unchanged when it fast-forwards an open conflict. The superseded head remains in side 0. Clients resolving conflicts must inspect `envelope.payload` alongside `conflict.sides`.
 
 ---
 

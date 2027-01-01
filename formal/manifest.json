@@ -1,6 +1,6 @@
 {
   "repo": "ArturoKuang/taildrive",
-  "sync_commit": "451e80de414c84e6f5e7a43cbf829bce9e505fc3",
+  "sync_commit": "c90ebedbd6b2a5099aaf468f7811be274bddfd49",
   "tla2tools_sha256": "18e0d9caa517a6553ef50c7105191b1bfcfe5cc630bdbceefc087093e0520ce3",
   "models": [
     {
@@ -51,12 +51,12 @@
         },
         {
           "name": "IdempotentReplaySound",
-          "summary": "Replaying an already-committed batchId or changeId with an identical request body returns the stored result without advancing seq or mutating records; reusing an ID with a different body rejects change_id_reused without side effects; crash-before-commit rolls back atomically so retry applies once.",
+          "summary": "Identical batches and final change results replay without advancing seq. Only unknown_book permits rechecking the same body in a new batch. Reusing an ID with different content gives change_id_reused without side effects. A crash before commit rolls back atomically so a retry applies once.",
           "harm": "Duplicate highlights/notes or phantom conflicts when a flaky mobile network retries an HTTP push."
         },
         {
           "name": "PositionNeverConflicts",
-          "summary": "Per-device reading positions enforce owner-only writes, reject deletes, ignore baseVersion, fast-forward on any differing payload, and never open a conflict.",
+          "summary": "Per-device positions enforce owner-only writes, reject deletes, ignore baseVersion and never conflict. Fresh changes advance on differing content. An unknown_book retry cannot displace a later position on any device.",
           "harm": "Spurious conflict badges on reading progress or one device clobbering another device's position."
         },
         {
