@@ -69,7 +69,8 @@ def verification(files, *, all_checks=False, staged=False):
     rust = sync or ITEM in files or touched("crates/", "Cargo.", ".cargo/")
     mac = sync or native or touched("clients/macos/Package.swift", "clients/macos/Sources/", "clients/macos/Tests/")
     extensions = touched("clients/macos/ThumbnailExtension/", "clients/macos/PreviewExtension/",
-                         "clients/macos/FinderSyncExtension/", "scripts/taildrive-media-thumb.swift",
+                         "clients/macos/FinderSyncExtension/",
+                         "clients/macos/Sources/TailDriveSyncKit/FinderLink.swift", "scripts/taildrive-media-thumb.swift",
                          "scripts/package-macos.sh")
     mobile = native or sync or touched("clients/android/")
     static = rust or web or touched("td", "scripts/", ".ci/", ".github/", ".githooks/", ".agents/",

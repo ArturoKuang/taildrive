@@ -29,6 +29,7 @@ check_target() {
   local module_name="$2"
   local file="$3"
   local mode="$4"
+  local shared=("${@:5}")
 
   if [[ ! -f "$file" ]]; then
     echo "  [FAIL] $label: missing file $file" >&2
@@ -41,7 +42,7 @@ check_target() {
     args+=(-parse-as-library)
   fi
 
-  if swiftc "${args[@]}" "$file"; then
+  if swiftc "${args[@]}" "$file" ${shared[@]+"${shared[@]}"}; then
     echo "  [PASS] swiftc -typecheck $label ($file)"
   else
     echo "  [FAIL] swiftc -typecheck $label ($file)" >&2
@@ -52,7 +53,7 @@ check_target() {
 echo "==> Verifying standalone macOS Swift extensions & media-thumb helper"
 check_target "TailDriveThumbnailExtension" "TailDriveThumbnailExtension" "clients/macos/ThumbnailExtension/ThumbnailProvider.swift" "library"
 check_target "TailDrivePreviewExtension" "TailDrivePreviewExtension" "clients/macos/PreviewExtension/PreviewProvider.swift" "library"
-check_target "TailDriveFinderSync" "TailDriveFinderSync" "clients/macos/FinderSyncExtension/FinderSync.swift" "library"
+check_target "TailDriveFinderSync" "TailDriveFinderSync" "clients/macos/FinderSyncExtension/FinderSync.swift" "library" "clients/macos/Sources/TailDriveSyncKit/FinderLink.swift"
 check_target "taildrive-media-thumb" "taildrive_media_thumb" "scripts/taildrive-media-thumb.swift" "script"
 
 if [[ "$FAILURES" -gt 0 ]]; then

@@ -46,6 +46,14 @@ public struct DriveConfiguration: Equatable, Sendable {
     }
 }
 
+extension URLComponents {
+    /// `queryItems` leaves `+` as is, but the server decodes it as a space.
+    mutating func setFormQuery(_ items: [URLQueryItem]) {
+        queryItems = items
+        percentEncodedQuery = percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+    }
+}
+
 struct SettingsStore {
     let defaults: UserDefaults
     private let service = "com.taildrive.macos.server-token"

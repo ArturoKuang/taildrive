@@ -16,6 +16,7 @@ public enum FinderDecoration {
     /// macOS Finder tag `"Online-only"` with Blue label color (color index 4).
     public static let onlineOnlyTagEntry = "Online-only\n4"
     public static let onlineOnlyTagName = "Online-only"
+    private static let ownCommentPrefixes = ["Online-only in TailDrive", "Online-only folder in TailDrive"]
     private static let currentIconMarker = "cloud-v1"
 
     private static let thumbnailableExtensions: Set<String> = [
@@ -144,9 +145,13 @@ public enum FinderDecoration {
         }
     }
 
+    /// Writes or clears TailDrive's own Get Info comment. A comment the user wrote is left alone.
     public static func setFinderComment(_ comment: String?, at url: URL) {
         let current = readFinderComment(at: url)
-        if current == comment { return }
+        if current == comment, current != nil || !hasNonEmptyXattr(commentXattr, at: url) { return }
+        if hasNonEmptyXattr(commentXattr, at: url) {
+            guard let current, ownCommentPrefixes.contains(where: current.hasPrefix) else { return }
+        }
         guard let comment, !comment.isEmpty else {
             removexattr(url.path, commentXattr, 0)
             return

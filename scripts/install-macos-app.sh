@@ -51,7 +51,14 @@ if [ -e "$target_app" ]; then
     mv "$target_app" "$backup_app"
 fi
 if ! mv "$tmp_dir/extracted/TailDrive.app" "$target_app" 2>/dev/null; then
-    /usr/bin/ditto "$tmp_dir/extracted/TailDrive.app" "$target_app"
+    if ! /usr/bin/ditto "$tmp_dir/extracted/TailDrive.app" "$target_app"; then
+        rm -rf "$target_app"
+        if [ -e "$backup_app" ]; then
+            mv "$backup_app" "$target_app"
+        fi
+        echo "Could not install TailDrive into $install_dir. The previous app was kept." >&2
+        exit 1
+    fi
 fi
 rm -rf "$backup_app"
 current_uid=$(id -u)

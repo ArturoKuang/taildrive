@@ -29,6 +29,12 @@ public struct PlaceholderStub: Codable, Equatable, Sendable {
     public let server: String
     public let downloadURL: String
     public let webURL: String
+    /// The octal mode of the file this stands for, or `newFilePermissions`. Nil if unknown, because
+    /// an older version wrote the placeholder.
+    public let permissions: String?
+
+    /// For a file that has only existed in the cloud: whatever a new file gets when it is opened.
+    static let newFilePermissions = "default"
 
     enum CodingKeys: String, CodingKey {
         case version
@@ -43,15 +49,16 @@ public struct PlaceholderStub: Codable, Equatable, Sendable {
         case server
         case downloadURL = "download_url"
         case webURL = "web_url"
+        case permissions
     }
 
-    public init?(item: FileItem, server: URL) {
+    public init?(item: FileItem, server: URL, permissions: String? = nil) {
         guard item.kind == .file, let sha256 = item.sha256, Self.isValidSha256(sha256) else {
             return nil
         }
         var components = URLComponents(url: server, resolvingAgainstBaseURL: false)
         components?.path = "/v1/files/content"
-        components?.queryItems = [URLQueryItem(name: "path", value: item.path)]
+        components?.setFormQuery([URLQueryItem(name: "path", value: item.path)])
 
         self.version = Self.currentVersion
         self.type = Self.stubType
@@ -65,6 +72,7 @@ public struct PlaceholderStub: Codable, Equatable, Sendable {
         self.server = server.absoluteString
         self.downloadURL = components?.url?.absoluteString ?? server.absoluteString
         self.webURL = server.absoluteString
+        self.permissions = permissions
     }
 
     public static func isPlaceholderName(_ name: String) -> Bool {
@@ -82,36 +90,55 @@ public struct PlaceholderStub: Codable, Equatable, Sendable {
             .appendingPathComponent(realURL.lastPathComponent + suffix)
     }
 
-    public static func read(from url: URL, expectedPath: String? = nil) -> PlaceholderStub? {
+    /// What a file turned out to be. `unknown` must never be treated as `notPlaceholder`: it may be
+    /// the only trace of a file whose content exists only in the cloud.
+    enum Inspection {
+        case placeholder(PlaceholderStub, path: String)
+        case notPlaceholder
+        case unknown(Error)
+    }
+
+    static func inspect(_ url: URL) -> Inspection {
         var status = stat()
-        guard lstat(url.path, &status) == 0,
-              (status.st_mode & S_IFMT) == S_IFREG,
-              status.st_size >= 0, status.st_size <= maxStubBytes else {
-            return nil
+        guard lstat(url.path, &status) == 0 else {
+            return errno == ENOENT ? .notPlaceholder : .unknown(POSIXError.current)
         }
-        let size = Int64(status.st_size)
+        guard (status.st_mode & S_IFMT) == S_IFREG, status.st_size <= maxStubBytes else { return .notPlaceholder }
 
         // Prefer 0-byte APFS xattr storage; fall back to v1 file-body JSON for seamless upgrades.
-        let data: Data
-        if let xattrData = FinderDecoration.readDataXattr(xattrName, at: url), !xattrData.isEmpty {
-            data = xattrData
-        } else if size > 0, let bodyData = try? Data(contentsOf: url) {
-            data = bodyData
-        } else {
+        let length = getxattr(url.path, xattrName, nil, 0, 0, XATTR_NOFOLLOW)
+        if length > 0 {
+            guard let data = FinderDecoration.readDataXattr(xattrName, at: url), let found = decode(data) else {
+                return .unknown(SyncError.message("The placeholder's metadata is damaged."))
+            }
+            return .placeholder(found.stub, path: found.path)
+        }
+        if length < 0, errno != ENOATTR, errno != ENOTSUP { return .unknown(POSIXError.current) }
+        guard status.st_size > 0 else { return .notPlaceholder }
+        do {
+            guard let found = decode(try Data(contentsOf: url)) else { return .notPlaceholder }
+            return .placeholder(found.stub, path: found.path)
+        } catch {
+            return .unknown(error)
+        }
+    }
+
+    public static func read(from url: URL, expectedPath: String? = nil) -> PlaceholderStub? {
+        guard case .placeholder(let stub, let path) = inspect(url), expectedPath == nil || path == expectedPath else {
             return nil
         }
+        return stub
+    }
 
+    private static func decode(_ data: Data) -> (stub: PlaceholderStub, path: String)? {
         guard let stub = try? JSONDecoder().decode(PlaceholderStub.self, from: data),
               stub.version == currentVersion,
               stub.type == stubType,
               isValidSha256(stub.sha256),
-              let normalized = try? TailDriveFFI.normalizeDrivePath(raw: stub.path) else {
+              let path = try? TailDriveFFI.normalizeDrivePath(raw: stub.path) else {
             return nil
         }
-        if let expectedPath, normalized != expectedPath {
-            return nil
-        }
-        return stub
+        return (stub, path)
     }
 
     /// Returns true if an existing `.taildrive` placeholder still uses legacy non-zero-byte
@@ -145,6 +172,10 @@ public struct PlaceholderStub: Codable, Equatable, Sendable {
         // and store the stub payload inside the extended attribute.
         try Data().write(to: staged, options: .atomic)
         try FinderDecoration.writeDataXattr(data, name: xattrName, at: staged)
+        if let mode = stub.permissions.flatMap({ mode_t($0, radix: 8) }) {
+            // The preview must not be readable by more people than the file. The app must be able to add it.
+            _ = chmod(staged.path, mode & 0o666 | 0o600)
+        }
         var rv = URLResourceValues()
         rv.hasHiddenExtension = true
         var mutableStaged = staged

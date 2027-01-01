@@ -250,7 +250,7 @@ struct DrivePopover: View {
                             }
                             .buttonStyle(.borderless)
                             .accessibilityLabel("Cancel \(name(transfer.path))")
-                        case .retrying, .failed, .cancelled:
+                        case .retrying, .stillChanging, .failed, .cancelled:
                             Button("Retry") { model.retry(transfer.path) }.controlSize(.small)
                         }
                     }
@@ -261,8 +261,11 @@ struct DrivePopover: View {
                         } else {
                             ProgressView().controlSize(.small)
                         }
-                    case .retrying(let attempt):
-                        Text("Retrying (\(attempt)/3)…").foregroundStyle(.orange).font(.system(size: 11))
+                    case .retrying(let attempt, let reason):
+                        Text("Retrying (attempt \(attempt)): \(reason)").foregroundStyle(.orange).font(.system(size: 11))
+                    case .stillChanging:
+                        Text("This file is still changing. It will upload after the changes stop.")
+                            .foregroundStyle(.secondary).font(.system(size: 11))
                     case .failed(let message):
                         Text(message).foregroundStyle(.red).font(.system(size: 11))
                     case .cancelled:
@@ -334,7 +337,8 @@ struct DrivePopover: View {
             Image(systemName: "icloud").foregroundStyle(cloudForeground)
             Text(message)
                 .font(.system(size: 11))
-                .lineLimit(2)
+                .lineLimit(4)
+                .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
             Button {
                 model.dismissNotice()
