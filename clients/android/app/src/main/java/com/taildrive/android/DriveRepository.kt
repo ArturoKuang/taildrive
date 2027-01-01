@@ -143,6 +143,9 @@ internal class DriveFailure(
     val isQuota: Boolean get() = status == 507 || status == 413 ||
         code == "ERR_QUOTA_EXCEEDED" || code == "ERR_DISK_FLOOR"
 
+    /** Another device changed the path first, and the server kept its version. */
+    val isLostRace: Boolean get() = status == 409 && code == "ERR_CONFLICT"
+
     companion object {
         fun fromResponse(status: Int, body: String): DriveFailure {
             val error = runCatching { driveJson.decodeFromString<ErrorEnvelope>(body).error }.getOrNull()
@@ -171,7 +174,16 @@ internal interface TailDriveRepository {
     suspend fun list(path: String, cursor: String? = null): FilePage
     suspend fun createFolder(path: String): DriveItem
     suspend fun delete(path: String, recursive: Boolean): Quota
+    /**
+     * Deletes a file or empty folder only if it is still the listed [item]. Sync uses this so it
+     * never removes a version it has not seen. Fails with [DriveFailure.isLostRace] otherwise.
+     */
+    suspend fun deleteUnchanged(item: DriveItem): Quota
     suspend fun share(path: String): ShareLink
+    /**
+     * Replaces the version with ETag [ifMatch], or creates the file when it is null. Never
+     * overwrites any other version. That fails with [DriveFailure.isLostRace].
+     */
     suspend fun upload(
         path: String,
         source: UploadSource,
@@ -198,6 +210,17 @@ internal suspend fun TailDriveRepository.listAll(path: String): List<DriveItem> 
             throw DriveFailure("ERR_INVALID_RESPONSE", "The server repeated a file listing cursor.")
         }
     } while (cursor != null)
+}
+
+/** The item at [path] now, or null when nothing is there. */
+internal suspend fun TailDriveRepository.find(path: String): DriveItem? =
+    listSiblings(path).firstOrNull { it.path == path }
+
+/** Everything in the folder of [path]. A folder that does not exist yet is empty. */
+internal suspend fun TailDriveRepository.listSiblings(path: String): List<DriveItem> = try {
+    listAll(path.substringBeforeLast('/', ""))
+} catch (failure: DriveFailure) {
+    if (failure.status == 404 || failure.code == "ERR_NOT_FOUND") emptyList() else throw failure
 }
 
 internal object DrivePaths {

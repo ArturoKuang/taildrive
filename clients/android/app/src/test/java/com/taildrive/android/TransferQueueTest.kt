@@ -75,6 +75,7 @@ class TransferQueueTest {
                 override suspend fun list(path: String, cursor: String?): FilePage = FilePage(emptyList(), null)
                 override suspend fun createFolder(path: String): DriveItem = error("unused")
                 override suspend fun delete(path: String, recursive: Boolean): Quota = quota
+                override suspend fun deleteUnchanged(item: DriveItem): Quota = quota
                 override suspend fun share(path: String): ShareLink = error("unused")
                 override suspend fun upload(
                     path: String,
@@ -301,6 +302,7 @@ class TransferQueueTest {
                 }
                 override suspend fun createFolder(path: String): DriveItem = error("unused")
                 override suspend fun delete(path: String, recursive: Boolean): Quota = quota
+                override suspend fun deleteUnchanged(item: DriveItem): Quota = quota
                 override suspend fun share(path: String): ShareLink = error("unused")
                 override suspend fun upload(
                     path: String,

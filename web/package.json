@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "posttest:ui": "node tests/upload-conflicts.mjs",
     "typecheck": "tsc --noEmit",
     "test:ui": "node tests/fixtures.mjs && node tests/regressions.mjs",
     "preview": "vite preview"

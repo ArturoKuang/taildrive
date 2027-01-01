@@ -52,6 +52,10 @@ private class NativeTailDriveRepository(
         deletePath(DrivePaths.normalize(path), recursive).quota.model()
     }
 
+    override suspend fun deleteUnchanged(item: DriveItem): Quota = call {
+        deleteUnchanged(DrivePaths.normalize(item.path), item.id, item.etag).quota.model()
+    }
+
     override suspend fun share(path: String): ShareLink = call {
         val share = createShare(DrivePaths.normalize(path), 86400uL)
         ShareLink(share.url, share.expiresAt).absolute(connection.url.toHttpUrl())

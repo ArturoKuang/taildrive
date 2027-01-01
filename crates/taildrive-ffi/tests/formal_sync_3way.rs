@@ -735,6 +735,99 @@ fn verify_no_content_lost(
     Ok(())
 }
 
+/// Another device writes `content` at `path` just before the action that touches it runs.
+struct Race {
+    path: DrivePath,
+    content: String,
+}
+
+/// Runs sync cycles until nothing is left to do, with `race` hitting the first one. Follows the
+/// macOS and Android workers: an upload names the version it replaces or creates the file, and a
+/// delete names the item from the snapshot. A lost upload keeps the local file as a conflict copy,
+/// or waits for the next cycle when the contents match. A lost delete waits for the next cycle.
+/// `conditional = false` drops the preconditions, which is how the clients used to behave.
+fn sync_with_race(
+    local: &Tree,
+    remote: &Tree,
+    baseline: &Tree,
+    race: &Race,
+    conditional: bool,
+) -> Result<(Tree, Tree, BTreeMap<DrivePath, DrivePath>), String> {
+    let plan = |local: &Tree, remote: &Tree, baseline: &Tree| {
+        plan_folder_sync(to_entries(local), to_entries(remote), to_entries(baseline))
+            .map_err(|error| error.to_string())
+    };
+    let mut siblings = BTreeMap::new();
+    let mut unavailable: BTreeSet<DrivePath> = BTreeSet::new();
+    let (mut now_local, mut now_remote) = (local.clone(), remote.clone());
+    let mut now_baseline = baseline.clone();
+
+    for action in plan(local, remote, baseline)? {
+        let p = action_path(&action);
+        if p == race.path {
+            now_remote.retain(|path, _| !is_proper_ancestor(&p, path));
+            now_remote.insert(p.clone(), TreeNode::File(race.content.clone()));
+        }
+        let blocked = unavailable.iter().any(|other| {
+            if is_delete(&action) {
+                is_proper_ancestor(&p, other)
+            } else {
+                is_proper_ancestor(other, &p)
+            }
+        });
+        let changed = conditional && now_remote.get(&p) != remote.get(&p);
+        match action {
+            _ if blocked => {
+                unavailable.insert(p);
+                continue;
+            }
+            SyncAction::Upload { .. } if changed => {
+                if now_remote.get(&p) == now_local.get(&p) {
+                    unavailable.insert(p);
+                    continue;
+                }
+                let sibling = conflict_path(&p, "local-device", "20261128T000000Z");
+                let mine = now_local.remove(&p).ok_or("upload without a local file")?;
+                now_local.insert(sibling.clone(), mine);
+                now_baseline.remove(&p);
+                siblings.insert(p, sibling);
+                continue;
+            }
+            SyncAction::DeleteRemote { .. } if changed => {
+                unavailable.insert(p);
+                continue;
+            }
+            _ => {}
+        }
+        let step = execute_plan(&now_local, &now_remote, &[action], false)?;
+        (now_local, now_remote) = (step.0, step.1);
+        siblings.extend(step.2);
+        match now_remote.get(&p) {
+            Some(node) if now_local.get(&p) == Some(node) => {
+                now_baseline.insert(p, node.clone());
+            }
+            _ => {
+                now_baseline.remove(&p);
+            }
+        }
+    }
+
+    for _ in 0..4 {
+        let actions = plan(&now_local, &now_remote, &now_baseline)?;
+        if actions.is_empty() && now_local == now_remote {
+            return Ok((now_local, now_remote, siblings));
+        }
+        let step = execute_plan(&now_local, &now_remote, &actions, false)?;
+        (now_local, now_remote) = (step.0, step.1);
+        siblings.extend(step.2);
+        now_baseline = now_local.clone();
+        now_baseline.retain(|path, node| now_remote.get(path) == Some(node));
+    }
+    Err(format!(
+        "no convergence: local={now_local:?} remote={now_remote:?}"
+    ))
+}
+
 fn formal_cases(default_cases: u32) -> u32 {
     std::env::var("PROPTEST_CASES")
         .ok()
@@ -909,6 +1002,80 @@ proptest! {
             .expect("third pass fixed point");
             prop_assert!(pass3.is_empty(), "expected fixed point after pass2, got {pass3:?}");
         }
+    }
+}
+
+proptest! {
+    #![proptest_config(formal_config(512))]
+
+    /// Another device wins the race against one planned upload or remote delete.
+    #[test]
+    fn lost_races_keep_both_versions_and_converge(
+        (local, remote, baseline) in arb_sync_scenario(),
+        pick in any::<prop::sample::Index>(),
+        same_content in any::<bool>(),
+    ) {
+        let raced: Vec<_> = plan_folder_sync(
+            to_entries(&local),
+            to_entries(&remote),
+            to_entries(&baseline),
+        )
+        .expect("well-formed trees must plan cleanly")
+        .into_iter()
+        .filter(|action| {
+            matches!(action, SyncAction::Upload { .. } | SyncAction::DeleteRemote { .. })
+        })
+        .collect();
+        if raced.is_empty() {
+            return Ok(());
+        }
+        let path = action_path(pick.get(&raced));
+        let content = match local.get(&path) {
+            Some(TreeNode::File(mine)) if same_content => mine.clone(),
+            _ => "5".repeat(64),
+        };
+        let mut raced_remote = remote.clone();
+        raced_remote.retain(|other, _| !is_proper_ancestor(&path, other));
+        raced_remote.insert(path.clone(), TreeNode::File(content.clone()));
+
+        let race = Race { path: path.clone(), content };
+        let (post_local, post_remote, siblings) =
+            sync_with_race(&local, &remote, &baseline, &race, true)
+                .expect("a lost race must converge");
+        prop_assert_eq!(is_well_formed(&post_remote), Ok(()));
+        prop_assert_eq!(&post_local, &post_remote);
+        prop_assert_eq!(
+            verify_no_content_lost(
+                &local, &raced_remote, &baseline, &post_local, &post_remote, &siblings,
+            ),
+            Ok(())
+        );
+        if same_content && local.contains_key(&path) {
+            prop_assert!(!siblings.contains_key(&path), "needless conflict copy of `{}`", path);
+        }
+    }
+}
+
+/// Without the preconditions, both races lose the other device's version.
+#[test]
+fn canary_unconditional_writes_lose_the_other_version() {
+    let path = parse_path("b").unwrap();
+    let file = |hash: &str| Tree::from([(path.clone(), TreeNode::File(hash.to_owned()))]);
+    let race = Race {
+        path: path.clone(),
+        content: "5".repeat(64),
+    };
+    let new_file = (file(HASHES[0]), Tree::new(), Tree::new());
+    let local_delete = (Tree::new(), file(HASHES[0]), file(HASHES[0]));
+
+    for (local, remote, baseline) in [new_file, local_delete] {
+        let survives = |conditional| {
+            let (_, post_remote, _) =
+                sync_with_race(&local, &remote, &baseline, &race, conditional).unwrap();
+            post_remote.get(&path) == Some(&TreeNode::File(race.content.clone()))
+        };
+        assert!(survives(true));
+        assert!(!survives(false));
     }
 }
 

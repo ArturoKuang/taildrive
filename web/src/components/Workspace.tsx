@@ -236,6 +236,10 @@ export function Workspace({
     },
     onQuotaBlocked: showQuotaBlock,
     onQueueConflict: (conflictPath) => setNotice({ text: `An upload for ${conflictPath} is already in the tray.`, tone: 'danger' }),
+    onFileConflict: (name) => {
+      setNotice({ text: `${name} was not uploaded. Another version is on TailDrive.`, tone: 'danger' });
+      refreshFolder();
+    },
     onChecksumMismatch: (name) => setNotice({ text: `Integrity mismatch for ${name}. The upload was discarded.`, tone: 'danger' }),
     onApiError,
   });
@@ -550,7 +554,8 @@ export function Workspace({
 
   function startUpload(files: FileList) {
     if (!writable || !files.length) return;
-    queue.enqueueFiles(files, path, cachedItems ?? []);
+    // Only the rows on screen. A file hidden by the search was not shown to the user.
+    queue.enqueueFiles(files, path, items);
   }
 
   function changeSort(field: SortField) {
