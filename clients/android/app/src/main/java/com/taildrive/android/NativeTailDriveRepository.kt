@@ -34,7 +34,7 @@ private class NativeTailDriveRepository(
     private val clients: FfiClientCache,
 ) : TailDriveRepository {
     override suspend fun health(): Health = retryRead {
-        call { health().let { Health(it.node, it.quota.model()) } }
+        call { health().let { Health(it.node, it.quota.model(), it.latestBuildNumber?.toLong()) } }
     }
 
     override suspend fun list(path: String, cursor: String?): FilePage = retryRead {
