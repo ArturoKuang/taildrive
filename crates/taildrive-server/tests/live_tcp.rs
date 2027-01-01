@@ -3524,3 +3524,40 @@ async fn create_only_uploads_have_one_winner_and_never_overwrite() {
     assert!(files(&dir.path().join("tmp")).is_empty());
     server.stop().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_directory_sync_failure_cannot_retire_the_previous_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let server = Server::start(config(&dir, 1000), None).await;
+    let client = server.typed();
+    put(&client, "keep", b"old").await;
+    // A new bucket also needs to persist its name in blobs.
+    let blobs = dir.path().join("blobs");
+    let permissions = blobs.metadata().unwrap().permissions();
+    std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let fresh = client
+        .put_file("keep", UploadBody::from_bytes(Bytes::from_static(b"new")), None, None)
+        .await;
+    std::fs::set_permissions(&blobs, permissions).unwrap();
+    assert!(fresh.is_err());
+
+    // Both hashes start with cb. Exercise the cached bucket path too. Allow
+    // rename/unlink but deny opening the directory for sync.
+    let bucket = dir.path().join("blobs/cb");
+    let permissions = bucket.metadata().unwrap().permissions();
+    std::fs::set_permissions(&bucket, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let replacement = client
+        .put_file("keep", UploadBody::from_bytes(Bytes::from_static(b"176")), None, None)
+        .await;
+    std::fs::set_permissions(&bucket, permissions).unwrap();
+    assert!(replacement.is_err());
+    server.stop().await;
+    let restarted = Server::start(config(&dir, 1000), None).await;
+    let response = restarted.typed().download("keep", None).await.unwrap();
+    assert_eq!(response.bytes().await.unwrap(), "old");
+    assert_eq!(files(&bucket).len(), 1);
+    restarted.stop().await;
+}

@@ -240,7 +240,7 @@ impl Drive {
         let reservation = self.reserve_file(&file, None).await?;
         let staged = self
             .spool
-            .stage(body, file.size, &file.sha256, &reservation.disk_remaining, true)
+            .stage(body, file.size, &file.sha256, &reservation.disk_remaining)
             .await?;
         self.commit_file(file, staged, reservation, None).await
     }
@@ -272,7 +272,8 @@ impl Drive {
         let reservation = self.reserve_part(size).await?;
         let staged = self
             .spool
-            .stage(body, size, &hash, &reservation.disk_remaining, false)
+            // Observe delayed write errors on the writing descriptor before acknowledging a part.
+            .stage(body, size, &hash, &reservation.disk_remaining)
             .await?;
         self.publish(staged, reservation, &hash, None, None, move |conn, key, _| {
             let _session = session;

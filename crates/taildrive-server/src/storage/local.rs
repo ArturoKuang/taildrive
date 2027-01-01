@@ -93,9 +93,18 @@ pub struct LocalFsStorage {
 
 impl LocalFsStorage {
     pub async fn new(root: impl Into<PathBuf>) -> io::Result<Self> {
-        let root = root.into();
-        fs::create_dir_all(root.join("blobs")).await?;
-        fs::create_dir_all(root.join("tmp")).await?;
+        let root = std::path::absolute(root.into())?;
+        let base = root.clone();
+        spawn_blocking(move || {
+            let existing = base
+                .ancestors()
+                .find(|p| p.is_dir())
+                .ok_or_else(|| io::Error::other("no parent for storage root"))?;
+            std::fs::create_dir_all(base.join("blobs"))?;
+            std::fs::create_dir_all(base.join("tmp"))?;
+            sync_directories(&base, existing)
+        })
+        .await??;
         Ok(Self {
             root,
             fds: Arc::new(Mutex::new(FdCache::new())),
@@ -140,6 +149,18 @@ impl LocalFsStorage {
     }
 }
 
+// A new directory also needs its name persisted in its parent. Include
+// directories created concurrently by another publication whose sync may fail.
+fn sync_directories(start: &Path, through: &Path) -> io::Result<()> {
+    for dir in start.ancestors() {
+        std::fs::File::open(dir)?.sync_all()?;
+        if dir == through {
+            return Ok(());
+        }
+    }
+    Err(io::Error::other("missing storage ancestor"))
+}
+
 #[async_trait]
 impl StorageBackend for LocalFsStorage {
     fn driver_name(&self) -> &'static str {
@@ -149,23 +170,31 @@ impl StorageBackend for LocalFsStorage {
     async fn publish(&self, key: &str, staged: &Path) -> Result<(), StorageError> {
         let dest = self.blob(key);
         let staged = staged.to_path_buf();
+        let blobs = self.root.join("blobs");
         let bucket = Self::hex_bucket_index(key);
-        let dir_cached = bucket
-            .map(|idx| self.created_buckets[idx].load(Ordering::Acquire))
-            .unwrap_or(false);
         let buckets = self.created_buckets.clone();
         spawn_blocking(move || -> io::Result<()> {
-            if dir_cached {
-                match std::fs::rename(&staged, &dest) {
-                    Ok(()) => return Ok(()),
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(err),
-                }
-            }
-            if let Some(parent) = dest.parent() {
+            let parent = dest
+                .parent()
+                .ok_or_else(|| io::Error::other("missing blob parent"))?;
+            let cached = bucket.is_some_and(|i| buckets[i].load(Ordering::Acquire));
+            // All callers, including resumable parts and recovered Reader uploads.
+            std::fs::File::open(&staged)?.sync_all()?;
+            if !cached {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::rename(&staged, &dest)?;
+            // Keep publication atomic. A different volume must fail before commit.
+            match std::fs::rename(&staged, &dest) {
+                Err(err) if cached && err.kind() == io::ErrorKind::NotFound => {
+                    std::fs::create_dir_all(parent)?;
+                    std::fs::rename(&staged, &dest)?;
+                    sync_directories(parent, &blobs)?;
+                }
+                result => {
+                    result?;
+                    sync_directories(parent, if cached { parent } else { &blobs })?;
+                }
+            }
             if let Some(idx) = bucket {
                 buckets[idx].store(true, Ordering::Release);
             }
@@ -228,11 +257,22 @@ impl StorageBackend for LocalFsStorage {
         if let Ok(mut guard) = self.fds.lock() {
             guard.remove(key);
         }
-        match fs::remove_file(self.blob(key)).await {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
+        let path = self.blob(key);
+        // Persist the unlink before SQLite forgets its garbage entry. Retry a
+        // failed directory sync even if the unlink itself already succeeded.
+        match fs::remove_file(&path).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
+        if let Some(parent) = path.parent() {
+            match fs::File::open(parent).await {
+                Ok(dir) => dir.sync_all().await?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
     }
 
     async fn disk_free_bytes(&self) -> Result<Option<u64>, StorageError> {
