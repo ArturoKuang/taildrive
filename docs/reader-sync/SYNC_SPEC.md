@@ -145,8 +145,8 @@ The response is `{status, bookId, book: <envelope>}`. Clients map their local bo
 
 ### 3.4 Reading position (`kind: position`)
 - One record per (book, device): `id = "p_" + bookId + "_" + deviceId`, for example `p_sha256:3f…_dev_7a…`. Only the device named in the id writes it.
-- The server's only checks for this kind: the `id` must equal `"p_" + bookId + "_" + <authenticated deviceId>`, and `payload.bookId`/`payload.deviceId` must match. Otherwise the change is `rejected not_owner`. `deleted: true` is rejected (`bad_request`); positions are never deleted in v1.
-- **The base-version check is skipped:** every push of a position that differs from the head is a fast-forward to head+1 with a new seq, whatever `baseVersion` says. An identical push is a `noop`. So a position never opens a conflict (§6).
+- The `id` must equal `"p_" + bookId + "_" + <authenticated deviceId>`, and `payload.bookId`/`payload.deviceId` must match. Otherwise the change is `rejected not_owner`. `deleted: true` is rejected (`bad_request`). Positions are never deleted in v1.
+- **The base-version check is skipped.** A fresh position that differs from the head advances to head+1 with a new seq, whatever `baseVersion` says. An identical push is a `noop`. A delayed `unknown_book` retry cannot supersede a later position (§5.3). Positions never open conflicts.
 - **Newest wins = highest server `seq`, never the device clock.** A client opening a book reads all `position` records with that `bookId` and opens at the one with the highest `seq` (its own included). Clients push their position debounced, for example 5 s after scrolling stops and when the book closes.
 - **EPUB accuracy in v1 (settled by Reader PM):** landing at the start of the chapter is acceptable for v1. The phone pushes its full CFI and `progression`. Reader on the Mac tracks only the chapter for now, so it pushes a chapter-start CFI with no `progression`, and on apply it uses only the chapter (spine index) of a CFI. An in-chapter position in Reader is a later item (mapping v2, "Position"). `progression` stays optional in the schema.
 - **"Where you left off" toast:** for EPUB, two positions in the same chapter (same spine index) count as the same spot, so no toast is shown for them. For PDF, the page is compared.
@@ -195,9 +195,10 @@ Errors use `{"error":{"code","message"}}`. The codes are `unauthorized` 401, `fo
 - **Idempotency:** the server stores `batchId` and every `changeId` with a request hash and the result.
   - A replayed batch returns the stored response, byte for byte.
   - The same `batchId` with a different hash gets 422.
-  - A `changeId` that was already applied inside a new batch returns its stored result.
-  - A reused `changeId` with a different body is `rejected change_id_reused`.
-- A change whose `bookId` is not a registered book is `rejected unknown_book`.
+  - A different body for a known `changeId` always gets `rejected change_id_reused`. The original hash and result stay intact.
+  - In a **new batch**, the same change returns its stored result for `applied`, `noop`, `conflict`, and final rejections (`bad_base`, `not_owner`, `bad_request`). A base that was invalid at first submission cannot become valid by waiting for a future version.
+  - An unregistered `bookId` gets `rejected unknown_book`. **Only this rejection is provisional.** The server checks the same change again in each new batch. Once that exact `bookId` is registered, it stores the new result atomically with the batch. Earlier batches always replay their original responses.
+- A change submitted before registration could not have seen a version written afterwards. On retry, apply the usual owner, delete and merge rules with two safeguards. A non-position retry with a positive `baseVersion` gets `bad_base` if it would advance the head, open a conflict, or add a conflict side. A position that would assign a new seq when **any device** already has a position for that book also gets `bad_base`, since the highest seq determines where the book opens. Identical content can still be a `noop`, and a differing base-zero annotation still opens or joins a conflict.
 - Response: `{batchId, seq, results:[{changeId, status, version?, seq?, conflictId?, error?}]}`, where `status` is `applied`, `noop`, `conflict` or `rejected`.
 
 ### 5.4 Pull: `GET /v1/changes?since=<seq>&limit=<≤1000>`
@@ -245,7 +246,7 @@ Let `h` be the head version (0 if the record is absent) and `b` the incoming `ba
 - **Edit vs delete:** a conflict with a tombstone side. Reader suggests keeping the edit.
 - **Delete vs delete:** noop.
 - **Undelete:** an edit with `b` equal to the tombstone's version is a fast-forward.
-- **Position (`kind: position`):** exempt from this table. It never conflicts: the owner check plus a skipped base check means every differing push fast-forwards, and an identical one is a noop. Across devices, "newest" means the record with the highest `seq` (§3.4), never `clientTime`.
+- **Position (`kind: position`)** follows §3.4 and the retry rule in §5.3. It never conflicts. Across devices, "newest" means the record with the highest `seq`, never `clientTime`.
 - **Word create/create:** equal payloads are a noop. Different payloads (for example, two different definitions) are a conflict with `base: null`. Lookups never collide, because each has its own `l_` id.
 - **Resolution:** writes head+1 from the resolver's payload and closes the conflict for all sides. The head is still usable while a conflict is open, and clients show a "2 versions" badge.
 
@@ -253,7 +254,7 @@ Let `h` be the head version (0 if the record is absent) and `b` the incoming `ba
 
 ## 7. Client duties
 1. **Bookkeeping per record:** `serverVersion`, `localState`, `dirty`. A push sends `baseVersion = serverVersion`. After `applied` or `noop`, the client stores the returned version and clears `dirty` if nothing changed since.
-2. **Outbox:** write the changes and their ids to a durable outbox before sending. Retry with the same ids. Merge several offline edits of one record into one change per batch. Register books before pushing their records.
+2. **Outbox:** write the changes and their ids to a durable outbox before sending. Retry a lost response with the same ids. After `unknown_book`, register the book and resend the unchanged edit with its original `changeId` and a new `batchId` (§5.3). If registration returns a different `bookId`, re-key the edit and give the changed body a fresh `changeId`. Merge several offline edits of one record into one change per batch. Register books before pushing their records.
 3. **Pull:** on foreground, after every push, and every 30 s while active. Save the cursor per page. Never overwrite a record that is dirty locally; push it and let the server decide. If `serverId` changes, clear the cursor and versions, re-register the books, and re-push everything with `b=0`. Identical records become noops, so nothing is lost.
 
 ---

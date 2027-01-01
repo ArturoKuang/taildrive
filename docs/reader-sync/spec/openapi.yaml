@@ -141,7 +141,13 @@ paths:
       tags: [records]
       operationId: pushChanges
       description: |
-        One transaction per batch. Idempotent by batchId and by each changeId.
+        One transaction per batch. Replaying a batchId returns its original response byte for byte.
+        A new batch with the same changeId and body returns the stored result except for unknown_book.
+        After unknown_book, register the book and retry the unchanged change in a new batch.
+        A non-position retry with a positive baseVersion gets bad_base if it would advance the head
+        or open or extend a conflict. A position retry gets bad_base if it would assign a new seq
+        when any device already has a position for the book. Other merge rules still apply.
+        Changing the body of a known changeId always gives change_id_reused and preserves the original result.
         At most one change per (bookId, kind, id) per batch; kind "book" is rejected with 400 use_register (use POST /v1/books).
         Per-change rejections (status "rejected", HTTP 200): bad_base, unknown_book, not_owner, bad_request, change_id_reused.
         A batchId reused with a different body is 422 change_id_reused. Never subject to the free-disk floor.

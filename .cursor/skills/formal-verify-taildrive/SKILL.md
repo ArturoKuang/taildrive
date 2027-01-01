@@ -98,8 +98,8 @@ rm -rf "$META"
 
 ### `ReaderSyncProtocol`
 - **`SeqStrictlyMonotonic` & `SeqNeverDecreases`**: Global `meta.seq` never regresses, `record_versions` seqs strictly increase with version, and every live record holds a unique `seq`. *Prevents:* offline devices skipping edits or looping pull feeds forever.
-- **`IdempotentReplaySound`**: Replaying a committed `batchId`/`changeId` with an identical body returns the stored result without advancing `seq`; reusing an ID with a different body rejects `change_id_reused`; crash-before-commit rolls back atomically so retries apply cleanly once. *Prevents:* duplicate highlights/notes or phantom conflicts under mobile network retries.
-- **`PositionNeverConflicts`**: `kind: position` enforces owner-only writes, rejects deletes (`bad_request`), ignores `baseVersion`, fast-forwards on new payloads, and never opens a conflict. *Prevents:* spurious conflict badges on reading progress or cross-device position overwrites.
+- **`IdempotentReplaySound`** checks that identical batches and final results replay without advancing `seq`. Only `unknown_book` permits rechecking the same change in a new batch. `RetryTrace` adds one pre-registration change and up to three intervening writes. A retry cannot overwrite a later edit or use an unseen version to open or join a conflict. Changing the body gives `change_id_reused`. A crash before commit rolls back atomically.
+- **`PositionNeverConflicts`** covers owner-only writes, rejected deletes (`bad_request`) and updates independent of `baseVersion`. Fresh positions advance on differing content. An `unknown_book` retry cannot displace a later position on any device.
 - **`IdenticalContentNeverConflicts`**: Pushing content canonically equal to head or an open side is always a `noop`; every open conflict retains at least two canonically distinct sides. *Prevents:* redundant "2 versions" conflicts when two devices make identical edits or deletes.
 - **`NoSilentOverwrite`**: Every concurrent divergent edit (`baseVersion < head.version`) stays visible as either `head` or a side in `conflict_sides` until explicitly fast-forwarded or resolved. *Prevents:* silent loss of offline annotations.
 - **`BookRegisterDeterministic`**: `register_book` Rules 1 (`existing`), 2 (`attached` on matching `(format, docId)`), and 3 (`created`) execute atomically and never merge distinct formats. *Prevents:* split highlight histories after re-saving a PDF or cross-format corruption.
@@ -145,7 +145,7 @@ When TLC or a Rust formal harness fails:
    - **Spec drift**: the product code intentionally changed its contract or atomic boundary since `sync_commit` (check `./scripts/check-formal-drift.sh`), so the TLA+ model no longer matches the real implementation.
 4. **Known real-code edge cases audited at `8505599`** (do not mask these in models):
    - Requests without a precondition still overwrite or delete whatever is at the path: older app versions, and deletes a user confirms in an app. Sync writes are conditional, and the `unconditional_delete_race` and `unconditional_create_race` canaries show what happens without that.
-   - `reader/store.rs:673-677`: Fast-forwarding `head` while a conflict is open leaves `conflict_sides` unchanged, so the new `head` is absent from `conflict.sides` while the superseded head remains in side 0 (clients resolving conflicts must inspect `envelope.payload` alongside `conflict.sides`).
+   - In `reader/store.rs`, `apply_record` leaves `conflict_sides` unchanged when it fast-forwards an open conflict. The superseded head remains in side 0. Clients resolving conflicts must inspect `envelope.payload` alongside `conflict.sides`.
 
 ---
 

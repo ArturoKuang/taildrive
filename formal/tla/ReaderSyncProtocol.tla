@@ -122,6 +122,7 @@ DecidePosition(pHead, deleted, payload) ==
 (* ------------------------------------------------------------------------- *)
 
 VARIABLES
+    retry,                  \* Additional §5.3 trace for a change first sent before registration
     seq,                    \* Global monotonic server counter (meta.seq)
     \* --- Book registry (store.rs:1070-1143) ---
     bookFiles,              \* [Shas -> Shas \cup {"NONE"}] (book_files.sha256 -> book_id)
@@ -145,12 +146,15 @@ VARIABLES
     books,                  \* Pending and committed content-addressed uploads
     diskFullBlockedRecord   \* Ghost flag: TRUE iff disk_full blocked a record/book/resolve endpoint
 
+\* Ordinary actions below operate on vars. The retry trace binds one extra
+\* changeId and its original batch independently of the sequence allocator.
 vars == <<
     seq, bookFiles, bookDocIds, bookMeta, bookRegOk,
     head, recVersions, conflict, unmergedWrites,
     posRec, nextCid, appliedChanges, pendingCrash, replayViolation,
     diskFull, books, diskFullBlockedRecord
 >>
+allVars == <<vars, retry>>
 
 BookMetaDomain ==
     [live : BOOLEAN, version : 0..MaxSeq, seq : 0..MaxSeq]
@@ -175,6 +179,8 @@ AppliedStatuses ==
 (* ------------------------------------------------------------------------- *)
 
 Init ==
+    /\ retry = [kind |-> "none", base |-> 0, content |-> TombstoneContent,
+                status |-> "none", before |-> 0]
     /\ seq = 0
     /\ bookFiles = [s \in Shas |-> "NONE"]
     /\ bookDocIds = [k \in Formats \X RealDocIds |-> "NONE"]
@@ -268,7 +274,7 @@ PushFreshNote(base, inc) ==
                           head, recVersions, conflict, unmergedWrites,
                           posRec, nextCid, appliedChanges, pendingCrash,
                           replayViolation, diskFull, books>>
-       \* Unregistered book -> per-change rejection unknown_book (no record/seq mutation)
+       \* No record/seq mutation. RetryTrace below also tracks the stored rejection.
        ELSE IF ~PrimaryBookLive THEN
            /\ UNCHANGED vars
        ELSE
@@ -360,9 +366,14 @@ PushFreshNote(base, inc) ==
 
 (* ------------------------------------------------------------------------- *)
 (* Action 3: Idempotent Replay & Mismatched Reuse (§5.3, store.rs:536-584)   *)
-(*   - Same batchId/changeId + same body -> replays stored result, seq same. *)
+(*   - Same batchId or final changeId + same body -> replay, seq same.       *)
 (*   - Same batchId/changeId + diff body -> 422 / rejected change_id_reused. *)
 (* ------------------------------------------------------------------------- *)
+
+Replay(saved, sameBody) ==
+    IF ~sameBody THEN "change_id_reused"
+    ELSE IF saved = "unknown_book" THEN "recheck"
+    ELSE saved
 
 ReplayOrReuseChange(cid, altBase, altInc) ==
     /\ ~pendingCrash
@@ -373,7 +384,9 @@ ReplayOrReuseChange(cid, altBase, altInc) ==
        IN
        \* Same body replays stored response; different body rejects change_id_reused.
        \* Neither mutates records, conflicts, or seq.
-       /\ replayViolation' = (replayViolation \/ (~sameBody /\ FALSE))
+       /\ replayViolation' = (replayViolation \/
+              Replay(appliedChanges[cid].status, sameBody) /=
+                (IF sameBody THEN appliedChanges[cid].status ELSE "change_id_reused"))
        /\ UNCHANGED <<seq, bookFiles, bookDocIds, bookMeta, bookRegOk,
                       head, recVersions, conflict, unmergedWrites,
                       posRec, nextCid, appliedChanges, pendingCrash,
@@ -533,7 +546,7 @@ AllowedBase ==
     IF ~head.present THEN {0, 1}
     ELSE 0..(head.version + 1)
 
-Next ==
+OrdinaryStep ==
     \/ \E e \in BookCatalog : RegisterBook(e)
     \/ \E b \in AllowedBase, inc \in CanonContents : PushFreshNote(b, inc)
     \/ \E cid \in 1..MaxChanges, b \in {0, 1}, inc \in CanonContents :
@@ -546,7 +559,58 @@ Next ==
     \/ \E k \in BookKeys : BookStep(k)
     \/ ToggleDiskFull
 
-Spec == Init /\ [][Next]_vars
+\* In addition to all ordinary schedules, follow one pre-registration
+\* submission through registration, up to three intervening writes, and
+\* repeated retries. The first batch always contains unknown_book, even
+\* once the changeId has a final result. Hash equality abstracts the body.
+RetryResult(oldBatch, sameBody) ==
+    IF oldBatch /\ sameBody THEN "unknown_book" ELSE Replay(retry.status, sameBody)
+
+RetryOutcome ==
+    LET inc == retry.content
+        position == retry.kind = "position"
+        owner == CHOOSE d \in Devices : TRUE
+        later == IF position THEN \E d \in Devices : posRec[d].present ELSE head.present
+        dec == IF position THEN DecidePosition(posRec[owner], FALSE, inc.payload)
+               ELSE Decide(head, conflict.sides, retry.base, inc)
+    IN CASE dec \in {"NoopHead", "NoopConflict"} -> "noop"
+         [] dec \in {"OpenConflict", "AppendConflict"} -> IF retry.base = 0 THEN "conflict" ELSE "bad_base"
+         [] dec \in {"RejectBadBase", "FastForward"} -> "bad_base"
+         [] position /\ later /\ dec = "Create" -> "bad_base"
+         [] OTHER -> "applied"
+
+Recheck ==
+    LET result == RetryOutcome
+        owner == CHOOSE d \in Devices : TRUE
+    IN
+    /\ retry' = [retry EXCEPT !.status = result, !.before = seq]
+    /\ IF result \in {"noop", "bad_base"} THEN UNCHANGED vars
+       ELSE IF retry.kind = "position" THEN PushPosition(owner, owner, 0, FALSE, retry.content.payload)
+       ELSE PushFreshNote(retry.base, retry.content)
+
+RetryTrace ==
+    IF retry.kind = "none" THEN
+        /\ seq = 0 /\ ~diskFull /\ BookUsage = 0
+        /\ UNCHANGED vars
+        /\ \E k \in {"note", "position"}, b \in {0,1}, inc \in CanonContents :
+            /\ k = "note" \/ (~inc.deleted /\ b = 0)
+            /\ retry' = [kind |-> k, base |-> b, content |-> inc,
+                         status |-> "unknown_book", before |-> 0]
+    ELSE
+        \/ /\ ~PrimaryBookLive /\ RegisterBook(BookSpec(PrimarySha)) /\ UNCHANGED retry
+        \/ /\ PrimaryBookLive /\ seq <= MaxChanges /\ retry.status = "unknown_book"
+           /\ UNCHANGED retry
+           /\ IF retry.kind = "note" THEN \E b \in {0, head.version}, inc \in CanonContents : PushFreshNote(b, inc)
+              ELSE \E d \in Devices, p \in Payloads : PushPosition(d, d, 0, FALSE, p)
+        \/ \E oldBatch, sameBody \in BOOLEAN :
+             IF PrimaryBookLive /\ RetryResult(oldBatch, sameBody) = "recheck"
+             THEN Recheck ELSE UNCHANGED allVars
+
+Next ==
+    \/ /\ retry.kind = "none" /\ OrdinaryStep /\ UNCHANGED retry
+    \/ RetryTrace
+
+Spec == Init /\ [][Next]_allVars
 
 (* ------------------------------------------------------------------------- *)
 (* Safety Invariants                                                         *)
@@ -599,6 +663,18 @@ SeqStrictlyMonotonic ==
 \* replays never advance seq, and mismatched reuse never mutates records.
 IdempotentReplaySound ==
     /\ ~replayViolation
+    /\ (retry.kind /= "none" =>
+          /\ RetryResult(TRUE, TRUE) = "unknown_book"
+          /\ RetryResult(FALSE, FALSE) = "change_id_reused"
+          /\ RetryResult(FALSE, TRUE) = (IF retry.status = "unknown_book" THEN "recheck" ELSE retry.status)
+          \* Check the decision even at the sequence bound, where TLC cannot take another write.
+          /\ (PrimaryBookLive /\ retry.status = "unknown_book" /\ retry.base > 0 =>
+                 RetryOutcome \in {"bad_base", "noop"})
+          /\ (retry.before = 1 /\ retry.base = 0 => retry.status = "applied")
+          /\ (retry.status = "conflict" => retry.base = 0 /\ conflict.open /\
+                 retry.content \in conflict.sides /\ seq = retry.before + 1)
+          /\ (retry.status = "applied" => retry.before = 1 /\ seq = 2)
+          /\ (retry.status \in {"bad_base", "noop"} => seq = retry.before))
     /\ \A i \in 1..MaxChanges :
            /\ (i >= nextCid => ~appliedChanges[i].present)
            /\ (i < nextCid =>
