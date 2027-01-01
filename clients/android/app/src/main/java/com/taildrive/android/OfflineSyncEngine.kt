@@ -49,8 +49,9 @@ internal data class OfflineSyncSummary(
     val deletedLocal: Int = 0,
     val conflicts: Int = 0,
     val skippedErrors: Int = 0,
-    /** Why items were skipped, as "path: reason". Holds a few examples, not every item. */
+    /** A few failures as "path: reason". Keep notices separate even across folders and passes. */
     val problems: List<String> = emptyList(),
+    val pendingSaveNotices: List<String> = emptyList(),
     /** Folders that had lost their files on the phone and got them back from the server. */
     val restoredFolders: Set<String> = emptySet(),
 ) {
@@ -63,17 +64,19 @@ internal data class OfflineSyncSummary(
         deletedLocal = deletedLocal + other.deletedLocal,
         conflicts = conflicts + other.conflicts,
         skippedErrors = skippedErrors + other.skippedErrors,
-        problems = (problems + other.problems).distinct().take(MAX_PROBLEMS),
+        problems = (problems + other.problems).examples(),
+        pendingSaveNotices = (pendingSaveNotices + other.pendingSaveNotices).examples(),
         restoredFolders = restoredFolders + other.restoredFolders,
     )
 
-    fun withoutProblems() = copy(skippedErrors = 0, problems = emptyList())
+    fun withoutProblems() = copy(skippedErrors = 0, problems = emptyList(), pendingSaveNotices = emptyList())
 
     /** Shown wherever the user looks for sync status. Null when everything is in sync. */
     fun problemMessage(): String? {
         if (skippedErrors == 0) return null
         val count = "$skippedErrors ${if (skippedErrors == 1) "item" else "items"} could not be synced"
-        return problems.firstOrNull()?.let { "$count. $it" } ?: "$count."
+        val detail = problems.firstOrNull() ?: pendingSaveNotices.firstOrNull()
+        return detail?.let { "$count. $it" } ?: "$count."
     }
 
     fun formatMessage(): String {
@@ -92,6 +95,9 @@ internal data class OfflineSyncSummary(
         const val MAX_PROBLEMS = 3
     }
 }
+
+// Scans and parallel transfers can report the same failures in different orders.
+private fun Collection<String>.examples() = distinct().sorted().take(OfflineSyncSummary.MAX_PROBLEMS)
 
 /** The server has no trash, so an emptied folder comes back. The user has to know why, and how to empty it. */
 internal fun restoredMessage(folders: Set<String>): String? {
@@ -231,7 +237,7 @@ internal class OfflineSyncEngine(
             val blocked = clashes.filterKeys { index.pinnedAncestorOf(it) == null && (onlyFolder == null || it == onlyFolder) }
             total += OfflineSyncSummary(
                 skippedErrors = blocked.size,
-                problems = blocked.map { (path, owner) -> "$path: ${sameNameHere(owner)}" }.take(OfflineSyncSummary.MAX_PROBLEMS),
+                problems = blocked.map { (path, owner) -> "$path: ${sameNameHere(owner)}" }.examples(),
             )
             offline.forgetItems(accountKey, blocked.keys)
             if (foldersToSync.isEmpty() && standaloneFiles.isEmpty() && blocked.isEmpty()) return null
@@ -318,16 +324,17 @@ internal class OfflineSyncEngine(
             return@withContext FolderPass(OfflineSyncSummary(skippedErrors = 1, problems = listOf(problem)), false)
         }
         val localItems = ConcurrentHashMap(scan.entries.filterKeys { !scan.isUncertain(it) })
-        for (path in scan.pendingSaves) {
+        val pendingNotices = scan.pendingSaves.mapNotNull { path ->
+            if (scan.problems.containsKey(path)) return@mapNotNull null
             // Only the version we last synced could be a candidate for deletion.
-            val base = known.syncedFiles[path] ?: continue
-            val remote = remoteItems[path]?.takeUnless { it.isFolder } ?: continue
+            val base = known.syncedFiles[path] ?: return@mapNotNull null
+            val remote = remoteItems[path]?.takeUnless { it.isFolder } ?: return@mapNotNull null
             val status = when {
                 remote.sha256.isNullOrBlank() -> "Sync paused."
                 base.sha256.equals(remote.sha256, ignoreCase = true) -> "Delete held."
                 else -> "Server copy changed."
             }
-            scan.problems.putIfAbsent(path, "$status Finish the pending save, then retry sync.")
+            "$path: $status Finish the pending save, then retry sync."
         }
         remoteItems.keys.removeAll(scan::isUncertain)
         val index = known.withArrivedUploads(remoteItems, lookedAt)
@@ -453,7 +460,10 @@ internal class OfflineSyncEngine(
         val restoredFolders = if (restored) setOf(normalizedFolder) else emptySet()
         if (actions.isEmpty()) {
             val summary = OfflineSyncSummary(
-                skippedErrors = problems.size, problems = problems.toList(), restoredFolders = restoredFolders,
+                skippedErrors = problems.size + pendingNotices.size,
+                problems = problems.examples(),
+                pendingSaveNotices = pendingNotices.examples(),
+                restoredFolders = restoredFolders,
             )
             return@withContext FolderPass(summary, missing.isNotEmpty() || hasNewUnsyncable, missing, scan.unsyncable)
         }
@@ -980,8 +990,9 @@ internal class OfflineSyncEngine(
             deletedRemote = deletedRemote.get(),
             deletedLocal = deletedLocal.get(),
             conflicts = conflicts.get(),
-            skippedErrors = problems.size,
-            problems = problems.take(OfflineSyncSummary.MAX_PROBLEMS),
+            skippedErrors = problems.size + pendingNotices.size,
+            problems = problems.examples(),
+            pendingSaveNotices = pendingNotices.examples(),
             restoredFolders = restoredFolders,
         )
         FolderPass(summary, needsFollowUp.get(), missing, scan.unsyncable)
@@ -1146,7 +1157,7 @@ internal class OfflineSyncEngine(
             deletedLocal = deletedLocal,
             conflicts = conflicts,
             skippedErrors = problems.size,
-            problems = problems.take(OfflineSyncSummary.MAX_PROBLEMS),
+            problems = problems.examples(),
         )
     }
 

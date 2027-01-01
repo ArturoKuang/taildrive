@@ -446,7 +446,7 @@ class RemoteDeleteEvidenceTest : OfflineSyncTestCase() {
 
     private fun heldDelete(path: String) = OfflineSyncSummary(
         skippedErrors = 1,
-        problems = listOf("$path: Delete held. Finish the pending save, then retry sync."),
+        pendingSaveNotices = listOf("$path: Delete held. Finish the pending save, then retry sync."),
     )
 
     @Test
@@ -470,6 +470,41 @@ class RemoteDeleteEvidenceTest : OfflineSyncTestCase() {
     }
 
     @Test
+    fun aTransferFailureTakesPriorityOverPendingSaves() = runBlocking {
+        seedNotes()
+        pin("Notes")
+        assertTrue(local("Notes/top.md").renameTo(local("Notes/.pending-1-top.md")))
+        local("Notes/new_big.md").writeText("Waiting to upload")
+        repo.onBeforeUpload = { throw DriveFailure("ERR_QUOTA_EXCEEDED", "Storage limit reached.", 507) }
+        val engine = OfflineSyncEngine(store, cacheDir)
+        val summary = engine.syncAccount("acct", repo)
+        assertEquals(0, summary.totalChanges)
+        assertServerIntact()
+        assertFalse(repo.exists("Notes/new_big.md"))
+        assertEquals(heldDelete("Notes/top.md").pendingSaveNotices, summary.pendingSaveNotices)
+        assertEquals(
+            "2 items could not be synced. Notes/new_big.md: Storage limit reached.",
+            engine.states.value["acct"]?.lastError,
+        )
+    }
+
+    @Test
+    fun aLaterFailureBeatsEvenAFullListOfPendingSaves() = runBlocking {
+        seedNotes()
+        pin("Notes")
+        for (name in listOf("2", "0", "1")) {
+            assertTrue(local("Notes/Daily/$name.md").renameTo(local("Notes/Daily/.pending-1-$name.md")))
+        }
+        val pending = sync()
+        assertEquals(3, pending.skippedErrors)
+        assertTrue(pending.problemMessage().orEmpty().contains("Notes/Daily/0.md"))
+        val error = OfflineSyncSummary(skippedErrors = 1, problems = listOf("Work/z.md: Storage limit reached."))
+        val expected = "4 items could not be synced. Work/z.md: Storage limit reached."
+        assertEquals(expected, (pending + error).problemMessage())
+        assertEquals(expected, (error + pending).problemMessage())
+    }
+
+    @Test
     fun anAbandonedSaveExplainsTheHeldDeleteWithoutLosingEitherCopy() = runBlocking {
         seedNotes()
         pin("Notes")
@@ -484,7 +519,7 @@ class RemoteDeleteEvidenceTest : OfflineSyncTestCase() {
             assertEquals("Still saving", unfinished.readText())
             assertFalse(local("Notes/top.md").exists())
             assertEquals(heldDelete("Notes/top.md"), summary)
-            assertEquals("1 item could not be synced. ${summary.problems.single()}", engine.states.value["acct"]?.lastError)
+            assertEquals("1 item could not be synced. ${summary.pendingSaveNotices.single()}", engine.states.value["acct"]?.lastError)
         }
         assertTrue(unfinished.renameTo(local("Notes/top.md")))
         assertEquals(OfflineSyncSummary(uploaded = 1), engine.syncAccount("acct", repo))
