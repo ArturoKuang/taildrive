@@ -59,6 +59,7 @@ interface MenuAnchor {
   item: FileItem;
   x: number;
   y: number;
+  trigger: HTMLElement | null;
 }
 
 export function FileTable({
@@ -73,35 +74,57 @@ export function FileTable({
 
   useEffect(() => {
     if (!menu) return;
-    const onPointerDown = (event: MouseEvent) => {
+    const actions = () => Array.from(
+      menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:enabled') ?? [],
+    );
+    actions()[0]?.focus({ preventScroll: true });
+    const dismissOutside = (event: Event) => {
       const target = event.target as HTMLElement | null;
       if (menuRef.current?.contains(target)) return;
       if (target?.closest('[data-menu-trigger]')) return;
       setMenu(null);
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.stopPropagation();
+      if (event.key === 'Escape' || event.key === 'Tab') {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+        // Let Tab continue from the row, not the end of the table.
+        menu.trigger?.focus({ preventScroll: true });
         setMenu(null);
+        return;
       }
+      if (!menuRef.current?.contains(document.activeElement)) return;
+      if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const buttons = actions();
+      const index = buttons.findIndex((button) => button === document.activeElement);
+      const step = event.key === 'ArrowDown' ? 1 : -1;
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1
+        : (index + step + buttons.length) % buttons.length;
+      buttons[next]?.focus({ preventScroll: true });
     };
     const onScroll = () => setMenu(null);
-    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('mousedown', dismissOutside);
+    window.addEventListener('focusin', dismissOutside);
     window.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('scroll', onScroll, true);
     return () => {
-      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('mousedown', dismissOutside);
+      window.removeEventListener('focusin', dismissOutside);
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('scroll', onScroll, true);
     };
   }, [menu]);
 
-  function openMenuAt(item: FileItem, x: number, y: number) {
+  function openMenuAt(item: FileItem, x: number, y: number, trigger: HTMLElement | null) {
     const menuWidth = 232;
     const menuHeight = item.type === 'folder' ? 244 : 284;
     const clampedX = Math.max(8, Math.min(x, window.innerWidth - menuWidth - 8));
     const clampedY = Math.max(8, Math.min(y, window.innerHeight - menuHeight - 8));
-    setMenu({ item, x: clampedX, y: clampedY });
+    setMenu({ item, x: clampedX, y: clampedY, trigger });
   }
 
   function openMenuFromButton(item: FileItem, target: HTMLElement) {
@@ -111,7 +134,7 @@ export function FileTable({
         return;
       }
       const rect = target.getBoundingClientRect();
-      openMenuAt(item, rect.right - 232, rect.bottom + 4);
+      openMenuAt(item, rect.right - 232, rect.bottom + 4, target);
     });
   }
 
@@ -160,7 +183,7 @@ export function FileTable({
                   onClick={() => activateItem(item)}
                   onContextMenu={(event) => {
                     event.preventDefault();
-                    openMenuAt(item, event.clientX, event.clientY);
+                    openMenuAt(item, event.clientX, event.clientY, event.currentTarget.querySelector('[data-menu-trigger]'));
                   }}
                 >
                   <div className="media-card-media">
@@ -302,7 +325,7 @@ export function FileTable({
                     onClick={() => activateItem(item)}
                     onContextMenu={(event) => {
                       event.preventDefault();
-                      openMenuAt(item, event.clientX, event.clientY);
+                      openMenuAt(item, event.clientX, event.clientY, event.currentTarget.querySelector('[data-menu-trigger]'));
                     }}
                   >
                     <td className="col-check-cell" onClick={(event) => event.stopPropagation()}>
@@ -447,6 +470,7 @@ export function FileTable({
               type="button"
               className="row-menu-item"
               role="menuitem"
+              tabIndex={-1}
               onClick={() => activateItem(target)}
             >
               {folder ? <FolderOpen size={14} /> : <Eye size={14} />}
@@ -456,6 +480,7 @@ export function FileTable({
               type="button"
               className="row-menu-item"
               role="menuitem"
+              tabIndex={-1}
               disabled={!online}
               onClick={() => {
                 setMenu(null);
@@ -470,6 +495,7 @@ export function FileTable({
                 type="button"
                 className="row-menu-item"
                 role="menuitem"
+                tabIndex={-1}
                 disabled={!writable}
                 onClick={() => {
                   setMenu(null);
@@ -484,6 +510,7 @@ export function FileTable({
               type="button"
               className="row-menu-item"
               role="menuitem"
+              tabIndex={-1}
               onClick={() => {
                 setMenu(null);
                 onInspect(target);
@@ -497,6 +524,7 @@ export function FileTable({
               type="button"
               className="row-menu-item"
               role="menuitem"
+              tabIndex={-1}
               disabled={!writable || syncBusy}
               onClick={() => {
                 setMenu(null);
@@ -511,6 +539,7 @@ export function FileTable({
               type="button"
               className="row-menu-item danger"
               role="menuitem"
+              tabIndex={-1}
               disabled={!writable}
               onClick={() => {
                 setMenu(null);
