@@ -46,12 +46,20 @@ struct Server {
 
 impl Server {
     async fn start(config: Config, storage: Option<Arc<dyn StorageBackend>>) -> Self {
+        Self::start_with_app(config, storage).await.0
+    }
+
+    async fn start_with_app(
+        config: Config,
+        storage: Option<Arc<dyn StorageBackend>>,
+    ) -> (Self, App) {
         let listener = TcpListener::bind(config.bind).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let app = match storage {
             Some(storage) => App::with_storage(config, storage).await.unwrap(),
             None => App::new(config).await.unwrap(),
         };
+        let observed = app.clone();
         let (shutdown, signal) = oneshot::channel();
         let task = tokio::spawn(async move {
             app.serve(listener, async {
@@ -64,12 +72,15 @@ impl Server {
             .timeout(Duration::from_secs(10))
             .build()
             .unwrap();
-        Self {
-            addr,
-            http,
-            shutdown,
-            task,
-        }
+        (
+            Self {
+                addr,
+                http,
+                shutdown,
+                task,
+            },
+            observed,
+        )
     }
 
     fn url(&self, path: &str) -> String {
@@ -134,8 +145,12 @@ fn files(root: &Path) -> Vec<PathBuf> {
     files
 }
 
-async fn until(mut condition: impl FnMut() -> bool) {
-    timeout(Duration::from_secs(5), async {
+async fn until(condition: impl FnMut() -> bool) {
+    until_within(Duration::from_secs(5), condition).await;
+}
+
+async fn until_within(limit: Duration, mut condition: impl FnMut() -> bool) {
+    timeout(limit, async {
         while !condition() {
             sleep(Duration::from_millis(5)).await;
         }
@@ -1412,6 +1427,15 @@ async fn the_first_finished_upload_ends_the_others_for_its_path() {
     server.stop().await;
 }
 
+// Bounds for deadlocks, including the local file and WAL syncs before publication.
+const PUBLISH_GUARD: Duration = Duration::from_secs(30);
+
+async fn wait_for_publish(storage: &DelayedStorage) {
+    timeout(PUBLISH_GUARD, storage.publish_entered.notified())
+        .await
+        .expect("upload never reached the publication barrier");
+}
+
 /// The same rule holds when the second upload was already past its checks.
 #[tokio::test]
 async fn an_upload_that_was_completing_does_not_replace_the_first_to_finish() {
@@ -1441,9 +1465,7 @@ async fn an_upload_that_was_completing_does_not_replace_the_first_to_finish() {
                     .await
             }
         });
-        timeout(Duration::from_secs(5), storage.publish_entered.notified())
-            .await
-            .unwrap();
+        wait_for_publish(&storage).await;
         storage.block_publish.store(false, Ordering::SeqCst);
         let hash = sha256_hex(clip_of(b'a'));
         let first = client.complete_upload(&ids[0], &hash, None);
@@ -1459,7 +1481,8 @@ async fn an_upload_that_was_completing_does_not_replace_the_first_to_finish() {
         };
         client_error(slow.await.unwrap().unwrap_err(), status, code);
         assert!(read(&client, "clip.mov").await == clip_of(b'a'));
-        until(|| files(&dir.path().join("blobs")).len() == 1).await;
+        // Both replies include cleanup of their retired parts and the losing blob.
+        assert_eq!(files(&dir.path().join("blobs")).len(), 1);
         server.stop().await;
     }
 }
@@ -1530,36 +1553,134 @@ async fn hang_up<T>(request: impl Future<Output = T>) {
     sleep(Duration::from_millis(200)).await;
 }
 
+/// Run just the disappearing request on a separate connection to the same App.
+/// The bodyless DELETE reaches Drive::abort on its first poll. For PUTs also
+/// wait for storage to confirm that the entire body has been published.
+/// Wait for the server to drop the handler before unblocking any work.
+async fn disconnect_pending<F: Future>(
+    app: &App,
+    publishing: Option<&DelayedStorage>,
+    send: impl FnOnce(TailDriveClient) -> F,
+) {
+    use axum::{
+        extract::Request,
+        middleware::{self, Next},
+    };
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let client = TailDriveClient::new(&url, Some(TOKEN.to_owned())).unwrap();
+    let (started, mut pending) = mpsc::channel(1);
+    let router = app
+        .router()
+        .layer(middleware::from_fn(move |req: Request, next: Next| {
+            let started = started.clone();
+            async move {
+                let (done, dropped) = oneshot::channel();
+                let mut response = std::pin::pin!(next.run(req));
+                assert!(futures_util::poll!(&mut response).is_pending());
+                started.try_send(dropped).unwrap();
+                let response = response.await;
+                let _ = done.send(());
+                response
+            }
+        }));
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
+            let _ = stopped.await;
+        })
+        .await
+        .unwrap();
+    });
+    let dropped = tokio::select! {
+        _ = send(client) => panic!("server answered before disconnect"),
+        dropped = timeout(PUBLISH_GUARD, async {
+            let dropped = pending.recv().await;
+            if let Some(storage) = publishing {
+                storage.publish_entered.notified().await;
+            }
+            dropped
+        }) => dropped.expect("request never reached the barrier").expect("handler never started"),
+    };
+    assert!(
+        timeout(PUBLISH_GUARD, dropped)
+            .await
+            .expect("handler still running")
+            .is_err()
+    );
+    stop.send(()).unwrap();
+    timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 /// A part can take longer to publish than a client waits for its abort.
 #[tokio::test]
 async fn an_abort_does_not_depend_on_a_part_or_a_waiting_client() {
-    for client_waits in [false, true] {
+    for client_waits in [true, false] {
         let dir = tempfile::tempdir().unwrap();
         let storage = DelayedStorage::new(&dir, 100 * CLIP, true).await;
-        let server = Server::start(config(&dir, CLIP + 1), Some(storage.clone())).await;
+        let (server, app) =
+            Server::start_with_app(config(&dir, CLIP + 1), Some(storage.clone())).await;
         let client = server.typed();
         let id = client.init_upload(&clip()).await.unwrap().upload_id;
         let part = tokio::spawn({
             let (client, id) = (client.clone(), id.clone());
             async move { clip_part(&client, &id, 1, b'a').await }
         });
-        storage.publish_entered.notified().await;
+        wait_for_publish(&storage).await;
         let other_size = upload_of("clip.mov", CLIP + 1);
         if client_waits {
             let abort = timeout(Duration::from_secs(5), client.abort_upload(&id));
             abort.await.expect("waited for the part").unwrap();
-            // Neither the path nor the quota waits for the cancelled upload.
-            client.init_upload(&other_size).await.unwrap();
         } else {
-            hang_up(client.abort_upload(&id)).await;
+            // Hold reservations until the DELETE handler has gone away. The
+            // abort must survive even if it has yet to acquire that lock.
+            storage.pause_disk.store(true, Ordering::SeqCst);
+            let holder = tokio::spawn({
+                let client = client.clone();
+                async move { client.init_upload(&upload_of("hold", 0)).await }
+            });
+            timeout(PUBLISH_GUARD, storage.disk_entered.notified())
+                .await
+                .unwrap();
+            let id = &id;
+            disconnect_pending(
+                &app,
+                None,
+                |client| async move { client.abort_upload(id).await },
+            )
+            .await;
+            storage.release_disk.notify_one();
+            holder.await.unwrap().unwrap();
+            let db = rusqlite::Connection::open(dir.path().join("taildrive.db")).unwrap();
+            until_within(PUBLISH_GUARD, || {
+                db.query_row(
+                    "SELECT NOT EXISTS(SELECT 1 FROM uploads WHERE id = ?1)",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            })
+            .await;
         }
+        // Neither the path nor the quota waits for the cancelled upload.
+        client.init_upload(&other_size).await.unwrap();
         storage.block_publish.store(false, Ordering::SeqCst);
         storage.release_publish.notify_one();
-        let _ = part.await.unwrap();
-        until(|| files(&dir.path().join("blobs")).is_empty()).await;
-        if !client_waits {
-            client.init_upload(&other_size).await.unwrap();
-        }
+        client_error(
+            part.await.unwrap().unwrap_err(),
+            StatusCode::NOT_FOUND,
+            "ERR_NOT_FOUND",
+        );
+        assert!(files(&dir.path().join("blobs")).is_empty());
+        drop(app);
         server.stop().await;
     }
 }
@@ -1600,11 +1721,14 @@ async fn an_abort_stops_a_completion_that_has_not_committed() {
 /// Either the upload finishes and the abort finds nothing, or the abort wins and no file appears.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_abort_never_removes_a_finished_file() {
+    use futures_util::StreamExt;
+
+    const RACES: u64 = 200;
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(config(&dir, 1_000_000), None).await;
-    let client = server.typed();
-    let mut finished = 0;
-    for round in 0..200 {
+    let client = &server.typed();
+    // Overlap independent paths while keeping every original abort delay.
+    let run = |round| async move {
         let path = format!("race-{round}");
         let id = client
             .init_upload(&upload_of(&path, 4))
@@ -1614,15 +1738,22 @@ async fn an_abort_never_removes_a_finished_file() {
         let body = UploadBody::from_bytes(Bytes::from_static(b"race"));
         client.put_part(&id, 1, body).await.unwrap();
         let hash = sha256_hex(b"race");
-        let (complete, abort) = tokio::join!(client.complete_upload(&id, &hash, None), async {
-            sleep(Duration::from_micros(round * 50)).await;
-            client.abort_upload(&id).await
-        });
-        let lost = if complete.is_ok() {
-            finished += 1;
-            assert_eq!(read(&client, &path).await, "race");
+        let complete = client.complete_upload(&id, &hash, None);
+        let (complete, abort) = if round == RACES {
+            // With slow syncs every race can go to abort. Also exercise a late abort.
+            (complete.await, client.abort_upload(&id).await)
+        } else {
+            tokio::join!(complete, async {
+                sleep(Duration::from_micros(round * 50)).await;
+                client.abort_upload(&id).await
+            })
+        };
+        let finished = complete.is_ok();
+        let lost = if finished {
+            assert_eq!(read(client, &path).await, "race");
             abort.unwrap_err()
         } else {
+            assert_ne!(round, RACES, "uncontested completion failed: {complete:?}");
             abort.unwrap();
             client_error(
                 client.download(&path, None).await.unwrap_err(),
@@ -1632,8 +1763,17 @@ async fn an_abort_never_removes_a_finished_file() {
             complete.unwrap_err()
         };
         client_error(lost, StatusCode::NOT_FOUND, "ERR_NOT_FOUND");
-    }
-    until(|| files(&dir.path().join("blobs")).len() == finished).await;
+        usize::from(finished)
+    };
+    let finished = stream::iter(0..=RACES)
+        .map(run)
+        .buffer_unordered(4)
+        .fold(0, |count, n| async move { count + n })
+        .await;
+    until_within(PUBLISH_GUARD, || {
+        files(&dir.path().join("blobs")).len() == finished
+    })
+    .await;
     server.stop().await;
 }
 
@@ -1642,23 +1782,40 @@ async fn an_abort_never_removes_a_finished_file() {
 async fn replaced_content_is_removed_after_the_client_has_gone() {
     let dir = tempfile::tempdir().unwrap();
     let storage = DelayedStorage::new(&dir, 100 * CLIP, false).await;
-    let server = Server::start(config(&dir, 10 * CLIP), Some(storage.clone())).await;
+    let (server, app) =
+        Server::start_with_app(config(&dir, 10 * CLIP), Some(storage.clone())).await;
     let client = server.typed();
     put(&client, "note.md", b"old").await;
     let id = client.init_upload(&clip()).await.unwrap().upload_id;
     clip_part(&client, &id, 1, b'a').await.unwrap();
 
     storage.block_publish.store(true, Ordering::SeqCst);
-    hang_up(put(&client, "note.md", b"new")).await;
-    storage.release_publish.notify_one();
-    until(|| files(&dir.path().join("blobs")).len() == 2).await;
-    hang_up(clip_part(&client, &id, 1, b'b')).await;
-    storage.release_publish.notify_one();
-    until(|| {
-        let blobs = files(&dir.path().join("blobs"));
-        blobs.len() == 2 && blobs.iter().all(|p| std::fs::read(p).unwrap()[0] != b'a')
+    let release = async |replaced| {
+        storage.release_publish.notify_one();
+        until_within(PUBLISH_GUARD, || {
+            storage.deleted.load(Ordering::SeqCst) == replaced
+        })
+        .await;
+        assert_eq!(files(&dir.path().join("blobs")).len(), 2);
+    };
+
+    disconnect_pending(&app, Some(&storage), |client| async move {
+        put(&client, "note.md", b"new").await
     })
     .await;
+    release(1).await;
+    disconnect_pending(&app, Some(&storage), |client| async move {
+        clip_part(&client, &id, 1, b'b').await
+    })
+    .await;
+    release(2).await;
+    let blobs = files(&dir.path().join("blobs"));
+    assert!(
+        blobs
+            .iter()
+            .any(|p| std::fs::read(p).unwrap() == vec![b'b'; PART])
+    );
+    drop(app);
     storage.block_publish.store(false, Ordering::SeqCst);
     assert_eq!(read(&client, "note.md").await, "new");
     server.stop().await;
@@ -3201,13 +3358,12 @@ async fn conditional_commit_conflict_reclaims_loser_and_preserves_winner() {
         let loser = tokio::spawn(
             request
                 .bearer_auth(TOKEN)
+                .timeout(PUBLISH_GUARD * 2)
                 .header(header, tag)
                 .header("x-content-sha256", sha256_hex(&body))
                 .send(),
         );
-        timeout(Duration::from_secs(5), storage.publish_entered.notified())
-            .await
-            .unwrap();
+        wait_for_publish(&storage).await;
         storage.block_publish.store(false, Ordering::SeqCst);
         let winner = put(&client, path, b"winner").await;
         let seq = client.health().await.unwrap().change_seq;
