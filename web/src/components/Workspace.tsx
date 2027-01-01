@@ -649,7 +649,10 @@ export function Workspace({
         onCloseMobile={() => setMobileOpen(false)}
         onSelectTab={setTab}
         onToggleTheme={onToggleTheme}
-        onLogout={onLogout}
+        onLogout={() => {
+          queue.discardAll();
+          onLogout();
+        }}
       />
       <div className="workspace-column">
         <Topbar

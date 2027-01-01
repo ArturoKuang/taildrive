@@ -132,15 +132,18 @@ export function useUploadQueue(options: UseUploadQueueOptions) {
   const optionsRef = useRef(options);
   optionsRef.current = options;
 
+  // Nothing can resume these uploads once the page is gone, and an open session holds the path and
+  // its quota. One that is completing may be about to commit.
+  function endSessions() {
+    for (const { checkpoint, phase } of tasksRef.current) {
+      if (checkpoint && phase !== 'completing') void discardCheckpoint(checkpoint).catch(() => {});
+    }
+  }
+
   useEffect(() => {
     const active = controllers.current;
-    // Nothing can resume these uploads once the page is gone, and an open session holds the path and
-    // its quota. One that is completing may be about to commit.
-    const endSessions = () => {
-      for (const { checkpoint, phase } of tasksRef.current) {
-        if (checkpoint && phase !== 'completing') void discardCheckpoint(checkpoint).catch(() => {});
-      }
-    };
+    // This includes a page the browser keeps for the Back button. It may drop that page later without
+    // an event, and if the page does come back, its uploads start again.
     window.addEventListener('pagehide', endSessions);
     return () => {
       window.removeEventListener('pagehide', endSessions);
@@ -562,5 +565,10 @@ export function useUploadQueue(options: UseUploadQueueOptions) {
     },
     dismissTask: (id: string) => { void dismissTask(id); },
     clearFinished: () => replaceTasks(tasksRef.current.filter((entry) => entry.phase !== 'done')),
+    /** Call before signing out. The requests take the token now, and nothing waits for the answers. */
+    discardAll: () => {
+      endSessions();
+      replaceTasks([]);
+    },
   };
 }
