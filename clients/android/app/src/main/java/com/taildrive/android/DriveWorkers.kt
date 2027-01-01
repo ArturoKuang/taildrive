@@ -101,7 +101,8 @@ internal class TransferCoordinator(
         TargetReservation.Reserved(target)
     }
 
-    suspend fun releaseTarget(target: String) {
+    /** Also for a cancelled transfer: nothing else would free the name, and a finished upload would look cancelled. */
+    suspend fun releaseTarget(target: String) = withContext(NonCancellable) {
         pathLock.withLock { inFlightTargets.remove(target) }
     }
 }
@@ -232,8 +233,10 @@ internal class DocumentTransferWorker(context: Context, params: WorkerParameters
                             progress = progress,
                             coordinator = drive.transfersCoordinator,
                         )
+                        // Not after this block: leaving it with a cancelled job throws, and the finished
+                        // upload would start again.
+                        drive.transfers.update(id, TransferEvent.Finish)
                     }
-                    drive.transfers.update(id, TransferEvent.Finish)
                     Result.success()
                 }
                 return@withContext result
@@ -416,7 +419,7 @@ internal suspend fun uploadToDrive(
         try {
             return uploadToFreeName(repository, path, source, conflictTag, progress, siblings, coordinator)
         } catch (failure: DriveFailure) {
-            if (!failure.isLostRace) throw failure
+            if (!failure.isLostUpload) throw failure
         }
         // Another device took the name during the upload, so pick one from a fresh listing.
         siblings = repository.listSiblings(path)
@@ -670,10 +673,10 @@ internal class CameraBackupWorker(context: Context, params: WorkerParameters) : 
                                             siblingItems = snapshot,
                                             coordinator = drive.transfersCoordinator,
                                         )
+                                        drive.backup.recordMedia(account, item.uri, item.size, item.modified, hash)
                                         siblingsLock.withLock {
                                             siblings?.add(itemUploaded)
                                         }
-                                        drive.backup.recordMedia(account, item.uri, item.size, item.modified, hash)
                                         uploaded.incrementAndGet()
                                     }
                                 } catch (_: IOException) {

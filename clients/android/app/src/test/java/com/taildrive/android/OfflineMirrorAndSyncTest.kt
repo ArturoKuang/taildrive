@@ -461,6 +461,7 @@ class OfflineMirrorAndSyncTest {
         repo.putFolder("Vault")
         repo.putFolder("Vault/Daily")
         repo.putFile("Vault/Daily/note.md", "v1")
+        repo.putFile("Vault/other.md", "other")
         val now = AtomicLong(1_700_000_000_000L)
         val store = OfflineStore(metadataDir) { sharedMirrorDir }
         val engine = OfflineSyncEngine(store, cacheDir, clockMs = { now.get() })
@@ -616,7 +617,7 @@ class OfflineMirrorAndSyncTest {
         assertEquals("edited on android", note.readText())
 
         assertEquals(0, engine.syncAccount("acct", repo).conflicts)
-        assertEquals(listOf("note.md"), File(sharedMirrorDir, "Vault").list().orEmpty().toList())
+        assertEquals(listOf("note.md"), File(sharedMirrorDir, "Vault").list().orEmpty().filterNot(::isIgnoredMirrorName))
         assertEquals("edited on android", note.readText())
         assertEquals(listOf("Vault/note.md"), repo.listAll("Vault").map { it.path })
         assertEquals("edited on android", repo.readText("Vault/note.md"))
@@ -639,6 +640,44 @@ class OfflineMirrorAndSyncTest {
     @Test
     fun refusedEditMatchingTheOtherDevicesEditMakesNoConflictCopy() =
         refusedEdit(folderPinned = true) { it.putFile("Vault/note.md", "edited on android") }
+
+    /** What a large upload gets when another one to the same path finished first. */
+    private fun endedSession(): Nothing = throw DriveFailure("ERR_NOT_FOUND", "no such upload", 404)
+
+    @Test
+    fun aLargeUploadIsRepeatedAfterItsSessionEnded() = refusedEdit(folderPinned = true) { endedSession() }
+
+    @Test
+    fun aLargeStandaloneUploadIsRepeatedAfterItsSessionEnded() = refusedEdit(folderPinned = false) { endedSession() }
+
+    private fun keepsBothWhenAnotherUploadEndsTheSession(folderPinned: Boolean) = runBlocking {
+        val repo = InMemoryTailDriveRepository()
+        repo.putFolder("Vault")
+        repo.putFile("Vault/note.md", "v1")
+        val store = OfflineStore(metadataDir) { sharedMirrorDir }
+        val engine = OfflineSyncEngine(store, cacheDir)
+        if (folderPinned) {
+            store.markFolderPinned("acct", "Vault")
+        } else {
+            val staged = File(cacheDir, "note.tmp").apply { writeText("v1") }
+            store.installPinnedFile("acct", repo.listAll("Vault").single(), staged, explicitPin = true)
+        }
+        engine.syncAccount("acct", repo)
+        val note = File(sharedMirrorDir, "Vault/note.md").apply { writeText("edited on android") }
+        repo.onBeforeUpload = { path -> repo.putFile(path, "edited on the Mac"); endedSession() }
+
+        assertEquals(1, engine.syncAccount("acct", repo).conflicts)
+        assertEquals("edited on the Mac", note.readText())
+        assertEquals("edited on the Mac", repo.readText("Vault/note.md"))
+        assertEquals("edited on android", repo.readText("Vault/${conflictCopies("Vault", "note").single().name}"))
+    }
+
+    @Test
+    fun keepsBothVersionsWhenAnotherUploadEndsTheSession() = keepsBothWhenAnotherUploadEndsTheSession(folderPinned = true)
+
+    @Test
+    fun keepsBothVersionsOfAStandaloneFileWhenAnotherUploadEndsTheSession() =
+        keepsBothWhenAnotherUploadEndsTheSession(folderPinned = false)
 
     @Test
     fun newFileUploadKeepsBothWhenAnotherDeviceCreatesAFolderThere() = runBlocking {
@@ -755,12 +794,21 @@ class OfflineMirrorAndSyncTest {
     }
 
     @Test
-    fun manualUploadPicksAnotherNameWhenThePathIsTakenDuringTheUpload() = runBlocking {
+    fun manualUploadPicksAnotherNameWhenThePathIsTakenDuringTheUpload() = manualUploadToATakenPath { }
+
+    @Test
+    fun aLargeManualUploadPicksAnotherNameWhenAnotherUploadEndsItsSession() =
+        manualUploadToATakenPath { endedSession() }
+
+    private fun manualUploadToATakenPath(refuse: () -> Unit) = runBlocking {
         val repo = InMemoryTailDriveRepository()
         repo.putFolder("Camera Uploads")
         val file = File(cacheDir, "photo.jpg").apply { writeText("android photo") }
         val source = UploadSource(file, sha256(file.inputStream()), "image/jpeg")
-        repo.onBeforeUpload = { path -> repo.putFile(path, "photo from another phone") }
+        repo.onBeforeUpload = { path ->
+            repo.putFile(path, "photo from another phone")
+            refuse()
+        }
 
         val item = uploadToDrive(
             repo, "Camera Uploads/photo.jpg", source, "tag", {}, coordinator = TransferCoordinator(),
@@ -897,6 +945,7 @@ class OfflineMirrorAndSyncTest {
         val repo = InMemoryTailDriveRepository()
         repo.putFolder("Docs")
         repo.putFile("Docs/note.md", "original")
+        repo.putFile("Docs/other.md", "other")
         val store = OfflineStore(metadataDir) { sharedMirrorDir }
         val engine = OfflineSyncEngine(store, cacheDir)
         store.markFolderPinned("acct", "Docs")
@@ -910,7 +959,7 @@ class OfflineMirrorAndSyncTest {
         val result = engine.syncAccount("acct", repo)
         assertFalse(repo.exists("Docs/note.md"))
         assertEquals(1, result.deletedRemote)
-        assertEquals(emptyList<String>(), repo.listAll("Docs").map { it.name })
+        assertEquals(listOf("other.md"), repo.listAll("Docs").map { it.name })
         assertTrue(trash.exists())
         store.unpinFolder("acct", "Docs")
         assertEquals("original", trash.readText())
@@ -953,9 +1002,10 @@ class OfflineMirrorAndSyncTest {
             assertTrue(dir.setReadable(false, false))
             assertTrue(dir.setExecutable(false, false))
             org.junit.Assume.assumeTrue(dir.listFiles() == null)
-            val result = runCatching { engine.syncAccount("acct", repo) }
+            val result = engine.syncAccount("acct", repo)
             assertTrue(repo.exists("Docs/note.md"))
-            assertTrue(result.isFailure)
+            assertEquals(0, result.deletedRemote)
+            assertTrue(result.problemMessage().orEmpty(), result.problemMessage().orEmpty().contains("Docs"))
         } finally {
             dir.setExecutable(true, true)
             dir.setReadable(true, true)
@@ -974,7 +1024,7 @@ class OfflineMirrorAndSyncTest {
         etag = "\"$sha\"",
     )
 
-    private class InMemoryTailDriveRepository : TailDriveRepository {
+    internal class InMemoryTailDriveRepository : TailDriveRepository {
         private data class Node(
             val isFolder: Boolean,
             val bytes: ByteArray = ByteArray(0),

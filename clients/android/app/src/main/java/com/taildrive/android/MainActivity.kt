@@ -220,7 +220,12 @@ private fun TailDriveApp(
         downloadId = null
     }
     val legacyStoragePermissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
-        model.onLegacyStoragePermissionResult(results.values.all { it })
+        val granted = results.values.all { it }
+        model.onLegacyStoragePermissionResult(granted)
+        val canAskAgain = LocalMirrorAccess.legacyStoragePermissions().any {
+            (context as? Activity)?.shouldShowRequestPermissionRationale(it) == true
+        }
+        if (!granted && !canAskAgain) LocalMirrorAccess.openAppSettings(context)
     }
     val chooseDownloadFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri ->
         val items = pendingTreeDownloadItems.ifEmpty {
@@ -610,6 +615,7 @@ private fun TailDriveApp(
                                 openLocally = model::openLocally,
                                 openFolderLocally = model::openFolderLocally,
                                 syncOffline = { model.syncOfflineNow(silent = false) },
+                                dismissRestored = model::dismissRestored,
                                 enableSharedStorage = {
                                     val target = if (state.filter == FilesFilter.Offline) state.offlinePath else state.path
                                     model.requestSharedStorageAccess(target)
@@ -766,8 +772,11 @@ private fun TailDriveApp(
                 title = { Text("Enable local folder access") },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (prompt.whilePinning) {
+                            Text("Your offline files are being saved inside TailDrive, where other apps cannot open or edit them.")
+                        }
                         Text(
-                            "Allow TailDrive \"All files access\" to mirror offline folders to ${LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH} so you can open them in Files and use them directly as vaults in Obsidian.",
+                            "Allow TailDrive ${LocalMirrorAccess.permissionName} to mirror offline folders to ${LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH} so you can open them in Files and use them directly as vaults in Obsidian.",
                         )
                         Text(prompt.label, style = monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }

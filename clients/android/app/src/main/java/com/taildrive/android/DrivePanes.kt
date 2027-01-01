@@ -193,7 +193,7 @@ internal fun SetupPane(
                     if (state.sharedStorageAccess) {
                         "Mirrored to ${LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH} for Files and Obsidian (two-way sync)."
                     } else {
-                        "Grant All files access to mirror offline folders to ${LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH} so Files and Obsidian can open them directly."
+                        "Grant ${LocalMirrorAccess.permissionName} to mirror offline folders to ${LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH} so Files and Obsidian can open them directly."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -276,6 +276,7 @@ internal fun FilesPane(
     openLocally: (DriveItem) -> Unit,
     openFolderLocally: (String) -> Unit,
     syncOffline: () -> Unit,
+    dismissRestored: () -> Unit,
     enableSharedStorage: () -> Unit,
     obsidianTargetForFolder: (String) -> ObsidianVaultTarget?,
     openInObsidian: (ObsidianVaultTarget) -> Unit,
@@ -368,19 +369,25 @@ internal fun FilesPane(
             HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
         }
 
-        if (activeOfflineFolder != null && (state.filter == FilesFilter.All || offlineIndex.hasPinnedTargets || !state.sharedStorageAccess)) {
+        // Outside offline folders the banner appears only when offline sync needs attention.
+        val offlineNeedsAttention = offlineIndex.hasPinnedTargets &&
+            (!state.sharedStorageAccess || offlineSync.lastError != null)
+        if (offlineNeedsAttention || (activeOfflineFolder != null &&
+                (state.filter == FilesFilter.All || offlineIndex.hasPinnedTargets || !state.sharedStorageAccess))
+        ) {
             LocalMirrorBanner(
-                folderPath = activeOfflineFolder,
+                folderPath = activeOfflineFolder.orEmpty(),
                 sharedStorageAccess = state.sharedStorageAccess,
                 offlineSync = offlineSync,
                 online = online,
                 obsidianTarget = folderObsidianTarget,
                 onEnableStorage = enableSharedStorage,
-                onOpenFolder = { openFolderLocally(activeOfflineFolder) },
+                onOpenFolder = { openFolderLocally(activeOfflineFolder.orEmpty()) },
                 onOpenObsidian = { target -> openInObsidian(target) },
                 onSyncNow = syncOffline,
             )
         }
+        restoredMessage(offlineIndex.restoredFolders)?.let { RestoredBanner(it, dismissRestored) }
 
         state.folderError?.takeIf { state.filter == FilesFilter.All }?.let { failure ->
             Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -638,15 +645,17 @@ private fun LocalMirrorBanner(
                         "${LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH}/$folderPath"
                     }
                     Text(
-                        if (sharedStorageAccess) pathText else "Mirror to ${LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH}",
+                        if (sharedStorageAccess) pathText else "Offline files are only inside TailDrive",
                         style = monospace,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                     val subtitle = when {
-                        !sharedStorageAccess -> "Enable local folder access for Files & Obsidian"
                         offlineSync.syncing -> "Syncing offline changes…"
                         offlineSync.lastError != null -> offlineSync.lastError
+                        !sharedStorageAccess ->
+                            "Allow file access to sync them with ${LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH} for Files and Obsidian"
+                        !online -> "Connect Tailscale to sync. Local copies still open."
                         offlineSync.lastMessage != null -> offlineSync.lastMessage
                         else -> "Available locally · two-way sync"
                     }
@@ -654,12 +663,12 @@ private fun LocalMirrorBanner(
                         subtitle,
                         style = MaterialTheme.typography.labelSmall,
                         color = if (offlineSync.lastError != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
+                        maxLines = 3,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
                 if (!sharedStorageAccess) {
-                    TextButton(onClick = onEnableStorage) { Text("Enable") }
+                    TextButton(onClick = onEnableStorage) { Text("Allow") }
                 } else {
                     if (obsidianTarget != null) {
                         TextButton(onClick = { onOpenObsidian(obsidianTarget) }) { Text("Obsidian") }
@@ -677,6 +686,15 @@ private fun LocalMirrorBanner(
             HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
         }
     }
+}
+
+@Composable
+private fun RestoredBanner(message: String, dismiss: () -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(message, Modifier.weight(1f).padding(vertical = 8.dp), style = MaterialTheme.typography.bodySmall)
+        TextButton(onClick = dismiss) { Text("OK") }
+    }
+    HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
 }
 
 @Composable
@@ -1461,7 +1479,7 @@ internal fun FileActionSheet(
                         isPinning -> "Downloading offline copy in background… Tap to cancel"
                         inheritedFrom != null -> "Available offline via $inheritedFrom"
                         isPinned && sharedStorageAccess -> "Two-way synced in ${LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH}"
-                        isPinned -> "Stored locally on this phone"
+                        isPinned -> "Stored inside TailDrive only. Allow file access to see it in ${LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH}"
                         else -> "Online-only on this phone"
                     }
                     Text(

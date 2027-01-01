@@ -160,7 +160,7 @@ internal class ConnectionSessions<T : AutoCloseable>(private val open: (Connecti
 internal class FfiClientCache(private val context: Context) {
     private val loadLock = Any()
     @Volatile private var loaded = false
-    private val sessions = ConnectionSessions<TailDriveFfiClient> { connection ->
+    val sessions = ConnectionSessions<TailDriveFfiClient> { connection ->
         ensureLoaded()
         TailDriveFfiClient(connection.url, connection.token)
     }
@@ -181,9 +181,6 @@ internal class FfiClientCache(private val context: Context) {
             }
         }
     }
-
-    fun <T> withClient(connection: Connection, action: TailDriveFfiClient.() -> T): T =
-        sessions.withSession(connection) { client -> client.action() }
 
     private fun nativeLibraryFailure(failure: Throwable) = DriveFailure(
         "ERR_NATIVE",
@@ -619,8 +616,16 @@ internal class BrowserPreferences(private val prefs: SharedPreferences) {
             prefs.edit().putBoolean(KEY_GRID_VIEW, value).apply()
         }
 
+    /** The user chose to keep offline files inside TailDrive, so pinning stops asking for file access. */
+    var declinedSharedStorage: Boolean
+        get() = prefs.getBoolean(KEY_DECLINED_SHARED_STORAGE, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_DECLINED_SHARED_STORAGE, value).apply()
+        }
+
     private companion object {
         const val PREFS_NAME = "browser-ui"
+        const val KEY_DECLINED_SHARED_STORAGE = "declined_shared_storage"
         const val KEY_GRID_VIEW = "grid_view"
     }
 }

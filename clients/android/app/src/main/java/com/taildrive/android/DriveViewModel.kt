@@ -36,6 +36,8 @@ internal sealed interface LocalOpenRequest {
 internal data class StorageAccessPrompt(
     val targetFolderPath: String? = null,
     val label: String = LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH,
+    /** Shown because the user made something available offline, not because they opened a folder. */
+    val whilePinning: Boolean = false,
 )
 
 internal data class FreeUpState(
@@ -208,14 +210,16 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                             if (account != null) reloadOfflineItems(account, state.value.offlinePath)
                             val where = if (state.value.sharedStorageAccess) {
                                 " in ${LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH}/${job.path}"
-                            } else ""
+                            } else {
+                                " inside TailDrive only"
+                            }
                             val message = if (job.isFolder) {
                                 val count = job.totalFiles
                                 "Made ${job.name} available offline$where ($count ${if (count == 1) "file" else "files"})"
                             } else {
                                 "${job.name} is now available offline$where"
                             }
-                            sendNotice(message)
+                            sendNotice(listOfNotNull(message, job.errorMessage).joinToString(". "))
                         }
                         OfflinePinPhase.Failed -> {
                             sendNotice(job.errorMessage ?: "Offline download failed for ${job.name}.")
@@ -258,6 +262,9 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                 val hasObsidian = LocalMirrorAccess.isObsidianInstalled(drive.context)
                 withContext(Dispatchers.IO) {
                     drive.credentials.save(connection)
+                    if (previous?.url == connection.url) {
+                        drive.offline.adoptAccount(previous.accountKey, connection.accountKey)
+                    }
                     drive.offline.load(connection.accountKey)
                     if (hasShared) drive.offline.migrateToActiveMirrorIfNeeded(connection.accountKey)
                 }
@@ -326,8 +333,11 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
         }
         viewModelScope.launch {
             if (hasShared) {
-                val migrated = withContext(Dispatchers.IO) {
-                    drive.offline.migrateToActiveMirrorIfNeeded(connection.accountKey)
+                val migrated = try {
+                    withContext(Dispatchers.IO) { drive.offline.migrateToActiveMirrorIfNeeded(connection.accountKey) }
+                } catch (failure: IOException) {
+                    showFailure(failure)
+                    0
                 }
                 if (migrated > 0) {
                     sendNotice("Mirrored $migrated offline ${if (migrated == 1) "file" else "files"} to ${LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH}")
@@ -470,6 +480,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
     fun dismissDetails() { mutable.update { it.copy(detailItem = null) } }
 
     fun dismissStorageAccessPrompt() {
+        if (state.value.storageAccessPrompt?.whilePinning == true) drive.uiPrefs.declinedSharedStorage = true
         pendingLocalFolderAfterGrant = null
         mutable.update { it.copy(storageAccessPrompt = null) }
     }
@@ -656,7 +667,11 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                 drive.offline.localFolder(account, folderPath)
             }
             if (dir == null) {
-                sendNotice("Make this folder available offline first to open it locally.")
+                if (drive.offline.load(account).isInsidePinnedFolder(folderPath)) {
+                    sendNotice("This folder is missing on the phone. Sync offline folders to restore it.")
+                } else {
+                    sendNotice("Make this folder available offline first to open it locally.")
+                }
                 return@launch
             }
             openRequests.trySend(LocalOpenRequest.OpenFolder(dir))
@@ -716,7 +731,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                     refresh()
                 }
                 if (!silent || summary.totalChanges > 0) {
-                    sendNotice(summary.formatMessage())
+                    sendNotice(listOfNotNull(summary.formatMessage(), summary.problemMessage()).joinToString(". "))
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -724,6 +739,11 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                 if (!silent) showFailure(failure)
             }
         }
+    }
+
+    fun dismissRestored() {
+        val account = state.value.connection?.accountKey ?: return
+        viewModelScope.launch(Dispatchers.IO) { drive.offline.forgetRestoredFolders(account) }
     }
 
     fun toggleOfflinePin(item: DriveItem) {
@@ -777,11 +797,21 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                 val job = withContext(Dispatchers.IO) { drive.offlinePins.enqueue(account, item) }
                 drive.scheduleOfflinePin(job)
                 sendNotice("Downloading ${item.name} offline in background…", showTransfersAction = true)
+                offerSharedStorage(item.path)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
                 showFailure(failure)
             }
+        }
+    }
+
+    // Without file access a pin still downloads, but into private storage where no other app can see it.
+    private fun offerSharedStorage(path: String) {
+        if (LocalMirrorAccess.hasSharedStorageAccess(drive.context) || drive.uiPrefs.declinedSharedStorage) return
+        val label = "${LocalMirrorAccess.SHARED_MIRROR_RELATIVE_PATH}/$path"
+        mutable.update {
+            it.copy(actionSheetItem = null, storageAccessPrompt = StorageAccessPrompt(label = label, whilePinning = true))
         }
     }
 
@@ -871,6 +901,7 @@ internal class DriveViewModel(application: Application) : AndroidViewModel(appli
                 jobs.forEach { drive.scheduleOfflinePin(it) }
                 val label = if (jobs.size == 1) jobs.single().name else "${jobs.size} items"
                 sendNotice("Downloading $label offline in background…", showTransfersAction = true)
+                offerSharedStorage(targets.first().path)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {

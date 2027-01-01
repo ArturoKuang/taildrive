@@ -36,6 +36,10 @@ internal object LocalMirrorAccess {
     private const val GOOGLE_DOCUMENTS_UI_PACKAGE = "com.google.android.documentsui"
     private const val AOSP_DOCUMENTS_UI_PACKAGE = "com.android.documentsui"
 
+    /** What Android calls the permission: "All files access" exists only from Android 11. */
+    val permissionName: String
+        get() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) "\"All files access\"" else "storage access"
+
     private val EXTENSION_MIME_MAP = mapOf(
         "md" to "text/markdown",
         "markdown" to "text/markdown",
@@ -103,6 +107,13 @@ internal object LocalMirrorAccess {
         val globalIntent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return runCatching { context.startActivity(globalIntent) }.isSuccess
+    }
+
+    /** Once Android stops showing the permission dialog, app settings are the only way to allow access. */
+    fun openAppSettings(context: Context): Boolean {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return runCatching { context.startActivity(intent) }.isSuccess
     }
 
     fun isObsidianInstalled(context: Context): Boolean =

@@ -1,6 +1,6 @@
 {
   "repo": "ArturoKuang/taildrive",
-  "sync_commit": "b3bcf51e50e1b71c4299068077b1fa02e324f0f3",
+  "sync_commit": "de755861c43a8ad88f7a9b04074a6b0e3fc8e307",
   "tla2tools_sha256": "18e0d9caa517a6553ef50c7105191b1bfcfe5cc630bdbceefc087093e0520ce3",
   "models": [
     {
@@ -135,12 +135,17 @@
         {
           "config": "formal/tla/TailDriveSync3Way_CanaryConflictFolder.cfg",
           "expected_invariant": "ConflictMoveIsNotADelete"
+        },
+        {
+          "config": "formal/tla/TailDriveSync3Way_CanaryLostAnswer.cfg",
+          "expected_invariant": "NoResurrectionOfCleanDelete"
         }
       ],
       "covered_files": [
         "crates/taildrive-ffi/src/sync.rs",
         "clients/android/app/src/main/java/com/taildrive/android/ThreeWaySyncPlanner.kt",
         "clients/android/app/src/main/java/com/taildrive/android/OfflineSyncEngine.kt",
+        "clients/android/app/src/main/java/com/taildrive/android/UnconfirmedUploads.kt",
         "clients/macos/Sources/TailDriveSyncKit/SyncWorker.swift",
         "clients/macos/Sources/TailDriveSyncKit/LocalMirror.swift"
       ],
@@ -182,7 +187,7 @@
         },
         {
           "name": "NoResurrectionOfCleanDelete",
-          "summary": "A file cleanly deleted on one side while unchanged on the other is never planned for Upload/Download and remains absent on both sides once converged.",
+          "summary": "A file cleanly deleted on one side while unchanged on the other is never planned for Upload/Download and remains absent on both sides once converged. That includes a file this client uploaded without learning that the server saved it, if the client remembers what it sent.",
           "harm": "Zombie files reappearing after users delete them on one device."
         },
         {
@@ -216,8 +221,9 @@
       "non_goals": [
         "POSIX symlink traversal rejection, .DS_Store filtering, and APFS mtime/inode hash-cache invalidation.",
         "Relocation of moved placeholders, repair of damaged placeholders, deletes held back while the scan found unidentified items or raced a change, case-only renames and the baseline reset for a replaced sync folder (covered by PlaceholderSafetyTests.swift, UnexplainedLossTests.swift, HeldDeletionTests.swift and RefusedWriteTests.swift against a loopback server).",
+        "How Android decides that a missing file is no proof of a delete (folder marks, unreadable or refused items, names that differ only by case, files that moved to another storage). StartSync models the result. RemoteDeleteEvidenceTest.kt, MirrorRootChangeTest.kt and SharedPlaceTest.kt cover the decision.",
+        "An upload without an answer that the server saves only while the next sync replaces it, and the 15 minutes after which both apps stop remembering one. A file deleted in between can then come back. Also an upload saved even later, after the edit was reverted: both apps then forget the baseline and keep both versions. CancelledUploadTest.kt covers this on Android, CancelledUploadTests.swift and ForgottenBaselineTests.swift cover the macOS worker (recordSentUploads).",
         "Network transport retries, per-path SyncControl pause/block UI state, and streaming download progress callbacks.",
-        "Uploads the server saved although the client saw a cancel or a lost reply. The macOS worker then records that version as its baseline before planning (recordSentUploads), or forgets the baseline if the edit was reverted since. Covered by CancelledUploadTests.swift and ForgottenBaselineTests.swift.",
         "Clients that send no precondition: older app versions, and deletes a user confirms in an app. The server still applies those unconditionally."
       ]
     },
