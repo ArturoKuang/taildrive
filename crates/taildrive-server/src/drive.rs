@@ -87,8 +87,19 @@ impl Drive {
             has_garbage: AtomicBool::new(true),
             tasks,
         });
-        drive.collect_garbage().await;
+        // Contacting S3 for interrupted writes must not delay startup.
+        if drive.storage.driver_name() != "s3" {
+            drive.collect_garbage().await;
+        }
         Ok(drive)
+    }
+
+    pub(crate) async fn maintain(self: &Arc<Self>) {
+        tokio::join!(
+            self.expire_periodically(),
+            self.collect_garbage(),
+            self.storage.recover_uploads(),
+        );
     }
 
     pub(crate) async fn drain(&self) {
@@ -240,7 +251,7 @@ impl Drive {
         let reservation = self.reserve_file(&file, None).await?;
         let staged = self
             .spool
-            .stage(body, file.size, &file.sha256, &reservation.disk_remaining, true)
+            .stage(body, file.size, &file.sha256, &reservation.disk_remaining)
             .await?;
         self.commit_file(file, staged, reservation, None).await
     }
@@ -272,7 +283,8 @@ impl Drive {
         let reservation = self.reserve_part(size).await?;
         let staged = self
             .spool
-            .stage(body, size, &hash, &reservation.disk_remaining, false)
+            // Observe delayed write errors on the writing descriptor before acknowledging a part.
+            .stage(body, size, &hash, &reservation.disk_remaining)
             .await?;
         self.publish(staged, reservation, &hash, None, None, move |conn, key, _| {
             let _session = session;

@@ -84,6 +84,8 @@ pub trait StorageBackend: Send + Sync + 'static {
     async fn open(&self, key: &str, range: Range<u64>) -> Result<ByteStream, StorageError>;
     /// Idempotently remove a blob.
     async fn delete(&self, key: &str) -> Result<(), StorageError>;
+    /// Best-effort recovery of interrupted writes, independent of object GC.
+    async fn recover_uploads(&self) {}
     /// Bytes available to this process, if reported by the backing store.
     async fn disk_free_bytes(&self) -> Result<Option<u64>, StorageError>;
     /// Direct local filesystem path for an immutable blob, if backed by local disk.
@@ -164,7 +166,6 @@ impl Spool {
         size: u64,
         sha256: &str,
         disk_remaining: &AtomicU64,
-        durable: bool,
     ) -> Result<StagedFile, StorageError> {
         let dir = self.dir.clone();
         let tasks = self.tasks.clone();
@@ -181,7 +182,7 @@ impl Spool {
                 ))
             })
             .await??;
-        let result = write_verified(file, &mut stream, size, sha256, disk_remaining, durable).await;
+        let result = write_verified(file, &mut stream, size, sha256, disk_remaining).await;
         if let Err(error) = result {
             staged.remove().await;
             return Err(error);
@@ -218,7 +219,7 @@ impl Spool {
             })
             .buffered(8)
             .try_flatten();
-        self.stage(Box::pin(body), expected_size, expected_sha256, disk_remaining, true)
+        self.stage(Box::pin(body), expected_size, expected_sha256, disk_remaining)
             .await
     }
 
@@ -300,7 +301,7 @@ impl Drop for StagedFile {
 
 enum WriteCmd {
     Chunk(Bytes),
-    Finish { sync: bool },
+    Finish,
 }
 
 async fn write_verified(
@@ -309,7 +310,6 @@ async fn write_verified(
     expected_size: u64,
     expected_sha256: &str,
     disk_remaining: &AtomicU64,
-    durable: bool,
 ) -> Result<(), StorageError> {
     // Pipeline network reads + hardware SHA-256 on the async side with a single dedicated
     // blocking writer that coalesces queued chunks into large `writev(2)` syscalls.
@@ -323,7 +323,7 @@ async fn write_verified(
                 WriteCmd::Chunk(first) => {
                     let mut batch_bytes = first.len();
                     batch.push(first);
-                    let mut finish_sync = None;
+                    let mut finish_sync = false;
                     while batch.len() < STAGE_COALESCE_MAX_SLICES
                         && batch_bytes < STAGE_COALESCE_MAX_BYTES
                     {
@@ -332,8 +332,8 @@ async fn write_verified(
                                 batch_bytes += more.len();
                                 batch.push(more);
                             }
-                            Ok(WriteCmd::Finish { sync }) => {
-                                finish_sync = Some(sync);
+                            Ok(WriteCmd::Finish) => {
+                                finish_sync = true;
                                 break;
                             }
                             Err(_) => break,
@@ -342,17 +342,13 @@ async fn write_verified(
                     write_all_vectored(&mut file, &batch)?;
                     batch.clear();
                     let _ = ack_tx.send(batch_bytes as u64);
-                    if let Some(sync) = finish_sync {
-                        if sync {
-                            file.sync_data()?;
-                        }
+                    if finish_sync {
+                        file.sync_data()?;
                         return Ok(());
                     }
                 }
-                WriteCmd::Finish { sync } => {
-                    if sync {
-                        file.sync_data()?;
-                    }
+                WriteCmd::Finish => {
+                    file.sync_data()?;
                     return Ok(());
                 }
             }
@@ -415,7 +411,7 @@ async fn write_verified(
         });
     }
 
-    let _ = tx.send(WriteCmd::Finish { sync: durable }).await;
+    let _ = tx.send(WriteCmd::Finish).await;
     drop(tx);
     writer.await??;
     while let Ok(delta) = ack_rx.try_recv() {

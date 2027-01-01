@@ -104,6 +104,9 @@ impl Db {
             let connection = Connection::open(path)?;
             connection.pragma_update(None, "journal_mode", "WAL")?;
             connection.pragma_update(None, "synchronous", "FULL")?;
+            // Flush the WAL through the drive cache before GC unlinks a retired blob.
+            #[cfg(target_os = "macos")]
+            connection.pragma_update(None, "fullfsync", true)?;
             connection.pragma_update(None, "foreign_keys", true)?;
             connection.execute_batch(SCHEMA)?;
             crate::sync_mode::ensure_schema(&connection)?;

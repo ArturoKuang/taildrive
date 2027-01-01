@@ -328,10 +328,19 @@ if [[ "$GARAGE_WAS" == loaded ]]; then
 fi
 if [[ "$SERVER_WAS" == loaded ]]; then
   launchctl bootstrap "$DOMAIN" "$AGENTS/$SERVER.plist"
-  sleep 2
 fi
 if [[ "$GARAGE_WAS" == loaded && "$SERVER_WAS" == loaded ]]; then
-  curl -sf -H "Tailscale-User-Login: verify@ts.net" http://127.0.0.1:8787/v1/health
+  # Startup can wait for the previous server's spool lock or for storage recovery.
+  deadline=$((SECONDS + 60))
+  for (( attempt = 1; attempt <= 60; attempt++ )); do
+    if curl -sf --max-time 3 -H "Tailscale-User-Login: verify@ts.net" http://127.0.0.1:8787/v1/health; then
+      break
+    fi
+    if (( SECONDS >= deadline || attempt == 60 )); then
+      die "The server did not pass /v1/health within 60 seconds."
+    fi
+    sleep 1
+  done
   echo ""
 else
   echo "Not all services were running before, so the ones that were off are still off and /v1/health was not checked."
