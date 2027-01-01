@@ -132,6 +132,7 @@ pub(crate) fn authenticate(
     headers: &HeaderMap,
     token_hashes: &[String],
 ) -> ApiResult<Principal> {
+    // `tailnet_login::screen` has already removed a login that came with an unknown host.
     if peer.is_some_and(|peer| peer.ip().to_canonical().is_loopback())
         && let Some(login) = headers
             .get("tailscale-user-login")

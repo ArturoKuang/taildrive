@@ -16,6 +16,7 @@
    tailscale serve status
    ```
 3. Open `https://arturos-mac-mini.<your-tailnet>.ts.net` from your MacBook Pro or Android phone (auto-authenticates via `Tailscale-User-Login` over loopback; mobile/native clients can also use the Bearer token in `~/.taildrive/taildrive.env`).
+4. If a client is asked for a token although it is on the tailnet, look for `ignored a Tailscale login` in the server's log. It gives the reason. Names under `.ts.net`, short names and IP addresses work without any setting. For another name, set `TAILDRIVE_READER_PUBLIC_URL=https://<name>` in `~/.taildrive/taildrive.env` and restart the server. The pairing QR then carries that address too. Until then, sign in with the Bearer token.
 
 ## 3. Swap to an External SSD / DAS on `macmini-ci`
 Zero app or client changes required:
