@@ -446,8 +446,28 @@ class RemoteDeleteEvidenceTest : OfflineSyncTestCase() {
 
     private fun heldDelete(path: String) = OfflineSyncSummary(
         skippedErrors = 1,
-        problems = listOf("$path: Delete held. Unfinished save. Retry or delete in TailDrive."),
+        problems = listOf("$path: Delete held. Finish the pending save, then retry sync."),
     )
+
+    @Test
+    fun aPendingSaveWithANewerServerCopyNeverSuggestsDeletion() = runBlocking {
+        seedNotes()
+        pin("Notes")
+        repo.putFile("Notes/top.md", "Changed elsewhere")
+        val pending = local("Notes/.pending-1-top.md")
+        pending.writeText("Still saving")
+        assertTrue(local("Notes/top.md").delete())
+
+        val summary = sync()
+        assertEquals(0, summary.totalChanges)
+        assertEquals("Changed elsewhere", repo.readText("Notes/top.md"))
+        assertEquals("Still saving", pending.readText())
+        assertFalse(local("Notes/top.md").exists())
+        assertEquals(
+            "1 item could not be synced. Notes/top.md: Server copy changed. Finish the pending save, then retry sync.",
+            summary.problemMessage(),
+        )
+    }
 
     @Test
     fun anAbandonedSaveExplainsTheHeldDeleteWithoutLosingEitherCopy() = runBlocking {

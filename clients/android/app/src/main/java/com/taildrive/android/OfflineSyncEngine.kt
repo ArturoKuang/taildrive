@@ -319,10 +319,15 @@ internal class OfflineSyncEngine(
         }
         val localItems = ConcurrentHashMap(scan.entries.filterKeys { !scan.isUncertain(it) })
         for (path in scan.pendingSaves) {
-            // Even an expired name cannot prove a delete. Report it while both copies are expected.
-            if (path in known.syncedFiles && remoteItems[path]?.isFolder == false) {
-                scan.problems.putIfAbsent(path, "Delete held. Unfinished save. Retry or delete in TailDrive.")
+            // Only the version we last synced could be a candidate for deletion.
+            val base = known.syncedFiles[path] ?: continue
+            val remote = remoteItems[path]?.takeUnless { it.isFolder } ?: continue
+            val status = when {
+                remote.sha256.isNullOrBlank() -> "Sync paused."
+                base.sha256.equals(remote.sha256, ignoreCase = true) -> "Delete held."
+                else -> "Server copy changed."
             }
+            scan.problems.putIfAbsent(path, "$status Finish the pending save, then retry sync.")
         }
         remoteItems.keys.removeAll(scan::isUncertain)
         val index = known.withArrivedUploads(remoteItems, lookedAt)
