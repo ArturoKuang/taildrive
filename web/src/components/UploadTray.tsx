@@ -137,19 +137,31 @@ export function UploadTray({
                 {failed && <div className="upload-item-meta">{task.errorMessage}</div>}
                 <div className="upload-item-actions">
                   {failed && onRetryDownload && (
-                    <button className="btn btn-sm" disabled={!online} onClick={() => onRetryDownload(task.id)}>
+                    <button
+                      className="btn btn-sm" disabled={!online}
+                      aria-label={`Retry download of ${task.item.name}`}
+                      onClick={() => onRetryDownload(task.id)}
+                    >
                       <RotateCcw size={12} /> Retry
                     </button>
                   )}
                   {done || failed ? (
                     onDismissDownload && (
-                      <button className="btn btn-ghost btn-sm" onClick={() => onDismissDownload(task.id)}>
+                      <button
+                        className="btn btn-ghost btn-sm"
+                        aria-label={`Dismiss download of ${task.item.name}`}
+                        onClick={() => onDismissDownload(task.id)}
+                      >
                         <X size={12} /> Dismiss
                       </button>
                     )
                   ) : (
                     onCancelDownload && (
-                      <button className="btn btn-ghost btn-sm" onClick={() => onCancelDownload(task.id)}>
+                      <button
+                        className="btn btn-ghost btn-sm"
+                        aria-label={`Cancel download of ${task.item.name}`}
+                        onClick={() => onCancelDownload(task.id)}
+                      >
                         <X size={12} /> Cancel
                       </button>
                     )
@@ -159,6 +171,7 @@ export function UploadTray({
             );
           })}
           {tasks.map((task) => {
+            const retryLabel = task.phase === 'mismatch' ? 'Re-hash & Retry' : task.conflict ? 'Replace' : 'Retry';
             const failed = task.phase === 'failed' || task.phase === 'mismatch';
             const done = task.phase === 'done';
             const retrying = task.phase === 'retrying';
@@ -184,14 +197,30 @@ export function UploadTray({
                 {failed && <div className="upload-item-meta">{task.errorMessage}</div>}
                 <div className="upload-item-actions">
                   {failed && (
-                    <button className="btn btn-sm" disabled={!writable} onClick={() => onRetry(task.id, task.phase === 'mismatch')}>
-                      <RotateCcw size={12} />{task.phase === 'mismatch' ? 'Re-hash & Retry' : task.conflict ? 'Replace' : 'Retry'}
+                    <button
+                      className="btn btn-sm" disabled={!writable}
+                      aria-label={`${retryLabel} upload of ${task.file.name}`}
+                      onClick={() => onRetry(task.id, task.phase === 'mismatch')}
+                    >
+                      <RotateCcw size={12} />{retryLabel}
                     </button>
                   )}
                   {done || failed ? (
-                    <button className="btn btn-ghost btn-sm" onClick={() => onDismiss(task.id)}><X size={12} /> Dismiss</button>
+                    <button
+                      className="btn btn-ghost btn-sm"
+                      aria-label={`Dismiss upload of ${task.file.name}`}
+                      onClick={() => onDismiss(task.id)}
+                    >
+                      <X size={12} /> Dismiss
+                    </button>
                   ) : (
-                    <button className="btn btn-ghost btn-sm" disabled={task.phase === 'completing'} onClick={() => onCancel(task.id)}><X size={12} /> Cancel</button>
+                    <button
+                      className="btn btn-ghost btn-sm" disabled={task.phase === 'completing'}
+                      aria-label={`Cancel upload of ${task.file.name}`}
+                      onClick={() => onCancel(task.id)}
+                    >
+                      <X size={12} /> Cancel
+                    </button>
                   )}
                 </div>
               </div>

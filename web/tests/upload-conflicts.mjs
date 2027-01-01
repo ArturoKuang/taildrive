@@ -162,7 +162,9 @@ async function pick(page, bytes, name = NAME) {
 
 const row = (page) => page.locator('.upload-item');
 const uploaded = (page) => row(page).locator('.upload-badge', { hasText: 'Uploaded' }).waitFor();
-const button = (page, name) => row(page).getByRole('button', { name, exact: true });
+const button = (page, action) => row(page).filter({ hasText: NAME })
+  .getByRole('button', { name: `${action} upload of ${NAME}`, exact: true })
+  .and(page.getByText(action, { exact: true }));
 
 async function refused(page, message) {
   await row(page).getByText(message).waitFor();
@@ -217,6 +219,23 @@ const cases = [
     await replace(page);
     holds(drive, mine);
     assert.deepEqual(drive.conditions, [etag(v1), etag(other)]);
+  }],
+  ['single: the conflict notice leaves the warning and both choices visible on small screens', { [NAME]: v1 }, async (page, drive) => {
+    await page.setViewportSize({ width: 390, height: 700 });
+    drive.put(NAME, other);
+    await pick(page, mine);
+    await refused(page, CHANGED);
+    await button(page, 'Dismiss').waitFor();
+    await page.getByText(`${NAME} was not uploaded. Another version is on TailDrive.`, { exact: true }).waitFor();
+    for (const [width, height] of [[390, 700], [320, 480], [640, 320], [768, 600]]) {
+      await page.setViewportSize({ width, height });
+      const toast = await page.locator('.toast').boundingBox();
+      const tray = await page.locator('.upload-tray').boundingBox();
+      assert.ok(toast && tray && toast.y >= 0 && tray.y + tray.height <= height);
+      assert.ok(toast.y + toast.height <= tray.y || toast.x + toast.width <= tray.x,
+        `notification covers the upload tray at ${width}px`);
+    }
+    holds(drive, other);
   }],
   ['single: the version on screen is replaced directly', { [NAME]: v1 }, async (page, drive) => {
     await pick(page, mine);
@@ -396,9 +415,9 @@ const cases = [
       { name: `slot${n}.txt`, mimeType: 'text/plain', buffer: Buffer.from(`slot ${n}`) })));
     await page.locator('.upload-badge', { hasText: 'Uploading' }).nth(3).waitFor();
     const queued = page.locator('.upload-item', { hasText: NAME });
-    await queued.getByRole('button', { name: 'Replace', exact: true }).click();
+    await button(page, 'Replace').click();
     await queued.getByText('Queued').waitFor();
-    await queued.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await button(page, 'Cancel').click();
     await queued.waitFor({ state: 'detached' });
     await ended(drive);
     holds(drive, other);

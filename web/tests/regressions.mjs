@@ -82,6 +82,36 @@ async function newMockPage(browser, origin, handler, opts = {}) {
   return { context, page, pageErrors };
 }
 
+async function openFileList({ failRefresh = false } = {}) {
+  const items = ['a.txt', 'b.pdf', 'c.pdf', 'd.txt'].map((name) => makeItem({ id: name, name }));
+  let loaded = false;
+  const mock = await newMockPage(browser, origin, async (route, req, url) => {
+    if (url.pathname === '/v1/health') {
+      await route.fulfill({ json: BASE_HEALTH });
+    } else if (url.pathname === '/v1/shares') {
+      await route.fulfill({ json: { items: [] } });
+    } else if (url.pathname === '/v1/files' && req.method() === 'GET') {
+      if (loaded && failRefresh) {
+        await route.fulfill({
+          status: 503,
+          json: { error: { code: 'unavailable', message: 'Refresh unavailable', retryable: true, details: {} } },
+        });
+      } else {
+        await route.fulfill({ json: { path: '', items, next_cursor: null } });
+        loaded = true;
+      }
+    } else if (url.pathname === '/v1/files/content') {
+      await route.fulfill({ body: 'sample bytes' });
+    } else {
+      return false;
+    }
+    return true;
+  });
+  await mock.page.goto(origin + '/');
+  await mock.page.getByRole('checkbox', { name: 'Select a.txt' }).waitFor();
+  return mock;
+}
+
 server.listen(0, '127.0.0.1');
 await once(server, 'listening');
 const origin = 'http://127.0.0.1:' + server.address().port;
@@ -91,6 +121,73 @@ let passed = 0;
 
 try {
   browser = await chromium.launch();
+
+  // Shift-click works on both the input and the enlarged area around it.
+  for (const target of ['input', 'label']) {
+    const { context, page, pageErrors } = await openFileList();
+    const rows = page.locator('.file-row');
+    if (target === 'label') {
+      const position = { x: 2, y: 2 };
+      await rows.first().locator('.file-check-target').click({ position });
+      await rows.last().locator('.file-check-target').click({ position, modifiers: ['Shift'] });
+    } else {
+      await rows.first().getByRole('checkbox').click();
+      // Moving focus changes the highlighted row without moving the checkbox anchor.
+      await rows.nth(1).locator('[data-file-row]').focus();
+      await rows.last().getByRole('checkbox').click({ modifiers: ['Shift'] });
+    }
+    assert.equal(await rows.locator('input:checked').count(), 4, `Shift-click on ${target} must include the intervening rows`);
+    assert.equal(await page.evaluate(() => window.getSelection().toString()), '');
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+    passed++;
+  }
+
+  // Only matching rows participate in select-all. Download includes the hidden selection.
+  {
+    const { context, page, pageErrors } = await openFileList();
+    await page.getByRole('checkbox', { name: 'Select a.txt' }).click();
+    const search = page.getByRole('textbox', { name: 'Search current folder' });
+    await search.fill('.pdf');
+    const summary = page.locator('.folder-count');
+    assert.match(await summary.innerText(), /1 selected.*1 hidden/);
+    const header = page.getByRole('checkbox', { name: 'Select all matching items' });
+    assert.equal(await header.isChecked(), false);
+    await header.click();
+    assert.match(await summary.innerText(), /3 selected.*1 hidden/);
+    assert.equal(await header.isChecked(), true);
+    await header.click();
+    assert.equal(await page.locator('.file-row input:checked').count(), 0);
+    assert.match(await summary.innerText(), /1 selected.*1 hidden/);
+    await page.getByRole('button', { name: 'Select all matching items' }).click();
+    await search.fill('');
+    assert.deepEqual(await page.locator('.file-row:has(input:checked) .file-name-text').allTextContents(), ['a.txt', 'b.pdf', 'c.pdf']);
+    await search.fill('.pdf');
+    const requests = ['a.txt', 'b.pdf', 'c.pdf'].map((name) =>
+      page.waitForRequest((req) => req.url().endsWith('/v1/files/content?path=' + name)));
+    await page.getByRole('button', { name: 'Download 3 selected' }).click();
+    await Promise.all(requests);
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+    passed++;
+  }
+
+  // A failed refresh leaves a searchable cached listing, even with zero matches.
+  {
+    const { context, page, pageErrors } = await openFileList({ failRefresh: true });
+    await page.getByRole('button', { name: 'Shared Links' }).click();
+    await page.getByRole('button', { name: 'My Drive' }).click();
+    const banner = page.locator('.refresh-error');
+    await banner.waitFor();
+    await page.getByRole('textbox', { name: 'Search current folder' }).fill('missing');
+    assert.equal(await banner.isVisible(), true);
+    assert.equal(await banner.getByRole('button', { name: 'Retry' }).isVisible(), true);
+    assert.match(await page.locator('.folder-count').innerText(), /^0 of 4/);
+    assert.equal(await page.locator('.empty-state h3').innerText(), 'No matching files');
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+    passed++;
+  }
 
   // Regression #46: Toggling current folder sync mode from toolbar chip keeps folder populated and refreshes children.
   {
@@ -869,7 +966,7 @@ try {
     await page.locator('text=Folder unavailable offline').waitFor();
     const toolbarText = (await page.locator('.folder-count').textContent())?.trim();
     releaseSlow?.();
-    assert.equal(toolbarText, '0 items', `toolbar must not stay stuck loading while offline, got ${toolbarText}`);
+    assert.equal(toolbarText, '', 'an uncached offline folder must show neither a loading indicator nor an item count');
     assert.deepEqual(pageErrors, []);
     await context.close();
     passed++;

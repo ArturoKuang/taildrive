@@ -21,6 +21,12 @@ import { WorkspaceDialog, type DialogDetails } from './WorkspaceDialog';
 
 const nameOrder = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
+function fixtureFolders(fixture?: UiFixtureSnapshot) {
+  const folders = new Map<string, FileItem[]>();
+  if (fixture && !fixture.loading && !fixture.error) folders.set('', fixture.items);
+  return folders;
+}
+
 interface WorkspaceProps {
   health: HealthResponse;
   hasToken: boolean;
@@ -55,9 +61,7 @@ export function Workspace({
   const [checkedPaths, setCheckedPaths] = useState<Set<string>>(() => new Set());
   const lastCheckedPath = useRef<string | null>(null);
   const [inspectedPath, setInspectedPath] = useState<string | null>(fixture?.selectedPath ?? null);
-  const [folders, setFolders] = useState<Map<string, FileItem[]>>(() =>
-    fixture ? new Map([['', fixture.items]]) : new Map(),
-  );
+  const [folders, setFolders] = useState(() => fixtureFolders(fixture));
   const [folderError, setFolderError] = useState<string | null>(fixture?.error ?? null);
   const [loadingFolder, setLoadingFolder] = useState(fixture ? fixture.loading : true);
   const [folderRefresh, setFolderRefresh] = useState(0);
@@ -86,26 +90,31 @@ export function Workspace({
     return folders.get(parent)?.find((entry) => entry.path === path) ?? null;
   }, [folders, path]);
 
-  const items = useMemo(() => {
-    const query = search.trim().toLocaleLowerCase();
-    return (cachedItems ?? []).filter((item) => {
-      if (query && !item.name.toLocaleLowerCase().includes(query)) return false;
-      return true;
-    }).sort((a, b) => {
+  const sortedItems = useMemo(() => {
+    return [...(cachedItems ?? [])].sort((a, b) => {
       if (sort.field === 'name' && a.type !== b.type) return a.type === 'folder' ? -1 : 1;
       const order = sort.field === 'size' ? effectiveBytes(a) - effectiveBytes(b)
         : sort.field === 'modified' ? Date.parse(a.updated_at) - Date.parse(b.updated_at)
         : nameOrder.compare(a.name, b.name);
       return (sort.direction === 'asc' ? order : -order) || nameOrder.compare(a.name, b.name);
     });
-  }, [cachedItems, search, sort]);
+  }, [cachedItems, sort]);
+
+  const items = useMemo(() => {
+    const query = search.trim().toLocaleLowerCase();
+    return query ? sortedItems.filter((item) => item.name.toLocaleLowerCase().includes(query)) : sortedItems;
+  }, [sortedItems, search]);
 
   const selected = items.find((item) => item.path === selection) ?? null;
   const inspected = items.find((item) => item.path === inspectedPath) ?? null;
   const checkedItems = useMemo(
-    () => items.filter((item) => checkedPaths.has(item.path)),
-    [items, checkedPaths],
+    () => sortedItems.filter((item) => checkedPaths.has(item.path)),
+    [sortedItems, checkedPaths],
   );
+  const visibleCheckedCount = useMemo(() => {
+    if (items === sortedItems) return checkedItems.length;
+    return items.reduce((count, item) => checkedPaths.has(item.path) ? count + 1 : count, 0);
+  }, [items, sortedItems, checkedItems, checkedPaths]);
 
   const refreshFolder = () => setFolderRefresh((value) => value + 1);
   const refreshShares = () => setSharesRefresh((value) => value + 1);
@@ -115,7 +124,7 @@ export function Workspace({
     setTab('drive');
     setPath('');
     setSearch('');
-    setFolders(fixture.loading ? new Map() : new Map([['', fixture.items]]));
+    setFolders(fixtureFolders(fixture));
     setSelection(fixture.selectedPath);
     setInspectedPath(fixture.selectedPath);
     setFolderError(fixture.error);
@@ -266,10 +275,11 @@ export function Workspace({
   }
 
   function toggleCheck(item: FileItem, shiftKey: boolean) {
+    const anchor = lastCheckedPath.current;
     setCheckedPaths((current) => {
       const next = new Set(current);
-      if (shiftKey && lastCheckedPath.current) {
-        const startIdx = items.findIndex((entry) => entry.path === lastCheckedPath.current);
+      if (shiftKey && anchor) {
+        const startIdx = items.findIndex((entry) => entry.path === anchor);
         const endIdx = items.findIndex((entry) => entry.path === item.path);
         if (startIdx !== -1 && endIdx !== -1) {
           const [lo, hi] = startIdx < endIdx ? [startIdx, endIdx] : [endIdx, startIdx];
@@ -286,9 +296,13 @@ export function Workspace({
 
   function toggleCheckAll() {
     setCheckedPaths((current) => {
-      const allChecked = items.length > 0 && items.every((entry) => current.has(entry.path));
-      if (allChecked) return new Set();
-      return new Set(items.map((entry) => entry.path));
+      const allChecked = items.every((entry) => current.has(entry.path));
+      const next = new Set(current);
+      for (const item of items) {
+        if (allChecked) next.delete(item.path);
+        else next.add(item.path);
+      }
+      return next;
     });
   }
 
@@ -635,6 +649,16 @@ export function Workspace({
     return () => window.removeEventListener('keydown', keydown);
   });
 
+  function folderSummary() {
+    const hidden = checkedItems.length - visibleCheckedCount;
+    if (hidden) return `${checkedItems.length} selected (${hidden} hidden)`;
+    if (checkedItems.length) return `${checkedItems.length} of ${items.length} selected`;
+    if (online && loadingFolder && !cachedItems) return 'Loading…';
+    if (!cachedItems) return null;
+    if (search.trim()) return <>{items.length} of {cachedItems.length}<span className="sr-only"> matching the filter</span></>;
+    return `${items.length} ${items.length === 1 ? 'item' : 'items'}`;
+  }
+
   return (
     <div className="app-shell">
       <Sidebar
@@ -686,22 +710,25 @@ export function Workspace({
               >
                 <div className="folder-toolbar">
                   <div className="folder-toolbar-left">
+                    <span className="folder-count tabular" role="status">{folderSummary()}</span>
                     {checkedItems.length > 0 ? (
                       <>
-                        <span className="folder-count tabular">{checkedItems.length} selected</span>
                         <button
                           type="button"
                           className="btn btn-primary btn-sm"
                           disabled={!online}
+                          aria-label={`Download ${checkedItems.length} selected`}
                           onClick={downloadSelected}
                         >
                           <Download size={13} aria-hidden="true" />
-                          <span>Download ({checkedItems.length})</span>
+                          <span>Download</span>
                         </button>
-                        {checkedItems.length < items.length && (
+                        {visibleCheckedCount < items.length && (
                           <button
                             type="button"
                             className="btn btn-ghost btn-sm"
+                            aria-label={search.trim() ? 'Select all matching items' : undefined}
+                            title={search.trim() ? 'Select all matching items' : undefined}
                             onClick={toggleCheckAll}
                           >
                             Select all
@@ -726,11 +753,7 @@ export function Workspace({
                         <Cloud size={13} aria-hidden="true" />
                         <span>Online-only on Macs</span>
                       </button>
-                    ) : (
-                      <span className="folder-count tabular">
-                        {online && loadingFolder && !cachedItems ? 'Loading…' : `${items.length} ${items.length === 1 ? 'item' : 'items'}`}
-                      </span>
-                    )}
+                    ) : null}
                   </div>
                   <div className="folder-toolbar-right">
                     <label className="sort-select-wrap">
@@ -782,6 +805,7 @@ export function Workspace({
                   items={items}
                   selectedPath={selection}
                   checkedPaths={checkedPaths}
+                  visibleCheckedCount={visibleCheckedCount}
                   busySyncPath={busySyncPath}
                   sort={sort}
                   viewMode={viewMode}
@@ -873,20 +897,30 @@ export function Workspace({
         if (event.currentTarget.files) startUpload(event.currentTarget.files);
         event.currentTarget.value = '';
       }} />
-      <UploadTray
-        tasks={queue.tasks}
-        downloadTasks={downloadQueue.tasks}
-        writable={writable}
-        online={online}
-        onRetry={queue.retryTask}
-        onCancel={queue.cancelTask}
-        onDismiss={queue.dismissTask}
-        onClear={queue.clearFinished}
-        onRetryDownload={downloadQueue.retryTask}
-        onCancelDownload={downloadQueue.cancelTask}
-        onDismissDownload={downloadQueue.dismissTask}
-        onClearDownloads={downloadQueue.clearFinished}
-      />
+      <div className="transfer-overlays">
+        <UploadTray
+          tasks={queue.tasks}
+          downloadTasks={downloadQueue.tasks}
+          writable={writable}
+          online={online}
+          onRetry={queue.retryTask}
+          onCancel={queue.cancelTask}
+          onDismiss={queue.dismissTask}
+          onClear={queue.clearFinished}
+          onRetryDownload={downloadQueue.retryTask}
+          onCancelDownload={downloadQueue.cancelTask}
+          onDismissDownload={downloadQueue.dismissTask}
+          onClearDownloads={downloadQueue.clearFinished}
+        />
+        {notice && (
+          <div className="toast-stack">
+            <div className={`toast ${notice.tone}`} role="status">
+              <span className="toast-msg">{notice.text}</span>
+              <button className="icon-btn" aria-label="Dismiss notification" onClick={() => setNotice(null)}><X size={14} /></button>
+            </div>
+          </div>
+        )}
+      </div>
       {dialog && (
         <WorkspaceDialog
           details={dialog}
@@ -895,14 +929,6 @@ export function Workspace({
           onApiError={onApiError}
           onCopy={copy}
         />
-      )}
-      {notice && (
-        <div className="toast-stack">
-          <div className={`toast ${notice.tone}`} role="status">
-            <span className="toast-msg">{notice.text}</span>
-            <button className="icon-btn" aria-label="Dismiss notification" onClick={() => setNotice(null)}><X size={14} /></button>
-          </div>
-        </div>
       )}
     </div>
   );

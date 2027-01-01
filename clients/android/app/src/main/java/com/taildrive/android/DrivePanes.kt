@@ -14,6 +14,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -26,6 +27,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -52,6 +54,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -88,8 +91,14 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -309,7 +318,7 @@ internal fun FilesPane(
     }
 
     Column(Modifier.fillMaxSize()) {
-        state.health?.let { QuotaHeader(it) }
+        state.health?.let { QuotaHeader(it, state.gridView) }
         if (state.incomingShared.isNotEmpty()) {
             IncomingSharedBanner(
                 count = state.incomingShared.size,
@@ -333,31 +342,37 @@ internal fun FilesPane(
             LaunchedEffect(Unit) { focus.requestFocus() }
         }
 
-        // Dropbox-style All / Offline filter strip + Select trigger.
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        // Share the gap above the path with its 48 dp ancestor buttons.
+        val nested = (if (state.filter == FilesFilter.All) state.path else state.offlinePath).isNotEmpty()
+        FlowRow(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+                .padding(top = if (state.gridView) 2.dp else 6.dp, bottom = if (nested || state.gridView) 2.dp else 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            FilterChip(
-                selected = state.filter == FilesFilter.All,
-                onClick = { filter(FilesFilter.All) },
-                label = { Text("All") },
-            )
-            FilterChip(
-                selected = state.filter == FilesFilter.Offline,
-                onClick = { filter(FilesFilter.Offline) },
-                label = {
-                    val count = offlineIndex.entries.size.takeIf { it > 0 } ?: offlineIndex.pinnedFolders.size
-                    Text(if (count > 0) "Offline ($count)" else "Offline")
-                },
-            )
-            Spacer(Modifier.weight(1f))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                FilterChip(
+                    selected = state.filter == FilesFilter.All,
+                    onClick = { filter(FilesFilter.All) },
+                    label = { Text("All") },
+                )
+                FilterChip(
+                    selected = state.filter == FilesFilter.Offline,
+                    onClick = { filter(FilesFilter.Offline) },
+                    label = {
+                        val count = offlineIndex.entries.size.takeIf { it > 0 } ?: offlineIndex.pinnedFolders.size
+                        Text(if (count > 0) "Offline ($count)" else "Offline")
+                    },
+                )
+            }
             if (state.filter == FilesFilter.Offline && offlineIndex.hasPinnedTargets) {
-                Text(formatSize(offlineIndex.totalBytes), style = monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                TextButton(onClick = clearOffline) { Text("Clear") }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(formatSize(offlineIndex.totalBytes), style = monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    TextButton(onClick = clearOffline, modifier = Modifier.heightIn(min = 48.dp)) { Text("Clear") }
+                }
             } else if (!state.selectionMode && visible.isNotEmpty() && state.filter == FilesFilter.All) {
-                TextButton(onClick = { enterSelection(null) }) { Text("Select") }
+                TextButton(onClick = { enterSelection(null) }, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text("Select")
+                }
             }
         }
 
@@ -407,8 +422,8 @@ internal fun FilesPane(
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(3),
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 10.dp, bottom = bottomPadding),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = bottomPadding),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (visible.isEmpty() && state.folderError == null) {
@@ -535,47 +550,54 @@ private fun SelectionActionBar(
     Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 2.dp) {
         Column(Modifier.fillMaxWidth()) {
             HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
-            Row(
+            FlowRow(
                 Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 8.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                SelectionActionItem(
-                    label = if (selectedCount > 0) "Download ($selectedCount)" else "Download",
-                    enabled = enabled,
-                    icon = { Icon(painterResource(R.drawable.ic_download), null, Modifier.size(20.dp)) },
-                    onClick = onDownload,
-                )
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     SelectionActionItem(
-                        label = "Folder…",
+                        label = if (selectedCount > 0) "Download ($selectedCount)" else "Download",
                         enabled = enabled,
-                        icon = { Icon(painterResource(R.drawable.ic_folder), null, Modifier.size(20.dp)) },
-                        onClick = onDownloadToFolder,
+                        icon = { Icon(painterResource(R.drawable.ic_download), null, Modifier.size(20.dp)) },
+                        onClick = onDownload,
+                    )
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        SelectionActionItem(
+                            label = "Folder…",
+                            description = "Choose a folder for selected downloads",
+                            enabled = enabled,
+                            icon = { Icon(painterResource(R.drawable.ic_folder), null, Modifier.size(20.dp)) },
+                            onClick = onDownloadToFolder,
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    SelectionActionItem(
+                        label = "Offline",
+                        description = "Make selected items available offline",
+                        enabled = enabled,
+                        icon = { Icon(painterResource(R.drawable.ic_offline_pin), null, Modifier.size(20.dp)) },
+                        onClick = onOffline,
+                    )
+                    SelectionActionItem(
+                        label = "Delete",
+                        description = "Delete selected items",
+                        enabled = enabled,
+                        danger = true,
+                        icon = {
+                            Icon(
+                                Icons.Default.Delete,
+                                null,
+                                Modifier.size(20.dp),
+                                tint = if (enabled) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        },
+                        onClick = onDelete,
                     )
                 }
-                SelectionActionItem(
-                    label = "Offline",
-                    enabled = enabled,
-                    icon = { Icon(painterResource(R.drawable.ic_offline_pin), null, Modifier.size(20.dp)) },
-                    onClick = onOffline,
-                )
-                SelectionActionItem(
-                    label = "Delete",
-                    enabled = enabled,
-                    danger = true,
-                    icon = {
-                        Icon(
-                            Icons.Default.Delete,
-                            null,
-                            Modifier.size(20.dp),
-                            tint = if (enabled) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    },
-                    onClick = onDelete,
-                )
             }
         }
     }
@@ -584,6 +606,7 @@ private fun SelectionActionBar(
 @Composable
 private fun SelectionActionItem(
     label: String,
+    description: String = label,
     enabled: Boolean,
     danger: Boolean = false,
     icon: @Composable () -> Unit,
@@ -597,8 +620,10 @@ private fun SelectionActionItem(
     Column(
         Modifier
             .clip(RoundedCornerShape(8.dp))
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = description }
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .padding(horizontal = 6.dp, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
@@ -703,7 +728,7 @@ private fun EmptyFolderContent(state: BrowserState, online: Boolean, upload: () 
         when {
             state.filter == FilesFilter.Offline && state.offlinePath.isNotEmpty() -> "This offline folder is empty"
             state.filter == FilesFilter.Offline -> "No offline files yet — tap ⋮ on any file or folder to make it available offline."
-            !online && !state.hasFolderSnapshot -> "No cached files"
+            !online && !state.hasFolderSnapshot -> "No cached files. Check Offline for saved files or reconnect to load this folder."
             state.query.isNotBlank() -> "No matching files"
             else -> "This folder is empty"
         },
@@ -715,7 +740,7 @@ private fun EmptyFolderContent(state: BrowserState, online: Boolean, upload: () 
 }
 
 @Composable
-private fun QuotaHeader(health: Health) {
+private fun QuotaHeader(health: Health, gridView: Boolean) {
     val quota = health.quota
     val status = LocalDriveColors.current
     val color = when {
@@ -727,7 +752,7 @@ private fun QuotaHeader(health: Health) {
     val capacity = if (quota.remainingBytes <= 0) "Storage limit reached" else "Storage nearly full"
     Surface(color = MaterialTheme.colorScheme.surface) {
         Column(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = if (gridView) 4.dp else 10.dp),
             verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -760,31 +785,43 @@ private fun Breadcrumbs(rootLabel: String, path: String, selected: FileSort, ope
     var openSort by remember { mutableStateOf(false) }
     LaunchedEffect(path, scroll.maxValue) { scroll.scrollTo(scroll.maxValue) }
     Row(
-        Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp).height(44.dp),
+        Modifier.fillMaxWidth().padding(end = if (segments.isEmpty()) 8.dp else 4.dp)
+            .height(if (segments.isEmpty()) 44.dp else 48.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(Modifier.weight(1f).horizontalScroll(scroll), verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                rootLabel,
-                Modifier.clickable(enabled = segments.isNotEmpty()) { open("") }.padding(vertical = 12.dp),
-                style = MaterialTheme.typography.labelMedium,
-            )
-            segments.forEachIndexed { index, name ->
-                Icon(
-                    Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(16.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(
-                    name,
-                    Modifier.clickable(enabled = index != segments.lastIndex) {
-                        open(segments.take(index + 1).joinToString("/"))
-                    }.padding(vertical = 12.dp),
-                    style = monospace, maxLines = 1,
-                )
+        Row(
+            Modifier.weight(1f).horizontalScroll(scroll).padding(start = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            (listOf(rootLabel) + segments).forEachIndexed { index, name ->
+                val style = if (index == 0) MaterialTheme.typography.labelMedium else monospace
+                if (index == segments.size) {
+                    Text(name, style = style, maxLines = 1)
+                } else {
+                    val destination = segments.take(index).joinToString("/")
+                    Row(
+                        Modifier.clickable(
+                            role = Role.Button,
+                            onClickLabel = "Open ${destination.ifEmpty { rootLabel }}",
+                        ) { open(destination) }.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                    ) {
+                        Text(name, style = style, maxLines = 1)
+                        Icon(
+                            Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(12.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
             }
         }
         Box {
-            TextButton(onClick = { openSort = true }) {
+            TextButton(
+                onClick = { openSort = true },
+                contentPadding = if (segments.isEmpty()) ButtonDefaults.TextButtonContentPadding
+                    else PaddingValues(horizontal = 6.dp),
+            ) {
                 Text(selected.label)
                 Icon(Icons.Default.KeyboardArrowDown, "Sort files", Modifier.size(16.dp))
             }
@@ -852,6 +889,26 @@ private fun ItemThumbnailBox(
     }
 }
 
+// The entire item is the selection target, including the checkmark.
+internal fun Modifier.fileSelection(selecting: Boolean, checked: Boolean): Modifier =
+    if (!selecting) this else semantics {
+        role = Role.Checkbox
+        toggleableState = ToggleableState(checked)
+    }
+
+@Composable
+private fun AvailabilityIcon(pinned: Boolean, selecting: Boolean, size: Dp) {
+    val label = if (pinned) "Available offline" else "Online-only on Macs"
+    // An icon description would override the merged checkbox's name and metadata.
+    val modifier = Modifier.size(size)
+    Icon(
+        painterResource(if (pinned) R.drawable.ic_offline_pin else R.drawable.ic_cloud),
+        contentDescription = if (selecting) null else label,
+        modifier = if (selecting) modifier.semantics { text = AnnotatedString(label) } else modifier,
+        tint = if (pinned) LocalDriveColors.current.online else MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FileRow(
@@ -873,14 +930,15 @@ private fun FileRow(
             .fillMaxWidth()
             .height(62.dp)
             .background(rowBackground)
+            .fileSelection(selectionMode, isSelected)
             .combinedClickable(onClick = onOpen, onLongClick = onLongClick),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (selectionMode) {
             Checkbox(
                 checked = isSelected,
-                onCheckedChange = { onOpen() },
-                modifier = Modifier.padding(end = 4.dp),
+                onCheckedChange = null,
+                modifier = Modifier.padding(end = 4.dp).size(48.dp),
             )
         }
         ItemThumbnailBox(
@@ -894,26 +952,14 @@ private fun FileRow(
                 Text(
                     item.name,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    overflow = if (item.isFolder) TextOverflow.Ellipsis else TextOverflow.MiddleEllipsis,
                     style = MaterialTheme.typography.bodyMedium,
                     modifier = Modifier.weight(1f, fill = false),
                 )
                 if (isPinning) {
                     CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp)
-                } else if (isPinned) {
-                    Icon(
-                        painterResource(R.drawable.ic_offline_pin),
-                        "Available offline",
-                        Modifier.size(14.dp),
-                        tint = LocalDriveColors.current.online,
-                    )
-                } else if (item.isOnlineOnlyOnMac) {
-                    Icon(
-                        painterResource(R.drawable.ic_cloud),
-                        "Online-only on Macs",
-                        Modifier.size(14.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                } else if (isPinned || item.isOnlineOnlyOnMac) {
+                    AvailabilityIcon(isPinned, selectionMode, 14.dp)
                 }
             }
             val sub = if (showPathSubtitle) {
@@ -940,7 +986,7 @@ private fun FileRow(
         }
         if (!selectionMode) {
             if (isPinned && !isPinning) {
-                IconButton(onClick = onOpenLocally, modifier = Modifier.size(36.dp)) {
+                IconButton(onClick = onOpenLocally, modifier = Modifier.size(48.dp)) {
                     Icon(
                         painterResource(R.drawable.ic_open_in_new),
                         "Open ${item.name} locally",
@@ -949,7 +995,7 @@ private fun FileRow(
                     )
                 }
             }
-            IconButton(onClick = onMore) {
+            IconButton(onClick = onMore, modifier = Modifier.size(48.dp)) {
                 Icon(Icons.Default.MoreVert, "Actions for ${item.name}", Modifier.size(18.dp))
             }
         }
@@ -976,7 +1022,9 @@ private fun FileGridTile(
             width = if (isSelected) 2.dp else Dp.Hairline,
             color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
         ),
-        modifier = Modifier.fillMaxWidth().combinedClickable(onClick = onClick, onLongClick = onLongClick),
+        modifier = Modifier.fillMaxWidth()
+            .fileSelection(selectionMode, isSelected)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
     ) {
         Column {
             Box(Modifier.fillMaxWidth().aspectRatio(1f)) {
@@ -1006,7 +1054,7 @@ private fun FileGridTile(
                         if (isSelected) {
                             Icon(
                                 painterResource(R.drawable.ic_check),
-                                "Selected",
+                                null,
                                 Modifier.size(14.dp),
                                 tint = MaterialTheme.colorScheme.onPrimary,
                             )
@@ -1022,30 +1070,20 @@ private fun FileGridTile(
                             .background(Color.White, CircleShape),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(
-                            painterResource(R.drawable.ic_offline_pin),
-                            "Available offline",
-                            Modifier.size(16.dp),
-                            tint = LocalDriveColors.current.online,
-                        )
+                        AvailabilityIcon(pinned = true, selecting = selectionMode, size = 16.dp)
                     }
                 }
             }
-            Row(
-                Modifier.fillMaxWidth().padding(start = 7.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    item.name,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.labelSmall,
-                    modifier = Modifier.weight(1f),
-                )
-                if (!selectionMode) {
-                    IconButton(onClick = onMore, modifier = Modifier.size(28.dp)) {
-                        Icon(Icons.Default.MoreVert, "Actions for ${item.name}", Modifier.size(15.dp))
-                    }
+            Text(
+                item.name,
+                maxLines = 1,
+                overflow = if (item.isFolder) TextOverflow.Ellipsis else TextOverflow.MiddleEllipsis,
+                style = MaterialTheme.typography.labelSmall,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 5.dp, vertical = if (selectionMode) 4.dp else 0.dp),
+            )
+            if (!selectionMode) {
+                IconButton(onClick = onMore, modifier = Modifier.align(Alignment.End).size(width = 36.dp, height = 28.dp)) {
+                    Icon(Icons.Default.MoreVert, "Actions for ${item.name}", Modifier.size(18.dp))
                 }
             }
         }
@@ -1242,12 +1280,12 @@ internal fun TransfersPane(
                             Text("Offline sync · $label", style = monospace, color = color)
                         }
                         if (job.active) {
-                            TextButton(onClick = { cancelPin(job) }) { Text("Cancel") }
+                            TransferAction("Cancel", job.name) { cancelPin(job) }
                         } else {
                             if (job.phase == OfflinePinPhase.Failed) {
-                                TextButton(onClick = { retryPin(job) }) { Text("Retry") }
+                                TransferAction("Retry", job.name) { retryPin(job) }
                             }
-                            TextButton(onClick = { dismissPin(job) }) { Text("Dismiss") }
+                            TransferAction("Dismiss", job.name) { dismissPin(job) }
                         }
                     }
                     if (job.phase == OfflinePinPhase.Downloading || job.phase == OfflinePinPhase.Scanning) {
@@ -1333,15 +1371,10 @@ internal fun TransfersPane(
                             Text("$verb · $label", style = monospace, color = color)
                         }
                         if (entry.pending) {
-                            TextButton(onClick = { cancel(entry) }) { Text("Cancel") }
+                            TransferAction("Cancel", entry.displayName) { cancel(entry) }
                         }
-                        if (entry.phase == TransferPhase.Failed) {
-                            TextButton(onClick = { retry(entry) }) {
-                                Text(if (entry.needsRehash) "Re-hash & Retry" else "Retry")
-                            }
-                        }
-                        if (!entry.pending) {
-                            TextButton(onClick = { dismiss(entry) }) { Text("Dismiss") }
+                        if (entry.phase == TransferPhase.Done) {
+                            TransferAction("Dismiss", entry.displayName) { dismiss(entry) }
                         }
                     }
                     when {
@@ -1360,11 +1393,26 @@ internal fun TransfersPane(
                     entry.errorMessage?.let {
                         Text(it, Modifier.padding(start = 30.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
+                    if (entry.phase == TransferPhase.Failed) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            val retryLabel = if (entry.needsRehash) "Re-hash & Retry" else "Retry"
+                            TransferAction(retryLabel, entry.displayName) { retry(entry) }
+                            TransferAction("Dismiss", entry.displayName) { dismiss(entry) }
+                        }
+                    }
                 }
                 HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
             }
         }
     }
+}
+
+@Composable
+private fun TransferAction(label: String, name: String, onClick: () -> Unit) {
+    TextButton(
+        onClick = onClick,
+        modifier = Modifier.semantics { contentDescription = "$label $name" },
+    ) { Text(label) }
 }
 
 @Composable
@@ -1383,18 +1431,16 @@ private fun TransferSummaryHeader(
     }
     Surface(color = MaterialTheme.colorScheme.surface) {
         Column(Modifier.fillMaxWidth()) {
+            Text(
+                parts.joinToString(" · "),
+                Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp),
+                style = monospace,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             Row(
-                Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                horizontalArrangement = Arrangement.End,
             ) {
-                Text(
-                    parts.joinToString(" · "),
-                    Modifier.weight(1f),
-                    style = monospace,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
                 if (summary.failed > 0) {
                     TextButton(onClick = onRetryAll) { Text("Retry failed") }
                 }

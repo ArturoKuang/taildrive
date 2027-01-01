@@ -82,7 +82,7 @@ struct DrivePopover: View {
                 Spacer()
                 Text(model.quota == nil ? "— / \(gb(limit))" : "\(gb(used, includeUnit: false)) / \(gb(limit))")
                     .monospacedDigit()
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DriveTextStyle.metadata)
             }
             .font(.system(size: 11))
             ProgressView(value: fraction).tint(color)
@@ -91,7 +91,7 @@ struct DrivePopover: View {
                 HStack(spacing: 6) {
                     Text("This Mac: \(bytes(model.localTotalBytes))")
                         .monospacedDigit()
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DriveTextStyle.metadata)
                     if saved > 0 {
                         Text("·")
                             .foregroundStyle(.tertiary)
@@ -111,6 +111,7 @@ struct DrivePopover: View {
             Text("Folders").font(.system(size: 11, weight: .semibold))
             ForEach(model.folders) { folder in
                 let isOnlineOnly = folder.syncMode == .onlineOnly
+                let modeName = isOnlineOnly ? "Online-only" : "Available offline"
                 let isBusy = model.busyFolderPath == folder.path
                 HStack(spacing: 8) {
                     Image(systemName: isOnlineOnly ? "icloud" : "checkmark.circle.fill")
@@ -125,7 +126,7 @@ struct DrivePopover: View {
                         Text(folderSubtitle(folder))
                             .font(.system(size: 10))
                             .monospacedDigit()
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(DriveTextStyle.metadata)
                             .lineLimit(1)
                     }
                     Spacer(minLength: 4)
@@ -176,22 +177,23 @@ struct DrivePopover: View {
                                 Label("Reveal in Finder", systemImage: "folder")
                             }
                         } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: isOnlineOnly ? "icloud" : "checkmark.circle.fill")
-                                    .font(.system(size: 10))
-                                Text(isOnlineOnly ? "Online-only" : "Offline")
-                                    .font(.system(size: 11, weight: .medium))
-                            }
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .foregroundStyle(isOnlineOnly ? cloudForeground : .green)
-                            .background(
-                                isOnlineOnly ? cloudBackground : Color.green.opacity(0.1),
-                                in: Capsule()
-                            )
+                            Text(modeName)
+                                .font(.system(size: 11, weight: .medium))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .foregroundStyle(isOnlineOnly ? cloudForeground : .green)
+                                .background(
+                                    isOnlineOnly ? cloudBackground : Color.green.opacity(0.1),
+                                    in: Capsule()
+                                )
                         }
                         .menuStyle(.borderlessButton)
+                    .tint(colorScheme == .dark
+                        ? Color(red: 153/255, green: 194/255, blue: 1)
+                        : Color(red: 25/255, green: 69/255, blue: 161/255))
                         .fixedSize()
+                        .accessibilityLabel("Sync mode for \(folder.name)")
+                        .accessibilityValue(modeName)
                         .help("Change sync mode for \(folder.name)")
                     }
                 }
@@ -219,57 +221,71 @@ struct DrivePopover: View {
         }.count
         return VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Text(activeCount > 1 ? "Transfers (\(activeCount) active)" : "Transfers")
+                Text(activeCount > 0 ? "Transfers (\(activeCount) active)" : "Transfers")
                     .font(.system(size: 11, weight: .semibold))
                 Spacer(minLength: 0)
             }
             if model.transfers.isEmpty {
                 Text(model.paused ? "Sync paused" : "No active transfers")
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                    .font(.system(size: 11)).foregroundStyle(DriveTextStyle.metadata)
             }
             ForEach(model.transfers) { transfer in
+                let operation = transfer.direction == .upload ? "upload" : "download"
                 VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 3) {
                         Image(systemName: transfer.direction == .upload ? "arrow.up.circle" : "arrow.down.circle")
                             .font(.system(size: 11))
                             .foregroundStyle(transfer.direction == .upload ? accent : cloudForeground)
                             .accessibilityLabel(transfer.direction == .upload ? "Uploading" : "Downloading")
                         Text(name(transfer.path)).font(.system(size: 13)).lineLimit(1)
+                            .truncationMode(.middle)
                             .help(transfer.path)
                         Spacer(minLength: 0)
                         switch transfer.state {
                         case .active:
                             if transfer.bytesPerSecond > 0 {
                                 Text(speed(transfer.bytesPerSecond)).font(.system(size: 11))
-                                    .monospacedDigit().foregroundStyle(.secondary).fixedSize()
+                                    .monospacedDigit().foregroundStyle(DriveTextStyle.metadata).fixedSize()
                             }
                             Button {
                                 model.cancel(transfer.path)
                             } label: {
-                                Image(systemName: "xmark.circle")
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 10))
                             }
-                            .buttonStyle(.borderless)
-                            .accessibilityLabel("Cancel \(name(transfer.path))")
+                            .controlSize(.small)
+                            .help("Cancel \(operation) of \(transfer.path)")
+                            .accessibilityLabel("Cancel \(operation) of \(transfer.path)")
                         case .retrying, .stillChanging, .failed, .cancelled:
-                            Button("Retry") { model.retry(transfer.path) }.controlSize(.small)
+                            Button("Retry") { model.retry(transfer.path) }
+                                .controlSize(.small)
+                                .accessibilityLabel("Retry \(operation) of \(transfer.path)")
                         }
                     }
                     switch transfer.state {
                     case .active:
                         if let value = transfer.progress {
-                            ProgressView(value: value)
+                            HStack(spacing: 6) {
+                                ProgressView(value: value)
+                                    .accessibilityLabel("Progress of \(operation) for \(transfer.path)")
+                                    .accessibilityValue(Text(value, format: .percent.precision(.fractionLength(0))))
+                                Text(value, format: .percent.precision(.fractionLength(0)))
+                                    .font(.system(size: 11)).monospacedDigit().fixedSize()
+                                    .accessibilityHidden(true)
+                            }
                         } else {
                             ProgressView().controlSize(.small)
+                                .accessibilityLabel("Progress of \(operation) for \(transfer.path)")
                         }
                     case .retrying(let attempt, let reason):
-                        Text("Retrying (attempt \(attempt)): \(reason)").foregroundStyle(.orange).font(.system(size: 11))
+                        Text("Retrying (attempt \(attempt)): \(reason)").foregroundStyle(DriveTextStyle.retrying).font(.system(size: 11))
                     case .stillChanging:
                         Text("This file is still changing. It will upload after the changes stop.")
-                            .foregroundStyle(.secondary).font(.system(size: 11))
+                            .foregroundStyle(DriveTextStyle.metadata).font(.system(size: 11))
                     case .failed(let message):
-                        Text(message).foregroundStyle(.red).font(.system(size: 11))
+                        Text(message).foregroundStyle(DriveTextStyle.failure).font(.system(size: 11))
                     case .cancelled:
-                        Text("Cancelled").foregroundStyle(.secondary).font(.system(size: 11))
+                        Text("Cancelled").foregroundStyle(DriveTextStyle.metadata).font(.system(size: 11))
                     }
                 }
                 .padding(.vertical, 3)
@@ -279,19 +295,35 @@ struct DrivePopover: View {
     }
 
     private var recent: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let paths = model.recent.prefix(5)
+        return VStack(alignment: .leading, spacing: 0) {
             Text("Recent files").font(.system(size: 11, weight: .semibold)).padding(.bottom, 4)
             if model.recent.isEmpty {
-                Text("No recent files").font(.system(size: 11)).foregroundStyle(.secondary)
+                Text("No recent files").font(.system(size: 11)).foregroundStyle(DriveTextStyle.metadata)
             }
-            ForEach(model.recent.prefix(5), id: \.self) { path in
+            ForEach(paths, id: \.self) { path in
+                let file = name(path)
+                let duplicate = paths.contains { $0 != path && name($0) == file }
                 Button {
                     NSWorkspace.shared.activateFileViewerSelecting([model.revealURL(for: path)])
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "doc").foregroundStyle(.secondary)
-                        Text(name(path)).lineLimit(1).truncationMode(.middle)
-                        Spacer(minLength: 0)
+                        ViewThatFits(in: .horizontal) {
+                            if duplicate {
+                                let parent = path.split(separator: "/").dropLast().joined(separator: "/")
+                                HStack(spacing: 8) {
+                                    Text(file)
+                                    Spacer(minLength: 0)
+                                    Text(parent.isEmpty ? "Drive root" : parent)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(DriveTextStyle.metadata)
+                                }
+                                .lineLimit(1)
+                            }
+                            Text(file).lineLimit(1).truncationMode(.middle)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                         Image(systemName: "arrow.up.right.square").foregroundStyle(.secondary)
                     }
                     .font(.system(size: 13))
@@ -299,6 +331,7 @@ struct DrivePopover: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Reveal \(path) in Finder")
                 .help("Reveal \(path) in Finder")
             }
         }
@@ -346,10 +379,12 @@ struct DrivePopover: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 10))
             }
-            .buttonStyle(.borderless)
+            .controlSize(.small)
+            .help("Dismiss notice")
             .accessibilityLabel("Dismiss notice")
         }
-        .padding(7)
+        .padding(.vertical, 6)
+        .padding(.horizontal, 7)
         .background(cloudBackground, in: RoundedRectangle(cornerRadius: 6))
     }
 
@@ -376,7 +411,7 @@ struct DrivePopover: View {
                     if !release.notes.isEmpty {
                         Text(release.notes)
                             .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(DriveTextStyle.metadata)
                             .lineLimit(2)
                     }
                 }
@@ -413,7 +448,7 @@ struct DrivePopover: View {
                 HStack(spacing: 6) {
                     Text("Update failed: \(message)")
                         .font(.system(size: 10))
-                        .foregroundStyle(.red)
+                        .foregroundStyle(DriveTextStyle.failure)
                         .lineLimit(2)
                     Spacer(minLength: 0)
                     Button("Retry") { updater.checkForUpdates(manual: true) }
@@ -429,8 +464,9 @@ struct DrivePopover: View {
 
     private func statusBanner(_ message: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(message).font(.system(size: 11)).foregroundStyle(.secondary)
             if model.connection == .unreachable || model.connection == .offline {
+                Label(message, systemImage: model.connection == .offline ? "wifi.slash" : "exclamationmark.triangle")
+                    .font(.system(size: 11, weight: .medium))
                 HStack {
                     Button("Retry") { model.syncNow() }
                     if model.connection == .unreachable {
@@ -440,6 +476,8 @@ struct DrivePopover: View {
                     }
                 }
                 .controlSize(.small)
+            } else {
+                Text(message).font(.system(size: 11)).foregroundStyle(DriveTextStyle.metadata)
             }
         }
     }
