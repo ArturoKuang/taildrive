@@ -1082,7 +1082,12 @@ private fun FileGridTile(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 5.dp, vertical = if (selectionMode) 4.dp else 0.dp),
             )
             if (!selectionMode) {
-                IconButton(onClick = onMore, modifier = Modifier.align(Alignment.End).size(width = 36.dp, height = 28.dp)) {
+                // Keep the entire hit area inside the rounded tile, away from the next row.
+                Box(
+                    Modifier.align(Alignment.End).padding(end = 4.dp, bottom = 4.dp)
+                        .size(48.dp).clickable(role = Role.Button, onClick = onMore),
+                    contentAlignment = Alignment.Center,
+                ) {
                     Icon(Icons.Default.MoreVert, "Actions for ${item.name}", Modifier.size(18.dp))
                 }
             }
