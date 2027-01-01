@@ -380,7 +380,7 @@ pub(crate) fn redeem(conn: &mut Connection, body: &[u8], now: OffsetDateTime) ->
     )?;
     // Only the token a device used last may answer it again.
     tx.execute(
-        "UPDATE pairing_tokens SET expires_at = 0 WHERE redeemed_device_id = ?1 AND token_hash <> ?2",
+        "UPDATE pairing_tokens SET expires_at = 0 WHERE (redeemed_device_id = ?1 OR issued_by = ?1) AND token_hash <> ?2",
         params![request.device_id, token_hash],
     )?;
     let response = wire::canonical_bytes(&json!({

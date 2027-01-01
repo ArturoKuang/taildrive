@@ -296,6 +296,27 @@ async fn pairing_again_replaces_the_earlier_token() {
 }
 
 #[tokio::test]
+async fn pairing_again_scopes_tokens_to_the_issuer() {
+    let srv = fresh().await;
+    let a = srv.pair("a", "macos").await;
+    let b = srv.pair("b", "macos").await;
+    let issue = async |cred: &str| {
+        let (status, body) = srv.send(reqwest::Method::POST, cred, "/v1/pairing/tokens", Some(&json!({"kind": "phone"}))).await;
+        assert_eq!(status, StatusCode::OK);
+        body["token"].as_str().unwrap().to_owned()
+    };
+    let from_a = issue(&a).await;
+    let used = issue(&a).await;
+    assert_eq!(srv.redeem(&used, "d", "android").await.0, StatusCode::OK);
+    let from_b = issue(&b).await;
+    srv.pair("a", "android").await;
+    assert_eq!(srv.redeem(&from_a, "c", "android").await.0, StatusCode::FORBIDDEN);
+    assert_eq!(srv.redeem(&used, "d", "android").await.0, StatusCode::FORBIDDEN);
+    assert_eq!(srv.redeem(&from_b, "c", "android").await.0, StatusCode::OK);
+    srv.stop().await;
+}
+
+#[tokio::test]
 async fn ended_tokens_stay_ended_when_the_clock_steps_back() {
     let srv = fresh().await;
     let mac = srv.pair("dev_mac", "macos").await;
