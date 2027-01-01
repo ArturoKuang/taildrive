@@ -2,5 +2,6 @@
 <paths>
     <files-path name="offline" path="offline/" />
     <cache-path name="viewer" path="viewer/" />
+    <cache-path name="updates" path="updates/" />
     <external-path name="shared_taildrive" path="Documents/TailDrive/" />
 </paths>
