@@ -113,10 +113,12 @@ impl App {
             None => router,
         };
         // Outside everything else, so that no route can be added without it.
-        router.layer(middleware::from_fn_with_state(
-            self.clone(),
-            tailnet_login::screen,
-        ))
+        router
+            .layer(middleware::from_fn_with_state(
+                self.clone(),
+                tailnet_login::screen,
+            ))
+            .layer(middleware::map_response(embedding_headers))
     }
 
     pub async fn serve(
@@ -159,6 +161,31 @@ impl App {
         self.state.drive.drain().await;
         result
     }
+}
+
+async fn embedding_headers(mut response: Response) -> Response {
+    let shared = response.extensions().get::<content::SharedFile>().is_some();
+    let headers = response.headers_mut();
+    if shared {
+        headers.insert(
+            "cross-origin-resource-policy",
+            HeaderValue::from_static("cross-origin"),
+        );
+    } else {
+        headers.insert(
+            "cross-origin-resource-policy",
+            HeaderValue::from_static("same-origin"),
+        );
+        headers.append(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("frame-ancestors 'self'"),
+        );
+        headers.insert(
+            header::X_FRAME_OPTIONS,
+            HeaderValue::from_static("SAMEORIGIN"),
+        );
+    }
+    response
 }
 
 async fn static_cache_headers(request: Request, next: Next) -> Response {
